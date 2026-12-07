@@ -2,7 +2,7 @@
 
 **Automatic local trailers for your Jellyfin library, with zero fuss.**
 
-Reeleel watches your Jellyfin movies and shows, quietly downloads official trailers for anything missing one, and tucks them right into your media folders so Jellyfin picks them up naturally.
+Reeleel watches your Jellyfin content, quietly downloads official trailers for anything missing one, and tucks them right next to your files so Jellyfin picks them up naturally.
 
 No separate media managers, no extra databases to babysit, and sensible defaults that work straight out of the box.
 
@@ -57,7 +57,7 @@ Then run `docker compose up -d`. Everything else—automatic scans, 1080p qualit
 ## What happens once it’s running
 
 - **Scans automatically:** Reeleel checks Jellyfin shortly after starting up, and again every 30 minutes.
-- **Downloads missing trailers:** When a movie or show doesn't have a trailer yet, Reeleel picks the best official trailer available (up to 1080p) and saves it to your library.
+- **Downloads missing trailers:** When an item in your Jellyfin content doesn't have a trailer yet, Reeleel picks the best official trailer available (up to 1080p) and saves it next to the files.
 - **Never touches your own trailers:** If you already added a trailer manually, Reeleel leaves it completely alone.
 - **Refreshes Jellyfin:** Once a new trailer lands, Reeleel nudges Jellyfin so the trailer button shows up right away.
 
@@ -65,22 +65,14 @@ Then run `docker compose up -d`. Everything else—automatic scans, 1080p qualit
 
 ## Where trailers are saved
 
-Reeleel places trailers using Jellyfin's standard local-trailer layout:
+Trailers are saved right next to the files in a `trailers/` folder, which Jellyfin picks up automatically:
 
 ```text
-Movies/
-  Movie Name (2025)/
-    Movie Name (2025).mkv
-    trailers/
-      Official Trailer.mp4
-
-Shows/
-  Show Name (2025)/
-    trailers/
-      Official Trailer.mp4
+Your Content Folder/
+  ...your files
+  trailers/
+    Official Trailer.mp4
 ```
-
-*(Episodes don't get separate trailers—only movies and series roots.)*
 
 ---
 

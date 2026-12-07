@@ -8,7 +8,7 @@ This document covers architecture, configuration variables, operational modes, H
 
 ```mermaid
 flowchart LR
-    JF["Jellyfin API\n(MediaBrowser Token Auth)"] <-->|"1. Scan Movies & Series\n5. POST /Items/{id}/Refresh"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
+    JF["Jellyfin API\n(MediaBrowser Token Auth)"] <-->|"1. Scan Jellyfin Content\n5. POST /Items/{id}/Refresh"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
     TMDB["TMDb API\n(Optional Fallback)"] -.->|"If RemoteTrailers empty"| SVC
     SVC -->|"2. Probe & Download"| YTDLP["yt-dlp"]
     YTDLP -->|"Stage .reeleel-tmp-*"| MEDIA["Shared Media Mount\n(/data/.../trailers/)"]
@@ -77,7 +77,7 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 | `CONCURRENCY` | `1` | Worker count (`1`–`4`; keep `1` on low-power hardware) |
 | `MAX_HEIGHT` | `1080` | Maximum video resolution (`720` or `1080`) |
 | `DOWNLOAD_DELAY` | `2m` | Minimum pause between consecutive YouTube downloads |
-| `TRAILER_DIR_NAME` | `trailers` | Subdirectory name inside each movie or series directory |
+| `TRAILER_DIR_NAME` | `trailers` | Subdirectory name placed next to each item's files |
 | `TRAILER_FILENAME` | `Official Trailer.mp4` | Final trailer filename |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
