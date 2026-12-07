@@ -54,9 +54,25 @@ type MediaItem struct {
 	Name           string            `json:"Name"`
 	Type           string            `json:"Type"`
 	ProductionYear int               `json:"ProductionYear"`
+	DateCreated    string            `json:"DateCreated,omitempty"`
 	Path           string            `json:"Path"`
 	ProviderIds    map[string]string `json:"ProviderIds"`
 	RemoteTrailers []RemoteTrailer   `json:"RemoteTrailers"`
+}
+
+// NormalizeTimestamp converts a Jellyfin ISO-8601 timestamp into canonical UTC RFC3339Nano
+// so lexicographical sorting in SQLite preserves chronological order across sub-second formats.
+func NormalizeTimestamp(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+		}
+	}
+	return raw
 }
 
 type itemsResponse struct {
@@ -136,7 +152,9 @@ func (c *Client) ListMediaItems(ctx context.Context) ([]MediaItem, error) {
 		q := url.Values{}
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", "Movie,Series")
-		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear")
+		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated")
+		q.Set("SortBy", "DateCreated,SortName")
+		q.Set("SortOrder", "Descending")
 		q.Set("StartIndex", strconv.Itoa(startIndex))
 		q.Set("Limit", strconv.Itoa(c.pageSize))
 
@@ -168,7 +186,7 @@ func (c *Client) GetItem(ctx context.Context, itemID string) (*MediaItem, error)
 	}
 	q := url.Values{}
 	q.Set("Ids", itemID)
-	q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear")
+	q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated")
 
 	var resp itemsResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/Items", q, &resp); err != nil {
@@ -187,7 +205,7 @@ func (c *Client) RefreshItem(ctx context.Context, itemID string) error {
 		return fmt.Errorf("itemID is required")
 	}
 	q := url.Values{}
-	q.Set("MetadataRefreshMode", "Default")
+	q.Set("MetadataRefreshMode", "FullRefresh")
 	q.Set("ImageRefreshMode", "Default")
 	q.Set("ReplaceAllMetadata", "false")
 	q.Set("ReplaceAllImages", "false")

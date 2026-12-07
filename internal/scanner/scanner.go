@@ -264,6 +264,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			Name:            item.Name,
 			Type:            item.Type,
 			ProductionYear:  item.ProductionYear,
+			DateCreated:     jellyfin.NormalizeTimestamp(item.DateCreated),
 			Path:            item.Path,
 			MediaDir:        mediaDir,
 			ProviderIds:     item.ProviderIds,
@@ -306,12 +307,19 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			continue
 		}
 
+		priority := jobs.PriorityBackfill
+		if source == "webhook" {
+			priority = jobs.PriorityHigh
+		}
+
 		_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
-			ItemID:    item.Id,
-			ItemName:  item.Name,
-			ItemType:  item.Type,
-			MaxHeight: s.cfg.MaxHeight,
-			Source:    source,
+			ItemID:          item.Id,
+			ItemName:        item.Name,
+			ItemType:        item.Type,
+			ItemDateCreated: rec.DateCreated,
+			Priority:        priority,
+			MaxHeight:       s.cfg.MaxHeight,
+			Source:          source,
 		})
 		if qErr != nil {
 			if errors.Is(qErr, database.ErrActiveJobExists) {

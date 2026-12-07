@@ -26,16 +26,25 @@ type JellyfinClient interface {
 	RefreshItem(ctx context.Context, itemID string) error
 }
 
+const (
+	// PriorityBackfill is used for scheduled/startup/backfill scans (still sorted newest DateCreated first).
+	PriorityBackfill = 0
+	// PriorityHigh elevates manual API downloads and newly added webhook items ahead of backfill items.
+	PriorityHigh = 100
+)
+
 // EnqueueRequest captures parameters for queuing a trailer download job.
 type EnqueueRequest struct {
-	ItemID       string
-	ItemName     string
-	ItemType     string
-	CandidateURL string
-	VideoID      string
-	Force        bool
-	MaxHeight    int
-	Source       string
+	ItemID          string
+	ItemName        string
+	ItemType        string
+	ItemDateCreated string
+	Priority        int
+	CandidateURL    string
+	VideoID         string
+	Force           bool
+	MaxHeight       int
+	Source          string
 }
 
 // RuntimeStatus reports live worker and cooldown status.
@@ -218,19 +227,27 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 		return database.JobRecord{}, fmt.Errorf("max_height must be 720 or 1080, got %d", maxHeight)
 	}
 
+	priority := req.Priority
+	if priority == 0 && (req.Source == "manual" || req.Source == "webhook") {
+		priority = PriorityHigh
+	}
+	itemDateCreated := jellyfin.NormalizeTimestamp(req.ItemDateCreated)
+
 	rec := database.JobRecord{
-		ID:             newJobID(),
-		JellyfinItemID: req.ItemID,
-		ItemName:       req.ItemName,
-		ItemType:       req.ItemType,
-		CandidateURL:   candidateURL,
-		YouTubeVideoID: videoID,
-		State:          database.JobStateQueued,
-		Force:          req.Force,
-		MaxHeight:      maxHeight,
-		MaxAttempts:    m.retry.TransientMaxAttempts,
-		NextAttemptAt:  m.nowFn(),
-		Source:         req.Source,
+		ID:              newJobID(),
+		JellyfinItemID:  req.ItemID,
+		ItemName:        req.ItemName,
+		ItemType:        req.ItemType,
+		Priority:        priority,
+		ItemDateCreated: itemDateCreated,
+		CandidateURL:    candidateURL,
+		YouTubeVideoID:  videoID,
+		State:           database.JobStateQueued,
+		Force:           req.Force,
+		MaxHeight:       maxHeight,
+		MaxAttempts:     m.retry.TransientMaxAttempts,
+		NextAttemptAt:   m.nowFn(),
+		Source:          req.Source,
 	}
 
 	created, err := m.db.CreateJob(ctx, rec)
@@ -612,6 +629,7 @@ func itemRecordToJellyfin(rec database.ItemRecord) jellyfin.MediaItem {
 		Name:           rec.Name,
 		Type:           rec.Type,
 		ProductionYear: rec.ProductionYear,
+		DateCreated:    rec.DateCreated,
 		Path:           rec.Path,
 		ProviderIds:    rec.ProviderIds,
 	}

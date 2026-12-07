@@ -107,3 +107,62 @@ func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
 		t.Fatalf("expected new job allowed after completion, got %v", err)
 	}
 }
+
+func TestClaimNextReadyJobPrioritizesLatestAndHighPriority(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "priority.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	now := time.Now().UTC()
+	jobsToCreate := []JobRecord{
+		{
+			ID:              "job-old-backfill",
+			JellyfinItemID:  "old-1",
+			ItemName:        "Old Movie",
+			ItemType:        "Movie",
+			Priority:        0,
+			ItemDateCreated: "2024-01-01T00:00:00.000000000Z",
+			NextAttemptAt:   now.Add(-10 * time.Second),
+			Source:          "scheduled",
+		},
+		{
+			ID:              "job-new-backfill",
+			JellyfinItemID:  "new-1",
+			ItemName:        "New Movie",
+			ItemType:        "Movie",
+			Priority:        0,
+			ItemDateCreated: "2026-12-07T12:00:00.000000000Z",
+			NextAttemptAt:   now,
+			Source:          "scheduled",
+		},
+		{
+			ID:              "job-manual-priority",
+			JellyfinItemID:  "manual-1",
+			ItemName:        "Manual Override",
+			ItemType:        "Movie",
+			Priority:        100,
+			ItemDateCreated: "2020-01-01T00:00:00.000000000Z",
+			NextAttemptAt:   now,
+			Source:          "manual",
+		},
+	}
+	for _, j := range jobsToCreate {
+		if _, err := db.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s) failed: %v", j.ID, err)
+		}
+	}
+
+	wantOrder := []string{"job-manual-priority", "job-new-backfill", "job-old-backfill"}
+	for i, wantID := range wantOrder {
+		claimed, err := db.ClaimNextReadyJob(ctx, now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("claim #%d failed: %v", i, err)
+		}
+		if claimed.ID != wantID {
+			t.Fatalf("claim #%d got %q, want %q", i, claimed.ID, wantID)
+		}
+	}
+}

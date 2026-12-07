@@ -26,7 +26,7 @@ Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using e
 ### Interactive
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.1/scripts/install.sh | bash
 ```
 
 ### Noninteractive
@@ -40,7 +40,7 @@ MEDIA_PATH="/data" \
 AUTO_DOWNLOAD="true" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
-bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.0/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.1/scripts/install.sh)
 ```
 
 Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
@@ -89,7 +89,8 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 
 ## Operational Modes
 
-- **Automatic scan (`AUTO_DOWNLOAD=true`, default)**: Runs after `STARTUP_SCAN_DELAY` and every `SCAN_INTERVAL`, reconciles local trailer files, and queues the highest-scoring candidate for any item missing one.
+- **Automatic scan (`AUTO_DOWNLOAD=true`, default)**: Runs after `STARTUP_SCAN_DELAY` and every `SCAN_INTERVAL`, scans Jellyfin items newest-first (`DateCreated DESC`), skips items with local trailers, and queues the highest-scoring candidate for missing items. After a download succeeds, Reeleel triggers a targeted Jellyfin item refresh (`MetadataRefreshMode=FullRefresh`, `ReplaceAllMetadata=false`) so the new trailer file is indexed immediately without overwriting existing metadata.
+- **Priority queue**: Manual downloads and webhook-triggered `ItemAdded` events jump to the front (`priority: 100`), followed by backfill items ordered newest `DateCreated` first.
 - **Inventory-only mode (`AUTO_DOWNLOAD=false`)**: Indexes Jellyfin items and local trailers in SQLite without queuing downloads automatically.
 - **Batch backfill**: Call `POST /api/v1/scan` with `{"queue_missing": true}` (optionally `"limit": 10` to pace large libraries). Passing `"dry_run": true` never queues jobs.
 - **Manual/on-demand**: Inspect scored candidates at `GET /api/v1/items/{itemId}/candidates` and trigger `POST /api/v1/items/{itemId}/download`. Existing local trailers are preserved unless `"force": true` is explicitly set.

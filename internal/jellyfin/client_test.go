@@ -46,10 +46,16 @@ func TestClientAuthPaginationRefreshAndRedaction(t *testing.T) {
 				return
 			}
 			start, _ := strconv.Atoi(r.URL.Query().Get("StartIndex"))
+			if r.URL.Query().Get("SortBy") != "DateCreated,SortName" || r.URL.Query().Get("SortOrder") != "Descending" {
+				t.Fatalf("expected DateCreated descending sort params, got SortBy=%q SortOrder=%q", r.URL.Query().Get("SortBy"), r.URL.Query().Get("SortOrder"))
+			}
+			if !strings.Contains(r.URL.Query().Get("Fields"), "DateCreated") {
+				t.Fatalf("expected DateCreated in Fields, got %q", r.URL.Query().Get("Fields"))
+			}
 			all := []MediaItem{
-				{Id: "1", Name: "Movie One", Type: "Movie", ProductionYear: 2024, Path: "/data/Movies/Movie One/Movie One.mkv"},
-				{Id: "2", Name: "Show Two", Type: "Series", ProductionYear: 2023, Path: "/data/Shows/Show Two"},
-				{Id: "3", Name: "Movie Three", Type: "Movie", ProductionYear: 2022, Path: "/data/Movies/Movie Three/Movie Three.mkv"},
+				{Id: "1", Name: "Movie One", Type: "Movie", ProductionYear: 2024, DateCreated: "2026-12-06T12:00:00Z", Path: "/data/Movies/Movie One/Movie One.mkv"},
+				{Id: "2", Name: "Show Two", Type: "Series", ProductionYear: 2023, DateCreated: "2026-12-05T12:00:00Z", Path: "/data/Shows/Show Two"},
+				{Id: "3", Name: "Movie Three", Type: "Movie", ProductionYear: 2022, DateCreated: "2026-12-04T12:00:00Z", Path: "/data/Movies/Movie Three/Movie Three.mkv"},
 			}
 			end := start + 2
 			if end > len(all) {
@@ -67,6 +73,9 @@ func TestClientAuthPaginationRefreshAndRedaction(t *testing.T) {
 		case "/Items/1/Refresh":
 			if r.Method != http.MethodPost {
 				t.Fatalf("expected POST for refresh, got %s", r.Method)
+			}
+			if r.URL.Query().Get("MetadataRefreshMode") != "FullRefresh" || r.URL.Query().Get("ReplaceAllMetadata") != "false" {
+				t.Fatalf("unexpected refresh query params: %s", r.URL.RawQuery)
 			}
 			refreshedID = "1"
 			w.WriteHeader(http.StatusNoContent)

@@ -25,6 +25,7 @@ type ItemRecord struct {
 	Name            string                `json:"name"`
 	Type            string                `json:"type"`
 	ProductionYear  int                   `json:"production_year"`
+	DateCreated     string                `json:"date_created,omitempty"`
 	Path            string                `json:"path"`
 	MediaDir        string                `json:"media_dir"`
 	ProviderIds     map[string]string     `json:"provider_ids"`
@@ -106,14 +107,15 @@ func (d *DB) UpsertItem(ctx context.Context, item ItemRecord) error {
 
 	const q = `
 INSERT INTO items (
-	jellyfin_id, name, type, production_year, path, media_dir,
+	jellyfin_id, name, type, production_year, date_created, path, media_dir,
 	provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
 	last_scanned_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(jellyfin_id) DO UPDATE SET
 	name = excluded.name,
 	type = excluded.type,
 	production_year = excluded.production_year,
+	date_created = excluded.date_created,
 	path = excluded.path,
 	media_dir = excluded.media_dir,
 	provider_ids_json = excluded.provider_ids_json,
@@ -124,7 +126,7 @@ ON CONFLICT(jellyfin_id) DO UPDATE SET
 	updated_at = excluded.updated_at;`
 
 	_, err = d.sql.ExecContext(ctx, q,
-		item.JellyfinID, item.Name, item.Type, item.ProductionYear, item.Path, item.MediaDir,
+		item.JellyfinID, item.Name, item.Type, item.ProductionYear, item.DateCreated, item.Path, item.MediaDir,
 		string(provBytes), string(remoteBytes), hasLocal, string(localBytes),
 		formatTime(item.LastScannedAt), formatTime(item.UpdatedAt),
 	)
@@ -155,7 +157,7 @@ func (d *DB) UpdateItemLocalTrailers(ctx context.Context, jellyfinID string, tra
 // GetItem fetches a single item by Jellyfin ID.
 func (d *DB) GetItem(ctx context.Context, jellyfinID string) (*ItemRecord, error) {
 	const q = `
-SELECT jellyfin_id, name, type, production_year, path, media_dir,
+SELECT jellyfin_id, name, type, production_year, date_created, path, media_dir,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
@@ -206,12 +208,12 @@ func (d *DB) ListItems(ctx context.Context, f ItemFilter) ([]ItemRecord, error) 
 		where = "WHERE " + strings.Join(conds, " AND ")
 	}
 	q := fmt.Sprintf(`
-SELECT jellyfin_id, name, type, production_year, path, media_dir,
+SELECT jellyfin_id, name, type, production_year, date_created, path, media_dir,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
 %s
-ORDER BY name COLLATE NOCASE ASC, jellyfin_id ASC
+ORDER BY date_created DESC, name COLLATE NOCASE ASC, jellyfin_id ASC
 LIMIT ? OFFSET ?;`, where)
 	args = append(args, limit, offset)
 
@@ -388,7 +390,7 @@ func scanItemRow(row scannable) (ItemRecord, error) {
 	var lastScannedRaw, updatedRaw string
 
 	err := row.Scan(
-		&rec.JellyfinID, &rec.Name, &rec.Type, &rec.ProductionYear, &rec.Path, &rec.MediaDir,
+		&rec.JellyfinID, &rec.Name, &rec.Type, &rec.ProductionYear, &rec.DateCreated, &rec.Path, &rec.MediaDir,
 		&provJSON, &remoteJSON, &hasLocal, &localJSON,
 		&lastScannedRaw, &updatedRaw,
 	)

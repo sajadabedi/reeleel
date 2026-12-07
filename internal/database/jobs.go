@@ -28,26 +28,28 @@ var ErrActiveJobExists = errors.New("an active job already exists for this item"
 
 // JobRecord represents a persisted download job row.
 type JobRecord struct {
-	ID             string     `json:"id"`
-	JellyfinItemID string     `json:"jellyfin_item_id"`
-	ItemName       string     `json:"item_name"`
-	ItemType       string     `json:"item_type"`
-	CandidateURL   string     `json:"candidate_url,omitempty"`
-	YouTubeVideoID string     `json:"youtube_video_id,omitempty"`
-	State          JobState   `json:"state"`
-	Force          bool       `json:"force"`
-	MaxHeight      int        `json:"max_height"`
-	AttemptCount   int        `json:"attempt_count"`
-	MaxAttempts    int        `json:"max_attempts"`
-	NextAttemptAt  time.Time  `json:"next_attempt_at"`
-	LastError      string     `json:"last_error,omitempty"`
-	LastErrorClass string     `json:"last_error_class,omitempty"`
-	FinalMediaPath string     `json:"final_media_path,omitempty"`
-	Source         string     `json:"source"`
-	CreatedAt      time.Time  `json:"created_at"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID              string     `json:"id"`
+	JellyfinItemID  string     `json:"jellyfin_item_id"`
+	ItemName        string     `json:"item_name"`
+	ItemType        string     `json:"item_type"`
+	CandidateURL    string     `json:"candidate_url,omitempty"`
+	YouTubeVideoID  string     `json:"youtube_video_id,omitempty"`
+	State           JobState   `json:"state"`
+	Priority        int        `json:"priority"`
+	ItemDateCreated string     `json:"item_date_created,omitempty"`
+	Force           bool       `json:"force"`
+	MaxHeight       int        `json:"max_height"`
+	AttemptCount    int        `json:"attempt_count"`
+	MaxAttempts     int        `json:"max_attempts"`
+	NextAttemptAt   time.Time  `json:"next_attempt_at"`
+	LastError       string     `json:"last_error,omitempty"`
+	LastErrorClass  string     `json:"last_error_class,omitempty"`
+	FinalMediaPath  string     `json:"final_media_path,omitempty"`
+	Source          string     `json:"source"`
+	CreatedAt       time.Time  `json:"created_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	CompletedAt     *time.Time `json:"completed_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // JobFilter filters jobs returned by ListJobs.
@@ -92,14 +94,14 @@ func (d *DB) CreateJob(ctx context.Context, job JobRecord) (JobRecord, error) {
 	const q = `
 INSERT INTO jobs (
 	id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-	state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+	state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
 	last_error, last_error_class, final_media_path, source,
 	created_at, started_at, completed_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?);`
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?);`
 
 	_, err := d.sql.ExecContext(ctx, q,
 		job.ID, job.JellyfinItemID, job.ItemName, job.ItemType, job.CandidateURL, job.YouTubeVideoID,
-		string(job.State), forceInt, job.MaxHeight, job.AttemptCount, job.MaxAttempts, formatTime(job.NextAttemptAt),
+		string(job.State), job.Priority, job.ItemDateCreated, forceInt, job.MaxHeight, job.AttemptCount, job.MaxAttempts, formatTime(job.NextAttemptAt),
 		job.LastError, job.LastErrorClass, job.FinalMediaPath, job.Source,
 		formatTime(job.CreatedAt), formatTime(job.UpdatedAt),
 	)
@@ -116,7 +118,7 @@ INSERT INTO jobs (
 func (d *DB) GetActiveJobForItem(ctx context.Context, itemID string) (*JobRecord, error) {
 	const q = `
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
@@ -137,7 +139,7 @@ LIMIT 1;`
 func (d *DB) GetJob(ctx context.Context, jobID string) (*JobRecord, error) {
 	const q = `
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
@@ -181,7 +183,7 @@ func (d *DB) ListJobs(ctx context.Context, f JobFilter) ([]JobRecord, error) {
 	}
 	q := fmt.Sprintf(`
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
@@ -217,12 +219,12 @@ func (d *DB) ClaimNextReadyJob(ctx context.Context, now time.Time) (*JobRecord, 
 
 	const selectQ = `
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
 WHERE state = 'queued' AND next_attempt_at <= ?
-ORDER BY next_attempt_at ASC, created_at ASC
+ORDER BY priority DESC, item_date_created DESC, next_attempt_at ASC, created_at ASC
 LIMIT 1;`
 
 	rec, err := scanJobRow(tx.QueryRowContext(ctx, selectQ, formatTime(now)))
@@ -342,7 +344,7 @@ WHERE id = ? AND state IN ('queued','probing','downloading','validating','refres
 func (d *DB) RecoverInterruptedJobs(ctx context.Context) ([]JobRecord, error) {
 	const selectQ = `
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
-       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       state, priority, item_date_created, force, max_height, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
@@ -427,7 +429,7 @@ func scanJobRow(row scannable) (JobRecord, error) {
 
 	err := row.Scan(
 		&rec.ID, &rec.JellyfinItemID, &rec.ItemName, &rec.ItemType, &rec.CandidateURL, &rec.YouTubeVideoID,
-		&stateStr, &forceInt, &rec.MaxHeight, &rec.AttemptCount, &rec.MaxAttempts, &nextAttemptRaw,
+		&stateStr, &rec.Priority, &rec.ItemDateCreated, &forceInt, &rec.MaxHeight, &rec.AttemptCount, &rec.MaxAttempts, &nextAttemptRaw,
 		&rec.LastError, &rec.LastErrorClass, &rec.FinalMediaPath, &rec.Source,
 		&createdRaw, &startedNull, &completedNull, &updatedRaw,
 	)

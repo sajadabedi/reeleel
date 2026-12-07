@@ -85,6 +85,17 @@ CREATE TABLE IF NOT EXISTS scan_metadata (
 );
 `,
 	},
+	{
+		version: 2,
+		name:    "job_priority_and_date_created",
+		sql: `
+ALTER TABLE items ADD COLUMN date_created TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN item_date_created TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_jobs_priority_queue
+	ON jobs(state, priority DESC, item_date_created DESC, next_attempt_at ASC, created_at ASC);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

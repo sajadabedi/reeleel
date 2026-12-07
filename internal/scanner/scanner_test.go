@@ -93,6 +93,7 @@ func TestScannerDeduplicatesReconcilesDriftAndHandlesOutage(t *testing.T) {
 				Id:             "dune-1080",
 				Name:           "Dune",
 				Type:           "Movie",
+				DateCreated:    "2026-12-06T12:00:00Z",
 				Path:           filepath.Join(duneDir, "Dune (2021) - 1080p.mkv"),
 				RemoteTrailers: []jellyfin.RemoteTrailer{{Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"}},
 			},
@@ -135,6 +136,25 @@ func TestScannerDeduplicatesReconcilesDriftAndHandlesOutage(t *testing.T) {
 	}
 	if len(q.queued) != 1 || q.queued[0].ItemID != "dune-1080" {
 		t.Fatalf("unexpected queued jobs: %+v", q.queued)
+	}
+	if q.queued[0].Priority != jobs.PriorityBackfill || q.queued[0].ItemDateCreated != "2026-12-06T12:00:00.000000000Z" {
+		t.Fatalf("expected PriorityBackfill and normalized ItemDateCreated, got %+v", q.queued[0])
+	}
+
+	// Webhook single-item scan queues missing item with PriorityHigh.
+	q.queued = nil
+	if _, err := sc.ScanSingleItem(ctx, "dune-1080", true, "webhook"); err != nil {
+		t.Fatalf("ScanSingleItem webhook failed: %v", err)
+	}
+	if len(q.queued) != 1 || q.queued[0].Priority != jobs.PriorityHigh {
+		t.Fatalf("expected PriorityHigh for webhook scan, got %+v", q.queued)
+	}
+	// Webhook scan for item with existing trailer skips it without queuing.
+	q.queued = nil
+	if whSum, err := sc.ScanSingleItem(ctx, "sev-1", true, "webhook"); err != nil {
+		t.Fatalf("ScanSingleItem existing trailer failed: %v", err)
+	} else if whSum.QueuedCount != 0 || whSum.AlreadyPresentCount != 1 || len(q.queued) != 0 {
+		t.Fatalf("expected item with existing trailer to be skipped, got sum=%+v queued=%+v", whSum, q.queued)
 	}
 
 	// Simulate manual deletion of Severance's trailer on disk -> scan must repair DB drift.

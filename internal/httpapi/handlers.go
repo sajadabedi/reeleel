@@ -314,11 +314,13 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Ensure item exists in inventory DB so status/detail views stay consistent.
+	dateCreated := jellyfin.NormalizeTimestamp(jfItem.DateCreated)
 	dbRec := database.ItemRecord{
 		JellyfinID:      jfItem.Id,
 		Name:            jfItem.Name,
 		Type:            jfItem.Type,
 		ProductionYear:  jfItem.ProductionYear,
+		DateCreated:     dateCreated,
 		Path:            jfItem.Path,
 		MediaDir:        mediaDir,
 		ProviderIds:     jfItem.ProviderIds,
@@ -332,14 +334,16 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	_ = s.db.UpsertItem(r.Context(), dbRec)
 
 	job, err := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
-		ItemID:       jfItem.Id,
-		ItemName:     jfItem.Name,
-		ItemType:     jfItem.Type,
-		CandidateURL: req.CandidateURL,
-		VideoID:      req.VideoID,
-		Force:        req.Force,
-		MaxHeight:    req.MaxHeight,
-		Source:       "manual",
+		ItemID:          jfItem.Id,
+		ItemName:        jfItem.Name,
+		ItemType:        jfItem.Type,
+		ItemDateCreated: dateCreated,
+		Priority:        jobs.PriorityHigh,
+		CandidateURL:    req.CandidateURL,
+		VideoID:         req.VideoID,
+		Force:           req.Force,
+		MaxHeight:       req.MaxHeight,
+		Source:          "manual",
 	})
 	if err != nil {
 		if errors.Is(err, database.ErrActiveJobExists) {
@@ -481,6 +485,7 @@ func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin
 		Name:           rec.Name,
 		Type:           rec.Type,
 		ProductionYear: rec.ProductionYear,
+		DateCreated:    rec.DateCreated,
 		Path:           rec.Path,
 		ProviderIds:    rec.ProviderIds,
 	}

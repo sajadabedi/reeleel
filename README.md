@@ -13,7 +13,7 @@ No separate media managers, no extra databases to babysit, and sensible defaults
 ### Option 1: One-line installer (recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.1/scripts/install.sh | bash
 ```
 
 It checks your system, asks a few simple questions (your Jellyfin address, API key, and where your media lives), and starts Reeleel in the background with safe defaults.
@@ -25,7 +25,7 @@ Create a `docker-compose.yml` file with just your Jellyfin details and media fol
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.1.0
+    image: ghcr.io/sajadabedi/reeleel:v0.1.1
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"
@@ -57,8 +57,9 @@ Then run `docker compose up -d`. Everything else—automatic scans, 1080p qualit
 ## What happens once it’s running
 
 - **Scans automatically:** Reeleel checks Jellyfin shortly after starting up, and again every 30 minutes.
+- **Newest items first:** Recently added Jellyfin content is always checked and downloaded ahead of older items.
 - **Downloads missing trailers:** When an item in your Jellyfin content doesn't have a trailer yet, Reeleel picks the best official trailer available (up to 1080p) and saves it next to the files.
-- **Never touches your own trailers:** If you already added a trailer manually, Reeleel leaves it completely alone.
+- **Skips what you already have:** If a trailer is already there, Reeleel skips it completely and leaves your own files alone.
 - **Refreshes Jellyfin:** Once a new trailer lands, Reeleel nudges Jellyfin so the trailer button shows up right away.
 
 ---

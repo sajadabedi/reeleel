@@ -1,6 +1,6 @@
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.1.0
+    image: ghcr.io/sajadabedi/reeleel:v0.1.1
     container_name: reeleel
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
