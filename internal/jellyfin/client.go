@@ -1,0 +1,265 @@
+package jellyfin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/config"
+)
+
+const defaultPageSize = 200
+
+// ErrNotFound indicates a requested Jellyfin item does not exist.
+var ErrNotFound = errors.New("jellyfin item not found")
+
+// APIError represents a non-2xx HTTP response from Jellyfin.
+type APIError struct {
+	StatusCode int
+	Method     string
+	Path       string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	if e.Body != "" {
+		return fmt.Sprintf("jellyfin %s %s returned HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("jellyfin %s %s returned HTTP %d", e.Method, e.Path, e.StatusCode)
+}
+
+// SystemInfo contains core metadata from Jellyfin /System/Info.
+type SystemInfo struct {
+	ServerName string `json:"ServerName"`
+	Version    string `json:"Version"`
+	Id         string `json:"Id"`
+}
+
+// RemoteTrailer models an entry in Jellyfin's RemoteTrailers array.
+type RemoteTrailer struct {
+	Name string `json:"Name"`
+	Url  string `json:"Url"`
+}
+
+// MediaItem models a Movie or Series returned by Jellyfin /Items.
+type MediaItem struct {
+	Id             string            `json:"Id"`
+	Name           string            `json:"Name"`
+	Type           string            `json:"Type"`
+	ProductionYear int               `json:"ProductionYear"`
+	Path           string            `json:"Path"`
+	ProviderIds    map[string]string `json:"ProviderIds"`
+	RemoteTrailers []RemoteTrailer   `json:"RemoteTrailers"`
+}
+
+type itemsResponse struct {
+	Items            []MediaItem `json:"Items"`
+	TotalRecordCount int         `json:"TotalRecordCount"`
+	StartIndex       int         `json:"StartIndex"`
+}
+
+// Client interacts with the Jellyfin HTTP API using MediaBrowser header auth.
+type Client struct {
+	baseURL    string
+	apiKey     string
+	clientName string
+	deviceName string
+	deviceID   string
+	version    string
+	httpClient *http.Client
+	redactor   *config.Redactor
+	pageSize   int
+}
+
+// Options configures a Jellyfin API client.
+type Options struct {
+	BaseURL    string
+	APIKey     string
+	ClientName string
+	DeviceName string
+	DeviceID   string
+	Version    string
+	HTTPClient *http.Client
+	Redactor   *config.Redactor
+	PageSize   int
+}
+
+// NewClient creates a configured Jellyfin API client.
+func NewClient(opts Options) *Client {
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	pageSize := opts.PageSize
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
+	}
+	redactor := opts.Redactor
+	if redactor == nil {
+		redactor = config.NewRedactor(opts.APIKey)
+	}
+	return &Client{
+		baseURL:    strings.TrimRight(opts.BaseURL, "/"),
+		apiKey:     opts.APIKey,
+		clientName: sanitizeHeaderField(defaultIfEmpty(opts.ClientName, "Reeleel")),
+		deviceName: sanitizeHeaderField(defaultIfEmpty(opts.DeviceName, "Reeleel")),
+		deviceID:   sanitizeHeaderField(defaultIfEmpty(opts.DeviceID, "reeleel-service")),
+		version:    sanitizeHeaderField(defaultIfEmpty(opts.Version, "dev")),
+		httpClient: hc,
+		redactor:   redactor,
+		pageSize:   pageSize,
+	}
+}
+
+// GetSystemInfo verifies connectivity and authentication against Jellyfin /System/Info.
+func (c *Client) GetSystemInfo(ctx context.Context) (*SystemInfo, error) {
+	var info SystemInfo
+	if err := c.doJSON(ctx, http.MethodGet, "/System/Info", nil, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ListMediaItems fetches all Movie and Series items across paginated Jellyfin queries.
+func (c *Client) ListMediaItems(ctx context.Context) ([]MediaItem, error) {
+	var all []MediaItem
+	startIndex := 0
+
+	for {
+		q := url.Values{}
+		q.Set("Recursive", "true")
+		q.Set("IncludeItemTypes", "Movie,Series")
+		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear")
+		q.Set("StartIndex", strconv.Itoa(startIndex))
+		q.Set("Limit", strconv.Itoa(c.pageSize))
+
+		var page itemsResponse
+		if err := c.doJSON(ctx, http.MethodGet, "/Items", q, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+
+		if len(page.Items) == 0 {
+			break
+		}
+		startIndex += len(page.Items)
+		if page.TotalRecordCount > 0 && startIndex >= page.TotalRecordCount {
+			break
+		}
+		if page.TotalRecordCount == 0 && len(page.Items) < c.pageSize {
+			break
+		}
+	}
+
+	return all, nil
+}
+
+// GetItem fetches a single Jellyfin item by ID.
+func (c *Client) GetItem(ctx context.Context, itemID string) (*MediaItem, error) {
+	if strings.TrimSpace(itemID) == "" {
+		return nil, fmt.Errorf("itemID is required")
+	}
+	q := url.Values{}
+	q.Set("Ids", itemID)
+	q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear")
+
+	var resp itemsResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/Items", q, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Items) == 0 {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, itemID)
+	}
+	item := resp.Items[0]
+	return &item, nil
+}
+
+// RefreshItem triggers a Jellyfin metadata refresh for a specific item.
+func (c *Client) RefreshItem(ctx context.Context, itemID string) error {
+	if strings.TrimSpace(itemID) == "" {
+		return fmt.Errorf("itemID is required")
+	}
+	q := url.Values{}
+	q.Set("MetadataRefreshMode", "Default")
+	q.Set("ImageRefreshMode", "Default")
+	q.Set("ReplaceAllMetadata", "false")
+	q.Set("ReplaceAllImages", "false")
+
+	path := "/Items/" + url.PathEscape(itemID) + "/Refresh"
+	return c.doJSON(ctx, http.MethodPost, path, q, nil)
+}
+
+func (c *Client) authHeader() string {
+	return fmt.Sprintf(
+		`MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s", Token="%s"`,
+		c.clientName,
+		c.deviceName,
+		c.deviceID,
+		c.version,
+		sanitizeHeaderField(c.apiKey),
+	)
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, out any) error {
+	endpoint := c.baseURL + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("build request %s %s: %s", method, path, c.redactor.Error(err))
+	}
+	req.Header.Set("Authorization", c.authHeader())
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("request %s %s: %s", method, path, c.redactor.Error(err))
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if readErr != nil {
+		return fmt.Errorf("read response %s %s: %s", method, path, c.redactor.Error(readErr))
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(c.redactor.String(string(body)))
+		if len(snippet) > 512 {
+			snippet = snippet[:512]
+		}
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Method:     method,
+			Path:       path,
+			Body:       snippet,
+		}
+	}
+
+	if out == nil || len(body) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode response %s %s: %s", method, path, c.redactor.Error(err))
+	}
+	return nil
+}
+
+func sanitizeHeaderField(s string) string {
+	return strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(s)
+}
+
+func defaultIfEmpty(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}

@@ -1,0 +1,204 @@
+package downloader
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/config"
+)
+
+type fakeRunner struct {
+	fn func(ctx context.Context, name string, args ...string) ([]byte, []byte, error)
+}
+
+func (f fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	return f.fn(ctx, name, args...)
+}
+
+func TestBuildYTDLPArgs(t *testing.T) {
+	tmp := t.TempDir()
+	cookies := filepath.Join(tmp, "cookies.txt")
+	if err := os.WriteFile(cookies, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	argsWithCookies := buildYTDLPArgs(720, cookies, "/data/Movie/trailers/.reeleel-tmp-1.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	joined := strings.Join(argsWithCookies, " ")
+	if !strings.Contains(joined, "res:720,vcodec:h264,acodec:aac") {
+		t.Fatalf("missing 720p sort spec: %s", joined)
+	}
+	if !strings.Contains(joined, "--cookies "+cookies) {
+		t.Fatalf("expected --cookies flag when file exists: %s", joined)
+	}
+	if !strings.Contains(joined, " -- https://www.youtube.com/watch?v=8g18jFHCLXk") {
+		t.Fatalf("expected -- URL separator: %s", joined)
+	}
+
+	argsNoCookies := buildYTDLPArgs(1080, filepath.Join(tmp, "missing.txt"), "/out.%(ext)s", "https://example.com/v.mp4")
+	if strings.Contains(strings.Join(argsNoCookies, " "), "--cookies") {
+		t.Fatalf("did not expect --cookies when file is absent")
+	}
+}
+
+func TestDownloadAndValidateLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Sintel (2010)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	validRunner := fakeRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				var outTpl string
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				if err := os.WriteFile(staged, []byte("fake-mp4-bytes"), 0o644); err != nil {
+					return nil, nil, err
+				}
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"52.4","size":"14"},"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unknown tool")
+		},
+	}
+
+	dl := NewDownloader(validRunner, "yt-dlp", "ffprobe", config.NewRedactor())
+	res, err := dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-1",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		MaxHeight:       1080,
+		CommandTimeout:  time.Minute,
+		ProbeTimeout:    time.Second * 10,
+	})
+	if err != nil {
+		t.Fatalf("DownloadAndValidate failed: %v", err)
+	}
+
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	wantPath := filepath.Join(resolvedMovieDir, "trailers", "Official Trailer.mp4")
+	if res.FinalPath != wantPath {
+		t.Fatalf("FinalPath = %q, want %q", res.FinalPath, wantPath)
+	}
+	if res.Width != 1280 || res.Height != 720 || res.VideoCodec != "h264" || res.AudioCodec != "aac" {
+		t.Fatalf("unexpected probe metadata: %+v", res)
+	}
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("expected final trailer file on disk: %v", err)
+	}
+
+	// Ensure staging temp files were cleaned up.
+	entries, _ := os.ReadDir(filepath.Join(resolvedMovieDir, "trailers"))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".reeleel-tmp-") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
+	}
+
+	// Non-forced attempt should not overwrite existing trailer.
+	_, err = dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-2",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		MaxHeight:       1080,
+	})
+	if !errors.Is(err, ErrLocalTrailerExists) {
+		t.Fatalf("expected ErrLocalTrailerExists when force=false, got %v", err)
+	}
+}
+
+func TestDownloadAndValidateCleansTempOnInvalidFFprobe(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Broken (2020)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	badProbeRunner := fakeRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						staged := strings.ReplaceAll(args[i+1], "%(ext)s", "mp4")
+						_ = os.WriteFile(staged, []byte("audio-only"), 0o644)
+						return []byte(staged + "\n"), nil, nil
+					}
+				}
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"10.0"},"streams":[{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+
+	dl := NewDownloader(badProbeRunner, "yt-dlp", "ffprobe", config.NewRedactor())
+	_, err := dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-bad",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		MaxHeight:       1080,
+	})
+	if err == nil || !strings.Contains(err.Error(), "no valid video stream") {
+		t.Fatalf("expected ffprobe video stream validation error, got %v", err)
+	}
+
+	entries, _ := os.ReadDir(filepath.Join(movieDir, "trailers"))
+	if len(entries) != 0 {
+		t.Fatalf("expected temp files cleaned up after validation error, found %d files", len(entries))
+	}
+}
+
+func TestDownloadReadOnlyDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping permission test when running as root")
+	}
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Locked (2021)")
+	trailerDir := filepath.Join(movieDir, "trailers")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(trailerDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(trailerDir, 0o755) }()
+
+	dl := NewDownloader(fakeRunner{}, "yt-dlp", "ffprobe", config.NewRedactor())
+	_, err := dl.Stage(context.Background(), DownloadRequest{
+		JobID:           "job-ro",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		MaxHeight:       1080,
+	})
+	if !errors.Is(err, ErrReadOnlyDestination) {
+		t.Fatalf("expected ErrReadOnlyDestination, got %v", err)
+	}
+}

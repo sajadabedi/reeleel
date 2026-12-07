@@ -1,0 +1,131 @@
+package database
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "initial_schema",
+		sql: `
+CREATE TABLE IF NOT EXISTS items (
+	jellyfin_id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	type TEXT NOT NULL,
+	production_year INTEGER NOT NULL DEFAULT 0,
+	path TEXT NOT NULL,
+	media_dir TEXT NOT NULL,
+	provider_ids_json TEXT NOT NULL DEFAULT '{}',
+	remote_trailers_json TEXT NOT NULL DEFAULT '[]',
+	has_local_trailer INTEGER NOT NULL DEFAULT 0,
+	local_trailers_json TEXT NOT NULL DEFAULT '[]',
+	last_scanned_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_missing ON items(has_local_trailer, type, name);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	id TEXT PRIMARY KEY,
+	jellyfin_item_id TEXT NOT NULL,
+	item_name TEXT NOT NULL,
+	item_type TEXT NOT NULL,
+	candidate_url TEXT NOT NULL DEFAULT '',
+	youtube_video_id TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	force INTEGER NOT NULL DEFAULT 0,
+	max_height INTEGER NOT NULL DEFAULT 1080,
+	attempt_count INTEGER NOT NULL DEFAULT 0,
+	max_attempts INTEGER NOT NULL DEFAULT 3,
+	next_attempt_at TEXT NOT NULL,
+	last_error TEXT NOT NULL DEFAULT '',
+	last_error_class TEXT NOT NULL DEFAULT '',
+	final_media_path TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'manual',
+	created_at TEXT NOT NULL,
+	started_at TEXT,
+	completed_at TEXT,
+	updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_item
+	ON jobs(jellyfin_item_id)
+	WHERE state IN ('queued','probing','downloading','validating','refreshing');
+
+CREATE INDEX IF NOT EXISTS idx_jobs_state_next ON jobs(state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS downloaded_trailers (
+	jellyfin_item_id TEXT PRIMARY KEY,
+	youtube_video_id TEXT NOT NULL DEFAULT '',
+	candidate_url TEXT NOT NULL DEFAULT '',
+	final_media_path TEXT NOT NULL,
+	width INTEGER NOT NULL DEFAULT 0,
+	height INTEGER NOT NULL DEFAULT 0,
+	duration_seconds REAL NOT NULL DEFAULT 0,
+	video_codec TEXT NOT NULL DEFAULT '',
+	audio_codec TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	downloaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scan_metadata (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`,
+	},
+}
+
+func (d *DB) migrate(ctx context.Context) error {
+	const createTable = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`
+	if _, err := d.sql.ExecContext(ctx, createTable); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	var currentVersion int
+	if err := d.sql.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&currentVersion); err != nil {
+		return fmt.Errorf("query current migration version: %w", err)
+	}
+
+	for _, m := range migrations {
+		if m.version <= currentVersion {
+			continue
+		}
+		tx, err := d.sql.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("execute migration %d (%s): %w", m.version, m.name, err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(time.Now().UTC()),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}

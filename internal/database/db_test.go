@@ -1,0 +1,109 @@
+package database
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "trailers.db")
+
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	// Upsert item and query missing filter.
+	err = db.UpsertItem(ctx, ItemRecord{
+		JellyfinID:      "item-1",
+		Name:            "Sintel",
+		Type:            "Movie",
+		ProductionYear:  2010,
+		Path:            "/data/Movies/Sintel (2010)/Sintel (2010).mkv",
+		MediaDir:        "/data/Movies/Sintel (2010)",
+		ProviderIds:     map[string]string{"Tmdb": "45745"},
+		RemoteTrailers:  []RemoteTrailerRecord{{Name: "Official Trailer", Url: "https://example.com/t.mp4"}},
+		HasLocalTrailer: false,
+	})
+	if err != nil {
+		t.Fatalf("UpsertItem failed: %v", err)
+	}
+
+	missing := true
+	items, err := db.ListItems(ctx, ItemFilter{Missing: &missing})
+	if err != nil || len(items) != 1 || items[0].JellyfinID != "item-1" {
+		t.Fatalf("unexpected missing items result: %+v, err=%v", items, err)
+	}
+
+	// Create job and test deduplication constraint.
+	now := time.Now().UTC()
+	_, err = db.CreateJob(ctx, JobRecord{
+		ID:             "job-1",
+		JellyfinItemID: "item-1",
+		ItemName:       "Sintel",
+		ItemType:       "Movie",
+		MaxHeight:      1080,
+		NextAttemptAt:  now,
+		Source:         "auto",
+	})
+	if err != nil {
+		t.Fatalf("CreateJob failed: %v", err)
+	}
+
+	_, err = db.CreateJob(ctx, JobRecord{
+		ID:             "job-dup",
+		JellyfinItemID: "item-1",
+		ItemName:       "Sintel",
+		ItemType:       "Movie",
+	})
+	if !errors.Is(err, ErrActiveJobExists) {
+		t.Fatalf("expected ErrActiveJobExists, got %v", err)
+	}
+
+	// Claim and move to downloading, then simulate restart recovery.
+	claimed, err := db.ClaimNextReadyJob(ctx, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ClaimNextReadyJob failed: %v", err)
+	}
+	if claimed.State != JobStateProbing || claimed.AttemptCount != 1 {
+		t.Fatalf("unexpected claimed job: %+v", claimed)
+	}
+	if err := db.UpdateJobState(ctx, claimed.ID, JobStateDownloading, "https://example.com/t.mp4", "", ""); err != nil {
+		t.Fatalf("UpdateJobState failed: %v", err)
+	}
+
+	// Re-open DB to simulate process restart.
+	_ = db.Close()
+	db2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-Open failed: %v", err)
+	}
+	defer db2.Close()
+
+	recovered, err := db2.RecoverInterruptedJobs(ctx)
+	if err != nil {
+		t.Fatalf("RecoverInterruptedJobs failed: %v", err)
+	}
+	if len(recovered) != 1 || recovered[0].ID != "job-1" || recovered[0].State != JobStateQueued {
+		t.Fatalf("unexpected recovered jobs: %+v", recovered)
+	}
+
+	// Complete job, then verify a second job for same item can now be created (e.g. force=true).
+	if err := db2.UpdateJobState(ctx, "job-1", JobStateCompleted, "", "", "/data/Movies/Sintel (2010)/trailers/Official Trailer.mp4"); err != nil {
+		t.Fatalf("UpdateJobState completed failed: %v", err)
+	}
+	if _, err := db2.CreateJob(ctx, JobRecord{
+		ID:             "job-2",
+		JellyfinItemID: "item-1",
+		ItemName:       "Sintel",
+		ItemType:       "Movie",
+		Force:          true,
+	}); err != nil {
+		t.Fatalf("expected new job allowed after completion, got %v", err)
+	}
+}

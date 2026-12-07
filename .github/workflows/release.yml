@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (defaults to ref name)"
+        required: false
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  test:
+    name: Test and Vet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Run race tests and vet
+        run: |
+          go test -race ./...
+          go vet ./...
+
+  docker:
+    name: Build & Push Multi-Arch Image
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/sajadabedi/reeleel
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+
+      - name: Build and push multi-architecture image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+
+  verify-published:
+    name: Verify Published Images
+    runs-on: ubuntu-latest
+    needs: docker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Log in to GHCR for verification
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and test published amd64 and arm64 images
+        run: |
+          set -euo pipefail
+          img="ghcr.io/sajadabedi/reeleel:${{ github.ref_name }}"
+          for arch in amd64 arm64; do
+            docker pull --platform "linux/${arch}" "$img"
+            docker run --rm --platform "linux/${arch}" "$img" --version
+            docker run --rm --platform "linux/${arch}" --entrypoint yt-dlp "$img" --version
+            docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | head -n 1
+          done
+
+      - name: Test published image via scripts/install.sh in clean temp dir
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          mkdir -p "${tmp}/media"
+          docker0_gw="$(ip -4 addr show docker0 | awk '/inet / {print $2}' | cut -d/ -f1)"
+          python3 - <<'PY' &
+          import json, http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path == "/System/Info":
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"ServerName":"ReleaseJF","Version":"10.10.3","Id":"1"}).encode())
+                  else:
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"Items":[],"TotalRecordCount":0}).encode())
+              def log_message(self, *args): pass
+          http.server.HTTPServer(("0.0.0.0", 18098), H).serve_forever()
+          PY
+          jf_pid=$!
+
+          NONINTERACTIVE=1 \
+          INSTALL_DIR="${tmp}/install" \
+          IMAGE_REPO="ghcr.io/sajadabedi/reeleel" \
+          IMAGE_TAG="${{ github.ref_name }}" \
+          HOST_MEDIA_PATH="${tmp}/media" \
+          JELLYFIN_URL="http://${docker0_gw}:18098" \
+          JELLYFIN_API_KEY="release-smoke-key" \
+          LISTEN_PORT="17891" \
+          bash scripts/install.sh
+
+          curl -fsS http://127.0.0.1:17891/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:17891/readyz | grep -q '"ready":true'
+
+          docker compose -f "${tmp}/install/docker-compose.yml" --env-file "${tmp}/install/.env" down -v
+          kill "$jf_pid" || true
+          rm -rf "$tmp"

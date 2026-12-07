@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test and Vet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Run unit and integration tests
+        run: go test -v ./...
+
+      - name: Run race detector
+        run: go test -race ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Validate installer script and OpenAPI YAML
+        run: |
+          bash -n scripts/install.sh
+          shellcheck scripts/install.sh
+          python3 -c 'import yaml; data = yaml.safe_load(open("api/openapi.yaml")); assert data["openapi"] == "3.1.0"'
+
+  docker-smoke:
+    name: Multi-Arch Docker & Installer Smoke
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: reeleel:smoke-amd64
+          build-args: |
+            VERSION=v0.1.0-ci
+            COMMIT=${{ github.sha }}
+
+      - name: Build linux/arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: reeleel:smoke-arm64
+          build-args: |
+            VERSION=v0.1.0-ci
+            COMMIT=${{ github.sha }}
+
+      - name: Verify tools and container runtime on amd64 and arm64
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            img="reeleel:smoke-${arch}"
+            echo "=== Testing ${img} ==="
+            uid_out="$(docker run --rm --platform "linux/${arch}" --entrypoint sh "$img" -c 'id -u; id -g')"
+            echo "$uid_out"
+            test "$(echo "$uid_out" | tr '\n' ':')" = "1000:1000:"
+
+            docker run --rm --platform "linux/${arch}" "$img" --version
+            docker run --rm --platform "linux/${arch}" --entrypoint yt-dlp "$img" --version
+            docker run --rm --platform "linux/${arch}" --entrypoint ffmpeg "$img" -version | head -n 1
+            docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | head -n 1
+
+            tmp="$(mktemp -d)"
+            mkdir -p "${tmp}/media/Movies/Test (2025)" "${tmp}/config"
+            chmod 0777 "${tmp}/config" "${tmp}/media"
+
+            python3 - <<'PY' "${tmp}" &
+          import json, http.server, sys
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  auth = self.headers.get("Authorization", "")
+                  if "Token=\"ci-jf-secret\"" not in auth:
+                      self.send_response(401); self.end_headers(); return
+                  if self.path == "/System/Info":
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"ServerName":"MockJF","Version":"10.10.3","Id":"1"}).encode())
+                  else:
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"Items":[],"TotalRecordCount":0}).encode())
+              def log_message(self, *args): pass
+          http.server.HTTPServer(("127.0.0.1", 18096), H).serve_forever()
+          PY
+            jf_pid=$!
+
+            docker run -d --name "smoke-${arch}" --platform "linux/${arch}" \
+              --network host \
+              -e JELLYFIN_URL=http://127.0.0.1:18096 \
+              -e JELLYFIN_API_KEY=ci-jf-secret \
+              -e SERVICE_API_TOKEN=ci-svc-token \
+              -e MEDIA_PATH=/data \
+              -e CONFIG_PATH=/config \
+              -e STARTUP_SCAN_DELAY=24h \
+              -v "${tmp}/media:/data:rw" \
+              -v "${tmp}/config:/config:rw" \
+              "$img"
+
+            ready="false"
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:7890/healthz >/dev/null 2>&1; then
+                ready="true"
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$ready" != "true" ]]; then
+              docker logs "smoke-${arch}" || true
+              kill "$jf_pid" || true
+              exit 1
+            fi
+
+            curl -fsS http://127.0.0.1:7890/readyz | grep -q '"ready":true'
+            status_json="$(curl -fsS -H 'Authorization: Bearer ci-svc-token' http://127.0.0.1:7890/api/v1/status)"
+            echo "$status_json" | grep -q '"reachable":true'
+            ! echo "$status_json" | grep -q 'ci-jf-secret'
+            docker exec "smoke-${arch}" /usr/local/bin/reeleel healthcheck
+
+            docker rm -f "smoke-${arch}"
+            kill "$jf_pid" || true
+            rm -rf "$tmp"
+          done
+
+      - name: Test scripts/install.sh in clean temporary directory
+        run: |
+          set -euo pipefail
+          docker tag reeleel:smoke-amd64 ghcr.io/sajadabedi/reeleel:smoke-local
+          tmp="$(mktemp -d)"
+          mkdir -p "${tmp}/media"
+
+          docker0_gw="$(ip -4 addr show docker0 | awk '/inet / {print $2}' | cut -d/ -f1)"
+          python3 - <<'PY' &
+          import json, http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  auth = self.headers.get("Authorization", "")
+                  if "Token=\"install-secret-key\"" not in auth:
+                      self.send_response(401); self.end_headers(); return
+                  if self.path == "/System/Info":
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"ServerName":"InstallJF","Version":"10.10.3","Id":"1"}).encode())
+                  else:
+                      self.send_response(200); self.end_headers()
+                      self.wfile.write(json.dumps({"Items":[],"TotalRecordCount":0}).encode())
+              def log_message(self, *args): pass
+          http.server.HTTPServer(("0.0.0.0", 18097), H).serve_forever()
+          PY
+          jf_pid=$!
+
+          NONINTERACTIVE=1 \
+          INSTALL_DIR="${tmp}/install" \
+          IMAGE_REPO="ghcr.io/sajadabedi/reeleel" \
+          IMAGE_TAG="smoke-local" \
+          SKIP_PULL="true" \
+          HOST_MEDIA_PATH="${tmp}/media" \
+          JELLYFIN_URL="http://${docker0_gw}:18097" \
+          JELLYFIN_API_KEY="install-secret-key" \
+          AUTO_DOWNLOAD="false" \
+          MAX_HEIGHT="1080" \
+          LISTEN_PORT="17890" \
+          bash scripts/install.sh | tee "${tmp}/install.log"
+
+          test "$(stat -c '%a' "${tmp}/install/.env")" = "600"
+          ! grep -q "install-secret-key" "${tmp}/install.log"
+          curl -fsS http://127.0.0.1:17890/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:17890/readyz | grep -q '"ready":true'
+
+          docker compose -f "${tmp}/install/docker-compose.yml" --env-file "${tmp}/install/.env" down -v
+          kill "$jf_pid" || true
+          rm -rf "$tmp"

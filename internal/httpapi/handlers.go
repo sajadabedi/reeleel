@@ -1,0 +1,523 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sajadabedi/reeleel/api"
+	"github.com/sajadabedi/reeleel/internal/candidates"
+	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/library"
+	"github.com/sajadabedi/reeleel/internal/scanner"
+)
+
+type apiErrorEnvelope struct {
+	Error apiErrorBody `json:"error"`
+}
+
+type apiErrorBody struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"version":        s.cfg.Version,
+		"uptime_seconds": time.Since(s.startedAt).Seconds(),
+	})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	checks := make(map[string]string)
+	ready := true
+
+	if err := s.db.Ping(ctx); err != nil {
+		ready = false
+		checks["database"] = "error: " + s.redactor.Error(err)
+	} else {
+		checks["database"] = "ok"
+	}
+
+	if info, err := os.Stat(s.cfg.MediaPath); err != nil || !info.IsDir() {
+		ready = false
+		if err != nil {
+			checks["media_path"] = "error: " + s.redactor.Error(err)
+		} else {
+			checks["media_path"] = "error: not a directory"
+		}
+	} else {
+		checks["media_path"] = "ok"
+	}
+
+	if s.skipBinaryChecks {
+		checks["binaries"] = "ok"
+	} else {
+		if _, err := exec.LookPath(s.cfg.YTDLPBin); err != nil {
+			ready = false
+			checks["binaries"] = "error: yt-dlp not found"
+		} else if _, err := exec.LookPath(s.cfg.FFProbeBin); err != nil {
+			ready = false
+			checks["binaries"] = "error: ffprobe not found"
+		} else {
+			checks["binaries"] = "ok"
+		}
+	}
+
+	if _, err := s.jf.GetSystemInfo(ctx); err != nil {
+		ready = false
+		checks["jellyfin"] = "error: " + s.redactor.Error(err)
+	} else {
+		checks["jellyfin"] = "ok"
+	}
+
+	status := http.StatusOK
+	if !ready {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]any{
+		"ready":  ready,
+		"checks": checks,
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	invStats, err := s.db.GetItemStats(ctx)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+	jobCounts, err := s.db.GetJobCounts(ctx)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+
+	jfCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	jfStatus := map[string]any{"reachable": false}
+	if info, jfErr := s.jf.GetSystemInfo(jfCtx); jfErr != nil {
+		jfStatus["error"] = s.redactor.Error(jfErr)
+	} else {
+		jfStatus["reachable"] = true
+		jfStatus["server_name"] = info.ServerName
+		jfStatus["version"] = info.Version
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":        s.cfg.Version,
+		"started_at":     s.startedAt.UTC(),
+		"uptime_seconds": time.Since(s.startedAt).Seconds(),
+		"jellyfin":       jfStatus,
+		"config":         s.cfg.Summary(),
+		"inventory":      invStats,
+		"jobs":           jobCounts,
+		"worker":         s.jobs.Status(),
+		"scanner":        s.scanner.Status(),
+	})
+}
+
+type scanRequest struct {
+	DryRun       bool     `json:"dry_run"`
+	QueueMissing *bool    `json:"queue_missing"`
+	ItemIDs      []string `json:"item_ids"`
+	Limit        int      `json:"limit"`
+}
+
+func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
+	var req scanRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	queueMissing := s.cfg.AutoDownload
+	if req.QueueMissing != nil {
+		queueMissing = *req.QueueMissing
+	}
+	if req.DryRun {
+		queueMissing = false
+	}
+
+	summary, err := s.scanner.RunScan(r.Context(), scanner.ScanOptions{
+		DryRun:       req.DryRun,
+		QueueMissing: queueMissing,
+		ItemIDs:      req.ItemIDs,
+		Limit:        req.Limit,
+		Source:       "api",
+	})
+	if err != nil {
+		writeError(w, r, http.StatusBadGateway, "scan_failed", s.redactor.Error(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var filter database.ItemFilter
+
+	if rawMissing := strings.TrimSpace(q.Get("missing")); rawMissing != "" {
+		b, err := strconv.ParseBool(rawMissing)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "missing must be true or false")
+			return
+		}
+		filter.Missing = &b
+	}
+	filter.Type = strings.TrimSpace(q.Get("type"))
+	filter.Query = strings.TrimSpace(q.Get("q"))
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "limit must be a positive integer")
+			return
+		}
+		filter.Limit = n
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		n, err := strconv.Atoi(rawOffset)
+		if err != nil || n < 0 {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "offset must be a non-negative integer")
+			return
+		}
+		filter.Offset = n
+	}
+
+	items, err := s.db.ListItems(r.Context(), filter)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+	if items == nil {
+		items = []database.ItemRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
+}
+
+func (s *Server) handleGetItem(w http.ResponseWriter, r *http.Request) {
+	itemID := r.PathValue("itemId")
+	item, err := s.db.GetItem(r.Context(), itemID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "item_not_found", "item not found in inventory; trigger /api/v1/scan first")
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+
+	var downloaded *database.DownloadedTrailerRecord
+	if rec, dlErr := s.db.GetDownloadedTrailer(r.Context(), itemID); dlErr == nil {
+		downloaded = rec
+	}
+	var activeJob *database.JobRecord
+	if j, jErr := s.db.GetActiveJobForItem(r.Context(), itemID); jErr == nil {
+		activeJob = j
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item":               item,
+		"downloaded_trailer": downloaded,
+		"active_job":         activeJob,
+	})
+}
+
+func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
+	itemID := r.PathValue("itemId")
+	jfItem, err := s.loadJellyfinItem(r.Context(), itemID)
+	if err != nil {
+		if errors.Is(err, jellyfin.ErrNotFound) || errors.Is(err, database.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "item_not_found", "item not found")
+			return
+		}
+		writeError(w, r, http.StatusBadGateway, "jellyfin_error", s.redactor.Error(err))
+		return
+	}
+
+	ranked, err := s.discoverer.Discover(r.Context(), *jfItem)
+	if err != nil {
+		writeError(w, r, http.StatusBadGateway, "candidate_discovery_failed", s.redactor.Error(err))
+		return
+	}
+	if ranked == nil {
+		ranked = []candidates.Candidate{}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item_id":    jfItem.Id,
+		"item_name":  jfItem.Name,
+		"candidates": ranked,
+		"count":      len(ranked),
+	})
+}
+
+type downloadRequest struct {
+	CandidateURL string `json:"candidate_url"`
+	VideoID      string `json:"video_id"`
+	Force        bool   `json:"force"`
+	MaxHeight    int    `json:"max_height"`
+}
+
+func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
+	itemID := r.PathValue("itemId")
+	var req downloadRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	if req.MaxHeight != 0 && req.MaxHeight != 720 && req.MaxHeight != 1080 {
+		writeError(w, r, http.StatusBadRequest, "invalid_max_height", "max_height must be 720 or 1080")
+		return
+	}
+
+	jfItem, err := s.loadJellyfinItem(r.Context(), itemID)
+	if err != nil {
+		if errors.Is(err, jellyfin.ErrNotFound) || errors.Is(err, database.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "item_not_found", "item not found")
+			return
+		}
+		writeError(w, r, http.StatusBadGateway, "jellyfin_error", s.redactor.Error(err))
+		return
+	}
+
+	mediaDir, err := library.ResolveMediaDir(s.cfg.MediaPath, jfItem.Type, jfItem.Path)
+	if err != nil {
+		writeError(w, r, http.StatusUnprocessableEntity, "invalid_media_path", err.Error())
+		return
+	}
+
+	localTrailers, _ := library.DetectLocalTrailers(mediaDir, s.cfg.TrailerDirName)
+	if len(localTrailers) > 0 && !req.Force {
+		writeError(w, r, http.StatusConflict, "local_trailer_exists", "a local trailer already exists; pass force=true to replace it")
+		return
+	}
+
+	// Ensure item exists in inventory DB so status/detail views stay consistent.
+	dbRec := database.ItemRecord{
+		JellyfinID:      jfItem.Id,
+		Name:            jfItem.Name,
+		Type:            jfItem.Type,
+		ProductionYear:  jfItem.ProductionYear,
+		Path:            jfItem.Path,
+		MediaDir:        mediaDir,
+		ProviderIds:     jfItem.ProviderIds,
+		HasLocalTrailer: len(localTrailers) > 0,
+		LocalTrailers:   localTrailers,
+		LastScannedAt:   time.Now().UTC(),
+	}
+	for _, rt := range jfItem.RemoteTrailers {
+		dbRec.RemoteTrailers = append(dbRec.RemoteTrailers, database.RemoteTrailerRecord{Name: rt.Name, Url: rt.Url})
+	}
+	_ = s.db.UpsertItem(r.Context(), dbRec)
+
+	job, err := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
+		ItemID:       jfItem.Id,
+		ItemName:     jfItem.Name,
+		ItemType:     jfItem.Type,
+		CandidateURL: req.CandidateURL,
+		VideoID:      req.VideoID,
+		Force:        req.Force,
+		MaxHeight:    req.MaxHeight,
+		Source:       "manual",
+	})
+	if err != nil {
+		if errors.Is(err, database.ErrActiveJobExists) {
+			writeError(w, r, http.StatusConflict, "active_job_exists", "an active download job already exists for this item")
+			return
+		}
+		if errors.Is(err, candidates.ErrInvalidCandidateURL) {
+			writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", err.Error())
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, "enqueue_failed", s.redactor.Error(err))
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var filter database.JobFilter
+	filter.State = strings.TrimSpace(q.Get("state"))
+	filter.ItemID = strings.TrimSpace(q.Get("item_id"))
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "limit must be a positive integer")
+			return
+		}
+		filter.Limit = n
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		n, err := strconv.Atoi(rawOffset)
+		if err != nil || n < 0 {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "offset must be a non-negative integer")
+			return
+		}
+		filter.Offset = n
+	}
+
+	jobList, err := s.db.ListJobs(r.Context(), filter)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+	if jobList == nil {
+		jobList = []database.JobRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs":  jobList,
+		"count": len(jobList),
+	})
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("jobId")
+	job, err := s.db.GetJob(r.Context(), jobID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "job_not_found", "job not found")
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+}
+
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("jobId")
+	job, err := s.jobs.Cancel(r.Context(), jobID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "job_not_found", "job not found")
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, "cancel_failed", s.redactor.Error(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+}
+
+type jellyfinWebhookPayload struct {
+	NotificationType string `json:"NotificationType"`
+	ItemId           string `json:"ItemId"`
+	Item             *struct {
+		Id string `json:"Id"`
+	} `json:"Item"`
+}
+
+func (s *Server) handleJellyfinWebhook(w http.ResponseWriter, r *http.Request) {
+	var payload jellyfinWebhookPayload
+	if err := decodeOptionalJSON(r, &payload); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	itemID := strings.TrimSpace(payload.ItemId)
+	if itemID == "" && payload.Item != nil {
+		itemID = strings.TrimSpace(payload.Item.Id)
+	}
+	if itemID == "" {
+		writeError(w, r, http.StatusBadRequest, "missing_item_id", "ItemId or Item.Id is required")
+		return
+	}
+
+	s.bgWG.Add(1)
+	go func(id string) {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
+		defer cancel()
+		_, _ = s.scanner.ScanSingleItem(ctx, id, s.cfg.AutoDownload, "webhook")
+	}(itemID)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"item_id":  itemID,
+	})
+}
+
+func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(api.OpenAPISpec)
+}
+
+func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error) {
+	if item, err := s.jf.GetItem(ctx, itemID); err == nil && item != nil {
+		return item, nil
+	} else if errors.Is(err, jellyfin.ErrNotFound) {
+		return nil, err
+	}
+
+	// Fall back to cached inventory if Jellyfin is transiently unavailable.
+	rec, dbErr := s.db.GetItem(ctx, itemID)
+	if dbErr != nil {
+		return nil, dbErr
+	}
+	jfItem := &jellyfin.MediaItem{
+		Id:             rec.JellyfinID,
+		Name:           rec.Name,
+		Type:           rec.Type,
+		ProductionYear: rec.ProductionYear,
+		Path:           rec.Path,
+		ProviderIds:    rec.ProviderIds,
+	}
+	for _, rt := range rec.RemoteTrailers {
+		jfItem.RemoteTrailers = append(jfItem.RemoteTrailers, jellyfin.RemoteTrailer{Name: rt.Name, Url: rt.Url})
+	}
+	return jfItem, nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
+	writeJSON(w, status, apiErrorEnvelope{
+		Error: apiErrorBody{
+			Code:      code,
+			Message:   msg,
+			RequestID: requestIDFromContext(r.Context()),
+		},
+	})
+}

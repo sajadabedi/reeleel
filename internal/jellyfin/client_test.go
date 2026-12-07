@@ -1,0 +1,138 @@
+package jellyfin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/sajadabedi/reeleel/internal/config"
+)
+
+func TestClientAuthPaginationRefreshAndRedaction(t *testing.T) {
+	const apiKey = "super-secret-jf-token"
+	var refreshedID string
+	var authHeaders []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		authHeaders = append(authHeaders, auth)
+		if !strings.HasPrefix(auth, "MediaBrowser ") || !strings.Contains(auth, `Token="`+apiKey+`"`) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized token=" + apiKey))
+			return
+		}
+		if r.Header.Get("X-Emby-Token") != "" || r.URL.Query().Get("api_key") != "" {
+			t.Fatalf("unexpected legacy token transport on request %s", r.URL.String())
+		}
+
+		switch r.URL.Path {
+		case "/System/Info":
+			_ = json.NewEncoder(w).Encode(SystemInfo{ServerName: "PiFin", Version: "10.10.3", Id: "srv-1"})
+		case "/Items":
+			if ids := r.URL.Query().Get("Ids"); ids != "" {
+				if ids == "missing" {
+					_ = json.NewEncoder(w).Encode(itemsResponse{Items: nil, TotalRecordCount: 0})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(itemsResponse{
+					Items: []MediaItem{{Id: ids, Name: "Sintel", Type: "Movie", Path: "/data/Movies/Sintel (2010)/Sintel (2010).mkv"}},
+					TotalRecordCount: 1,
+				})
+				return
+			}
+			start, _ := strconv.Atoi(r.URL.Query().Get("StartIndex"))
+			all := []MediaItem{
+				{Id: "1", Name: "Movie One", Type: "Movie", ProductionYear: 2024, Path: "/data/Movies/Movie One/Movie One.mkv"},
+				{Id: "2", Name: "Show Two", Type: "Series", ProductionYear: 2023, Path: "/data/Shows/Show Two"},
+				{Id: "3", Name: "Movie Three", Type: "Movie", ProductionYear: 2022, Path: "/data/Movies/Movie Three/Movie Three.mkv"},
+			}
+			end := start + 2
+			if end > len(all) {
+				end = len(all)
+			}
+			var slice []MediaItem
+			if start < len(all) {
+				slice = all[start:end]
+			}
+			_ = json.NewEncoder(w).Encode(itemsResponse{
+				Items:            slice,
+				TotalRecordCount: len(all),
+				StartIndex:       start,
+			})
+		case "/Items/1/Refresh":
+			if r.Method != http.MethodPost {
+				t.Fatalf("expected POST for refresh, got %s", r.Method)
+			}
+			refreshedID = "1"
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{
+		BaseURL:  srv.URL,
+		APIKey:   apiKey,
+		Version:  "v0.1.0",
+		PageSize: 2,
+		Redactor: config.NewRedactor(apiKey),
+	})
+
+	ctx := context.Background()
+	info, err := client.GetSystemInfo(ctx)
+	if err != nil {
+		t.Fatalf("GetSystemInfo failed: %v", err)
+	}
+	if info.ServerName != "PiFin" {
+		t.Fatalf("unexpected server name %q", info.ServerName)
+	}
+
+	items, err := client.ListMediaItems(ctx)
+	if err != nil {
+		t.Fatalf("ListMediaItems failed: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 paginated items, got %d", len(items))
+	}
+
+	item, err := client.GetItem(ctx, "1")
+	if err != nil {
+		t.Fatalf("GetItem failed: %v", err)
+	}
+	if item.Name != "Sintel" {
+		t.Fatalf("unexpected item name %q", item.Name)
+	}
+
+	if _, err := client.GetItem(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	if err := client.RefreshItem(ctx, "1"); err != nil {
+		t.Fatalf("RefreshItem failed: %v", err)
+	}
+	if refreshedID != "1" {
+		t.Fatalf("expected item 1 refresh call")
+	}
+
+	// Verify secret redaction when server echoes secret on error.
+	badClient := NewClient(Options{
+		BaseURL:  srv.URL,
+		APIKey:   apiKey,
+		Redactor: config.NewRedactor(apiKey),
+	})
+	badClient.apiKey = "wrong-token"
+	// Make server leak apiKey in unauthorized body by using a custom client hitting srv with wrong key.
+	_, err = badClient.GetSystemInfo(ctx)
+	if err == nil {
+		t.Fatal("expected error with invalid key")
+	}
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+}

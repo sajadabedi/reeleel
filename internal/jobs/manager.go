@@ -1,0 +1,628 @@
+package jobs
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/candidates"
+	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/downloader"
+	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/library"
+)
+
+// JellyfinClient defines the Jellyfin operations required by the job manager.
+type JellyfinClient interface {
+	GetItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error)
+	RefreshItem(ctx context.Context, itemID string) error
+}
+
+// EnqueueRequest captures parameters for queuing a trailer download job.
+type EnqueueRequest struct {
+	ItemID       string
+	ItemName     string
+	ItemType     string
+	CandidateURL string
+	VideoID      string
+	Force        bool
+	MaxHeight    int
+	Source       string
+}
+
+// RuntimeStatus reports live worker and cooldown status.
+type RuntimeStatus struct {
+	Workers         int        `json:"workers"`
+	ActiveJobs      int        `json:"active_jobs"`
+	RateLimitStreak int        `json:"rate_limit_streak"`
+	CooldownUntil   *time.Time `json:"cooldown_until,omitempty"`
+}
+
+// Manager schedules and executes trailer download jobs persisted in SQLite.
+type Manager struct {
+	cfg        config.Config
+	db         *database.DB
+	jf         JellyfinClient
+	discoverer *candidates.Discoverer
+	downloader *downloader.Downloader
+	redactor   *config.Redactor
+	logger     *slog.Logger
+	retry      RetryPolicy
+	pollEvery  time.Duration
+	nowFn      func() time.Time
+
+	notifyCh chan struct{}
+
+	mu              sync.Mutex
+	started         bool
+	cancelAll       context.CancelFunc
+	wg              sync.WaitGroup
+	activeCancels   map[string]context.CancelFunc
+	lastYouTubeDL   time.Time
+	cooldownUntil   time.Time
+	rateLimitStreak int
+}
+
+// ManagerOptions customizes Manager dependencies and testing hooks.
+type ManagerOptions struct {
+	Config      config.Config
+	DB          *database.DB
+	Jellyfin    JellyfinClient
+	Discoverer  *candidates.Discoverer
+	Downloader  *downloader.Downloader
+	Redactor    *config.Redactor
+	Logger      *slog.Logger
+	RetryPolicy *RetryPolicy
+	PollEvery   time.Duration
+	NowFunc     func() time.Time
+}
+
+// NewManager creates a download job Manager.
+func NewManager(opts ManagerOptions) *Manager {
+	policy := DefaultRetryPolicy()
+	if opts.RetryPolicy != nil {
+		policy = *opts.RetryPolicy
+	}
+	pollEvery := opts.PollEvery
+	if pollEvery <= 0 {
+		pollEvery = 2 * time.Second
+	}
+	nowFn := opts.NowFunc
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	redactor := opts.Redactor
+	if redactor == nil {
+		redactor = opts.Config.NewRedactor()
+	}
+
+	return &Manager{
+		cfg:           opts.Config,
+		db:            opts.DB,
+		jf:            opts.Jellyfin,
+		discoverer:    opts.Discoverer,
+		downloader:    opts.Downloader,
+		redactor:      redactor,
+		logger:        logger,
+		retry:         policy,
+		pollEvery:     pollEvery,
+		nowFn:         nowFn,
+		notifyCh:      make(chan struct{}, 1),
+		activeCancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// Start recovers interrupted jobs, cleans orphaned staging files, and launches worker goroutines.
+func (m *Manager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.cancelAll = cancel
+	m.started = true
+	m.mu.Unlock()
+
+	recovered, err := m.db.RecoverInterruptedJobs(runCtx)
+	if err != nil {
+		cancel()
+		return fmt.Errorf("recover interrupted jobs: %w", err)
+	}
+	for _, job := range recovered {
+		if item, itemErr := m.db.GetItem(runCtx, job.JellyfinItemID); itemErr == nil && item.MediaDir != "" {
+			trailerDir := filepath.Join(item.MediaDir, m.cfg.TrailerDirName)
+			downloader.CleanupJobTempFiles(trailerDir, job.ID)
+		}
+		m.logger.Info("recovered interrupted job", "job_id", job.ID, "item_id", job.JellyfinItemID)
+	}
+
+	workers := m.cfg.Concurrency
+	if workers < 1 {
+		workers = 1
+	}
+	for i := 0; i < workers; i++ {
+		m.wg.Add(1)
+		go m.workerLoop(runCtx, i+1)
+	}
+	m.wake()
+	return nil
+}
+
+// Shutdown stops workers gracefully and waits up to ctx deadline.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	cancel := m.cancelAll
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Enqueue validates and persists a download job, rejecting duplicates for active items.
+func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.JobRecord, error) {
+	if strings.TrimSpace(req.ItemID) == "" {
+		return database.JobRecord{}, fmt.Errorf("item ID is required")
+	}
+
+	candidateURL := strings.TrimSpace(req.CandidateURL)
+	videoID := strings.TrimSpace(req.VideoID)
+	if candidateURL != "" {
+		normURL, vid, err := candidates.NormalizeCandidateInput(candidateURL)
+		if err != nil {
+			return database.JobRecord{}, err
+		}
+		candidateURL = normURL
+		if videoID == "" {
+			videoID = vid
+		}
+	} else if videoID != "" {
+		normURL, vid, err := candidates.NormalizeCandidateInput(videoID)
+		if err != nil {
+			return database.JobRecord{}, err
+		}
+		candidateURL = normURL
+		videoID = vid
+	}
+
+	maxHeight := req.MaxHeight
+	if maxHeight == 0 {
+		maxHeight = m.cfg.MaxHeight
+	}
+	if maxHeight != 720 && maxHeight != 1080 {
+		return database.JobRecord{}, fmt.Errorf("max_height must be 720 or 1080, got %d", maxHeight)
+	}
+
+	rec := database.JobRecord{
+		ID:             newJobID(),
+		JellyfinItemID: req.ItemID,
+		ItemName:       req.ItemName,
+		ItemType:       req.ItemType,
+		CandidateURL:   candidateURL,
+		YouTubeVideoID: videoID,
+		State:          database.JobStateQueued,
+		Force:          req.Force,
+		MaxHeight:      maxHeight,
+		MaxAttempts:    m.retry.TransientMaxAttempts,
+		NextAttemptAt:  m.nowFn(),
+		Source:         req.Source,
+	}
+
+	created, err := m.db.CreateJob(ctx, rec)
+	if err != nil {
+		return database.JobRecord{}, err
+	}
+	m.wake()
+	return created, nil
+}
+
+// Cancel marks a job cancelled in SQLite and aborts active execution if running.
+func (m *Manager) Cancel(ctx context.Context, jobID string) (*database.JobRecord, error) {
+	rec, err := m.db.CancelJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	cancelFn := m.activeCancels[jobID]
+	m.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	return rec, nil
+}
+
+// Status returns a live snapshot of worker activity and YouTube rate-limit cooldowns.
+func (m *Manager) Status() RuntimeStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var cooldown *time.Time
+	now := m.nowFn()
+	if !m.cooldownUntil.IsZero() && m.cooldownUntil.After(now) {
+		t := m.cooldownUntil
+		cooldown = &t
+	}
+	return RuntimeStatus{
+		Workers:         m.cfg.Concurrency,
+		ActiveJobs:      len(m.activeCancels),
+		RateLimitStreak: m.rateLimitStreak,
+		CooldownUntil:   cooldown,
+	}
+}
+
+func (m *Manager) wake() {
+	select {
+	case m.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) workerLoop(ctx context.Context, workerID int) {
+	defer m.wg.Done()
+
+	ticker := time.NewTicker(m.pollEvery)
+	defer ticker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		job, err := m.db.ClaimNextReadyJob(ctx, m.nowFn())
+		if err == nil && job != nil {
+			m.executeJob(ctx, workerID, *job)
+			continue
+		}
+		if err != nil && !errors.Is(err, database.ErrNotFound) && ctx.Err() == nil {
+			m.logger.Error("failed claiming next job", "worker", workerID, "err", m.redactor.Error(err))
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.notifyCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Manager) executeJob(parentCtx context.Context, workerID int, job database.JobRecord) {
+	jobCtx, cancelJob := context.WithCancel(parentCtx)
+	m.mu.Lock()
+	m.activeCancels[job.ID] = cancelJob
+	m.mu.Unlock()
+	defer func() {
+		cancelJob()
+		m.mu.Lock()
+		delete(m.activeCancels, job.ID)
+		m.mu.Unlock()
+	}()
+
+	log := m.logger.With("worker", workerID, "job_id", job.ID, "item_id", job.JellyfinItemID, "item", job.ItemName)
+
+	// Guard against immediate cancel race before worker started running.
+	if current, err := m.db.GetJob(jobCtx, job.ID); err == nil && current.State == database.JobStateCancelled {
+		return
+	}
+
+	itemRec, jfItem, mediaDir, err := m.resolveItemAndDir(jobCtx, job.JellyfinItemID)
+	if err != nil {
+		m.handleJobFailure(parentCtx, job, err, "")
+		return
+	}
+
+	// Re-check local trailers so we never overwrite manually supplied trailers unless force=true.
+	existing, detectErr := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName)
+	if detectErr == nil && len(existing) > 0 && !job.Force {
+		_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, existing)
+		if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, "", "", existing[0]); err != nil {
+			log.Warn("failed marking job completed for existing trailer", "err", m.redactor.Error(err))
+		} else {
+			log.Info("skipped download because local trailer already exists", "path", existing[0])
+		}
+		return
+	}
+
+	candidateURL := job.CandidateURL
+	videoID := job.YouTubeVideoID
+	if candidateURL == "" {
+		if m.discoverer == nil {
+			m.handleJobFailure(parentCtx, job, candidates.ErrNoSuitableCandidate, "")
+			return
+		}
+		ranked, discErr := m.discoverer.Discover(jobCtx, jfItem)
+		if discErr != nil {
+			m.handleJobFailure(parentCtx, job, discErr, "")
+			return
+		}
+		best, selErr := candidates.SelectBest(ranked)
+		if selErr != nil {
+			m.handleJobFailure(parentCtx, job, selErr, "")
+			return
+		}
+		candidateURL = best.URL
+		videoID = best.VideoID
+		if videoID == "" {
+			if extracted, ok := candidates.ExtractYouTubeID(candidateURL); ok {
+				videoID = extracted
+			}
+		}
+	}
+
+	if candidates.IsYouTubeURL(candidateURL) {
+		if err := m.waitYouTubePacing(jobCtx); err != nil {
+			m.handleJobFailure(parentCtx, job, err, "")
+			return
+		}
+	}
+
+	if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateDownloading, candidateURL, videoID, ""); err != nil {
+		m.handleJobFailure(parentCtx, job, err, "")
+		return
+	}
+
+	dlReq := downloader.DownloadRequest{
+		JobID:           job.ID,
+		CandidateURL:    candidateURL,
+		MediaRoot:       m.cfg.MediaPath,
+		MediaDir:        mediaDir,
+		TrailerDirName:  m.cfg.TrailerDirName,
+		TrailerFilename: m.cfg.TrailerFilename,
+		MaxHeight:       job.MaxHeight,
+		Force:           job.Force,
+		CookiesFile:     m.cfg.CookiesFile,
+		CommandTimeout:  m.cfg.CommandTimeout,
+		ProbeTimeout:    m.cfg.ProbeTimeout,
+	}
+
+	staged, err := m.downloader.Stage(jobCtx, dlReq)
+	if err != nil {
+		m.handleJobFailure(parentCtx, job, err, err.Error())
+		return
+	}
+
+	if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateValidating, candidateURL, videoID, ""); err != nil {
+		downloader.CleanupJobTempFiles(staged.TrailerDir, job.ID)
+		m.handleJobFailure(parentCtx, job, err, "")
+		return
+	}
+
+	res, err := m.downloader.ValidateAndCommit(jobCtx, dlReq, staged)
+	if err != nil {
+		if errors.Is(err, downloader.ErrLocalTrailerExists) {
+			if latest, dErr := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName); dErr == nil && len(latest) > 0 {
+				_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, latest)
+				_ = m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, candidateURL, videoID, latest[0])
+				log.Info("local trailer appeared during job; preserved existing file", "path", latest[0])
+				return
+			}
+		}
+		m.handleJobFailure(parentCtx, job, err, err.Error())
+		return
+	}
+
+	if candidates.IsYouTubeURL(candidateURL) {
+		m.mu.Lock()
+		m.lastYouTubeDL = m.nowFn()
+		m.rateLimitStreak = 0
+		m.cooldownUntil = time.Time{}
+		m.mu.Unlock()
+	}
+
+	if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateRefreshing, candidateURL, videoID, res.FinalPath); err != nil {
+		log.Warn("failed updating state to refreshing", "err", m.redactor.Error(err))
+	}
+
+	if m.jf != nil {
+		if refreshErr := m.refreshWithSingleRetry(jobCtx, itemRec.JellyfinID); refreshErr != nil {
+			log.Warn("jellyfin item refresh failed after validated trailer placement", "err", m.redactor.Error(refreshErr))
+		}
+	}
+
+	_ = m.db.UpsertDownloadedTrailer(jobCtx, database.DownloadedTrailerRecord{
+		JellyfinItemID:  itemRec.JellyfinID,
+		YouTubeVideoID:  videoID,
+		CandidateURL:    candidateURL,
+		FinalMediaPath:  res.FinalPath,
+		Width:           res.Width,
+		Height:          res.Height,
+		DurationSeconds: res.DurationSeconds,
+		VideoCodec:      res.VideoCodec,
+		AudioCodec:      res.AudioCodec,
+		SizeBytes:       res.SizeBytes,
+		DownloadedAt:    m.nowFn(),
+	})
+
+	trailers, _ := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName)
+	if len(trailers) == 0 {
+		trailers = []string{res.FinalPath}
+	}
+	_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, trailers)
+
+	if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, candidateURL, videoID, res.FinalPath); err != nil {
+		log.Error("failed marking job completed", "err", m.redactor.Error(err))
+		return
+	}
+	log.Info("trailer download completed", "path", res.FinalPath, "resolution", fmt.Sprintf("%dx%d", res.Width, res.Height))
+}
+
+func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (database.ItemRecord, jellyfin.MediaItem, string, error) {
+	var rec database.ItemRecord
+	var jfItem jellyfin.MediaItem
+	haveDB := false
+
+	if dbItem, err := m.db.GetItem(ctx, itemID); err == nil {
+		rec = *dbItem
+		haveDB = true
+		jfItem = itemRecordToJellyfin(rec)
+	}
+
+	if m.jf != nil {
+		if remoteItem, err := m.jf.GetItem(ctx, itemID); err == nil && remoteItem != nil {
+			jfItem = *remoteItem
+			if !haveDB {
+				rec = database.ItemRecord{
+					JellyfinID:     remoteItem.Id,
+					Name:           remoteItem.Name,
+					Type:           remoteItem.Type,
+					ProductionYear: remoteItem.ProductionYear,
+					Path:           remoteItem.Path,
+					ProviderIds:    remoteItem.ProviderIds,
+				}
+			} else {
+				rec.Name = remoteItem.Name
+				rec.Path = remoteItem.Path
+				rec.ProviderIds = remoteItem.ProviderIds
+			}
+			for _, rt := range remoteItem.RemoteTrailers {
+				rec.RemoteTrailers = append(rec.RemoteTrailers, database.RemoteTrailerRecord{Name: rt.Name, Url: rt.Url})
+			}
+		} else if !haveDB {
+			return database.ItemRecord{}, jellyfin.MediaItem{}, "", err
+		}
+	} else if !haveDB {
+		return database.ItemRecord{}, jellyfin.MediaItem{}, "", database.ErrNotFound
+	}
+
+	mediaDir, err := library.ResolveMediaDir(m.cfg.MediaPath, rec.Type, rec.Path)
+	if err != nil {
+		return database.ItemRecord{}, jellyfin.MediaItem{}, "", err
+	}
+	rec.MediaDir = mediaDir
+	return rec, jfItem, mediaDir, nil
+}
+
+func (m *Manager) waitYouTubePacing(ctx context.Context) error {
+	for {
+		now := m.nowFn()
+		m.mu.Lock()
+		var waitUntil time.Time
+		if !m.cooldownUntil.IsZero() && m.cooldownUntil.After(now) {
+			waitUntil = m.cooldownUntil
+		}
+		if m.cfg.DownloadDelay > 0 && !m.lastYouTubeDL.IsZero() {
+			nextDL := m.lastYouTubeDL.Add(m.cfg.DownloadDelay)
+			if nextDL.After(waitUntil) {
+				waitUntil = nextDL
+			}
+		}
+		m.mu.Unlock()
+
+		if waitUntil.IsZero() || !waitUntil.After(now) {
+			return nil
+		}
+		delay := waitUntil.Sub(now)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *Manager) refreshWithSingleRetry(ctx context.Context, itemID string) error {
+	err := m.jf.RefreshItem(ctx, itemID)
+	if err == nil {
+		return nil
+	}
+	timer := time.NewTimer(2 * time.Second)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return err
+	case <-timer.C:
+	}
+	return m.jf.RefreshItem(ctx, itemID)
+}
+
+func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRecord, err error, stderr string) {
+	if parentCtx.Err() != nil {
+		// Service shutting down: leave row non-terminal so next boot recovers it cleanly.
+		return
+	}
+	if current, dbErr := m.db.GetJob(parentCtx, job.ID); dbErr == nil && current.State == database.JobStateCancelled {
+		return
+	}
+
+	redactedMsg := m.redactor.Error(err)
+	class := downloader.ClassifyError(err, stderr)
+	if errors.Is(err, candidates.ErrNoSuitableCandidate) || errors.Is(err, candidates.ErrInvalidCandidateURL) || errors.Is(err, jellyfin.ErrNotFound) {
+		class = downloader.ErrorClassPermanent
+	}
+
+	if class == downloader.ErrorClassRateLimited {
+		m.mu.Lock()
+		m.rateLimitStreak++
+		cd := RateLimitCooldown(m.rateLimitStreak)
+		until := m.nowFn().Add(cd)
+		if until.After(m.cooldownUntil) {
+			m.cooldownUntil = until
+		}
+		m.mu.Unlock()
+		m.logger.Warn("youtube rate limit / bot check detected; activating cooldown", "cooldown", cd.String(), "job_id", job.ID)
+	}
+
+	decision := m.retry.Decide(class, job.AttemptCount)
+	if decision.Retry {
+		nextAt := m.nowFn().Add(decision.Delay)
+		if requeueErr := m.db.RequeueJobWithBackoff(parentCtx, job.ID, nextAt, decision.MaxAttempts, redactedMsg, string(class)); requeueErr != nil {
+			m.logger.Error("failed requeuing job", "job_id", job.ID, "err", m.redactor.Error(requeueErr))
+		} else {
+			m.logger.Warn("scheduled job retry", "job_id", job.ID, "attempt", job.AttemptCount, "class", class, "next_attempt_at", nextAt)
+		}
+		return
+	}
+
+	if failErr := m.db.FailJob(parentCtx, job.ID, redactedMsg, string(class)); failErr != nil {
+		m.logger.Error("failed marking job failed", "job_id", job.ID, "err", m.redactor.Error(failErr))
+	} else {
+		m.logger.Error("job failed", "job_id", job.ID, "class", class, "err", redactedMsg)
+	}
+}
+
+func itemRecordToJellyfin(rec database.ItemRecord) jellyfin.MediaItem {
+	out := jellyfin.MediaItem{
+		Id:             rec.JellyfinID,
+		Name:           rec.Name,
+		Type:           rec.Type,
+		ProductionYear: rec.ProductionYear,
+		Path:           rec.Path,
+		ProviderIds:    rec.ProviderIds,
+	}
+	for _, rt := range rec.RemoteTrailers {
+		out.RemoteTrailers = append(out.RemoteTrailers, jellyfin.RemoteTrailer{Name: rt.Name, Url: rt.Url})
+	}
+	return out
+}
+
+func newJobID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "job_" + hex.EncodeToString(b[:])
+}

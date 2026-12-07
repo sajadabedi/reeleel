@@ -1,0 +1,251 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/candidates"
+	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/downloader"
+	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/scanner"
+)
+
+type stubAPIJF struct {
+	items []jellyfin.MediaItem
+}
+
+func (s stubAPIJF) GetSystemInfo(_ context.Context) (*jellyfin.SystemInfo, error) {
+	return &jellyfin.SystemInfo{ServerName: "MockFin", Version: "10.10.0"}, nil
+}
+
+func (s stubAPIJF) ListMediaItems(_ context.Context) ([]jellyfin.MediaItem, error) {
+	return s.items, nil
+}
+
+func (s stubAPIJF) GetItem(_ context.Context, itemID string) (*jellyfin.MediaItem, error) {
+	for _, it := range s.items {
+		if it.Id == itemID {
+			cp := it
+			return &cp, nil
+		}
+	}
+	return nil, jellyfin.ErrNotFound
+}
+
+func (s stubAPIJF) RefreshItem(_ context.Context, _ string) error {
+	return nil
+}
+
+type fakeProbeCmd struct{}
+
+func (fakeProbeCmd) Run(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+	return []byte(`{"id":"8g18jFHCLXk","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":180,"language":"en","height":1080}`), nil, nil
+}
+
+func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const apiToken = "service-bearer-secret"
+	cfg := config.Config{
+		JellyfinURL:     "http://localhost:8096",
+		JellyfinAPIKey:  "jf-secret",
+		MediaPath:       mediaRoot,
+		ConfigPath:      configDir,
+		ListenAddr:      "127.0.0.1:0",
+		ServiceAPIToken: apiToken,
+		Concurrency:     1,
+		MaxHeight:       1080,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		CommandTimeout:  time.Minute,
+		ProbeTimeout:    10 * time.Second,
+		TZ:              "UTC",
+		Version:         "v0.1.0",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := stubAPIJF{
+		items: []jellyfin.MediaItem{
+			{
+				Id:             "dune-1",
+				Name:           "Dune",
+				Type:           "Movie",
+				ProductionYear: 2021,
+				Path:           filepath.Join(movieDir, "Dune (2021).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"}},
+			},
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(fakeProbeCmd{}, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(fakeProbeCmd{}, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	h := srv.Handler()
+
+	// Unauthenticated healthz and readyz must succeed.
+	for _, p := range []string{"/healthz", "/readyz"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d: %s", p, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-Request-Id") == "" {
+			t.Fatalf("expected X-Request-Id header on %s", p)
+		}
+	}
+
+	// /api/v1/status without token must fail with 401.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without token, got %d", rec.Code)
+		}
+	}
+
+	// Authenticated /api/v1/status succeeds and redacts secrets.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "jf-secret") || strings.Contains(body, apiToken) {
+			t.Fatalf("status endpoint leaked secret: %s", body)
+		}
+	}
+
+	// POST /api/v1/scan inventories Dune.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/scan", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scan expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// GET /api/v1/items?missing=true returns Dune.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/items?missing=true", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("items expected 200, got %d", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "dune-1") {
+			t.Fatalf("expected dune-1 in missing items: %s", rec.Body.String())
+		}
+	}
+
+	// GET /api/v1/items/dune-1/candidates returns scored candidate.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/items/dune-1/candidates", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("candidates expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"selected":true`) {
+			t.Fatalf("expected selected candidate: %s", rec.Body.String())
+		}
+	}
+
+	// POST /api/v1/items/dune-1/download queues job, then DELETE cancels it.
+	var jobID string
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/items/dune-1/download", bytes.NewBufferString(`{"candidate_url":"https://www.youtube.com/watch?v=8g18jFHCLXk","max_height":1080}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("download expected 202, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var parsed struct {
+			Job database.JobRecord `json:"job"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		jobID = parsed.Job.ID
+	}
+
+	{
+		req := httptest.NewRequest(http.MethodDelete, "/api/v1/jobs/"+jobID, nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("cancel expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"state":"cancelled"`) {
+			t.Fatalf("expected cancelled state, got: %s", rec.Body.String())
+		}
+	}
+
+	// OpenAPI spec endpoint works.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/openapi.yaml", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "openapi: 3.1.0") {
+			t.Fatalf("openapi expected 200 YAML, got %d", rec.Code)
+		}
+	}
+}

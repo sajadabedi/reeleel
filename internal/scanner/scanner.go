@@ -1,0 +1,438 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/library"
+)
+
+// JellyfinInventory defines the Jellyfin endpoints needed by the scanner.
+type JellyfinInventory interface {
+	ListMediaItems(ctx context.Context) ([]jellyfin.MediaItem, error)
+	GetItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error)
+}
+
+// JobQueuer defines job enqueuing operations needed by the scanner.
+type JobQueuer interface {
+	Enqueue(ctx context.Context, req jobs.EnqueueRequest) (database.JobRecord, error)
+}
+
+// ScanOptions controls a library scan invocation.
+type ScanOptions struct {
+	DryRun       bool     `json:"dry_run"`
+	QueueMissing bool     `json:"queue_missing"`
+	ItemIDs      []string `json:"item_ids,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+	Source       string   `json:"source,omitempty"`
+}
+
+// ScanSummary describes the outcome of a completed scan.
+type ScanSummary struct {
+	Source               string    `json:"source"`
+	DryRun               bool      `json:"dry_run"`
+	QueueMissing         bool      `json:"queue_missing"`
+	StartedAt            time.Time `json:"started_at"`
+	CompletedAt          time.Time `json:"completed_at"`
+	DurationMS           int64     `json:"duration_ms"`
+	TotalItems           int       `json:"total_items"`
+	AlreadyPresentCount  int       `json:"already_present_count"`
+	MissingCount         int       `json:"missing_count"`
+	QueuedCount          int       `json:"queued_count"`
+	SkippedExistingJob   int       `json:"skipped_existing_job"`
+	SkippedDuplicateDir  int       `json:"skipped_duplicate_dir"`
+	SkippedInvalidPath   int       `json:"skipped_invalid_path"`
+	SkippedNoCandidates  int       `json:"skipped_no_candidates"`
+	PrunedRemovedItems   int64     `json:"pruned_removed_items"`
+}
+
+// StatusSnapshot reports the scanner's latest state for /api/v1/status.
+type StatusSnapshot struct {
+	Scanning        bool         `json:"scanning"`
+	LastScanAt      *time.Time   `json:"last_scan_at,omitempty"`
+	LastScanError   string       `json:"last_scan_error,omitempty"`
+	LastScanSummary *ScanSummary `json:"last_scan_summary,omitempty"`
+}
+
+// Scanner coordinates Jellyfin inventory syncing, local trailer reconciliation, and job queuing.
+type Scanner struct {
+	cfg      config.Config
+	db       *database.DB
+	jf       JellyfinInventory
+	queuer   JobQueuer
+	redactor *config.Redactor
+	logger   *slog.Logger
+
+	scanMu    sync.Mutex
+	stateMu   sync.Mutex
+	scanning  bool
+	lastAt    time.Time
+	lastErr   string
+	lastSum   *ScanSummary
+	cancelSch context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+// New creates a Scanner.
+func New(cfg config.Config, db *database.DB, jf JellyfinInventory, queuer JobQueuer, redactor *config.Redactor, logger *slog.Logger) *Scanner {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if redactor == nil {
+		redactor = cfg.NewRedactor()
+	}
+	s := &Scanner{
+		cfg:      cfg,
+		db:       db,
+		jf:       jf,
+		queuer:   queuer,
+		redactor: redactor,
+		logger:   logger,
+	}
+	s.loadPersistedStatus(context.Background())
+	return s
+}
+
+// StartScheduler starts startup and periodic scans in the background.
+func (s *Scanner) StartScheduler(ctx context.Context) {
+	s.stateMu.Lock()
+	if s.cancelSch != nil {
+		s.stateMu.Unlock()
+		return
+	}
+	schCtx, cancel := context.WithCancel(ctx)
+	s.cancelSch = cancel
+	s.stateMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+
+		if s.cfg.StartupScanDelay > 0 {
+			timer := time.NewTimer(s.cfg.StartupScanDelay)
+			select {
+			case <-schCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		if schCtx.Err() != nil {
+			return
+		}
+		_, _ = s.RunScan(schCtx, ScanOptions{
+			QueueMissing: s.cfg.AutoDownload,
+			Source:       "startup",
+		})
+
+		if s.cfg.ScanInterval <= 0 {
+			return
+		}
+		ticker := time.NewTicker(s.cfg.ScanInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-schCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = s.RunScan(schCtx, ScanOptions{
+					QueueMissing: s.cfg.AutoDownload,
+					Source:       "scheduled",
+				})
+			}
+		}
+	}()
+}
+
+// StopScheduler stops background scheduled scans and waits for completion.
+func (s *Scanner) StopScheduler(ctx context.Context) error {
+	s.stateMu.Lock()
+	cancel := s.cancelSch
+	s.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ScanSingleItem scans a single Jellyfin item ID (for webhook or targeted refresh).
+func (s *Scanner) ScanSingleItem(ctx context.Context, itemID string, queueIfMissing bool, source string) (*ScanSummary, error) {
+	return s.RunScan(ctx, ScanOptions{
+		ItemIDs:      []string{itemID},
+		QueueMissing: queueIfMissing,
+		Source:       source,
+	})
+}
+
+// RunScan queries Jellyfin, reconciles filesystem trailer presence, and optionally queues missing items.
+func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, error) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+
+	started := time.Now().UTC()
+	source := opts.Source
+	if source == "" {
+		source = "manual"
+	}
+
+	s.setScanning(true)
+	defer s.setScanning(false)
+
+	var jfItems []jellyfin.MediaItem
+	var err error
+	fullScan := len(opts.ItemIDs) == 0
+
+	if fullScan {
+		jfItems, err = s.jf.ListMediaItems(ctx)
+	} else {
+		for _, id := range opts.ItemIDs {
+			it, getErr := s.jf.GetItem(ctx, id)
+			if getErr != nil {
+				err = getErr
+				break
+			}
+			if it != nil {
+				jfItems = append(jfItems, *it)
+			}
+		}
+	}
+
+	if err != nil {
+		redacted := s.redactor.Error(err)
+		s.recordError(ctx, redacted)
+		s.logger.Warn("scan failed querying jellyfin", "source", source, "err", redacted)
+		return nil, fmt.Errorf("scan failed: %s", redacted)
+	}
+
+	summary := &ScanSummary{
+		Source:       source,
+		DryRun:       opts.DryRun,
+		QueueMissing: opts.QueueMissing && !opts.DryRun,
+		StartedAt:    started,
+		TotalItems:   len(jfItems),
+	}
+
+	presentIDs := make(map[string]struct{}, len(jfItems))
+	queuedDirs := make(map[string]struct{})
+
+	for _, item := range jfItems {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		presentIDs[item.Id] = struct{}{}
+
+		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
+		if pathErr != nil {
+			summary.SkippedInvalidPath++
+			s.logger.Debug("skipping item with invalid/inaccessible path", "item_id", item.Id, "item", item.Name, "err", pathErr.Error())
+			continue
+		}
+
+		localTrailers, detectErr := library.DetectLocalTrailers(mediaDir, s.cfg.TrailerDirName)
+		if detectErr != nil {
+			summary.SkippedInvalidPath++
+			s.logger.Warn("failed inspecting local trailers", "item_id", item.Id, "dir", mediaDir, "err", detectErr.Error())
+			continue
+		}
+
+		hasLocal := len(localTrailers) > 0
+		rec := database.ItemRecord{
+			JellyfinID:      item.Id,
+			Name:            item.Name,
+			Type:            item.Type,
+			ProductionYear:  item.ProductionYear,
+			Path:            item.Path,
+			MediaDir:        mediaDir,
+			ProviderIds:     item.ProviderIds,
+			HasLocalTrailer: hasLocal,
+			LocalTrailers:   localTrailers,
+			LastScannedAt:   time.Now().UTC(),
+		}
+		for _, rt := range item.RemoteTrailers {
+			rec.RemoteTrailers = append(rec.RemoteTrailers, database.RemoteTrailerRecord{
+				Name: rt.Name,
+				Url:  rt.Url,
+			})
+		}
+
+		if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+			s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+			continue
+		}
+
+		if hasLocal {
+			summary.AlreadyPresentCount++
+			continue
+		}
+
+		summary.MissingCount++
+		if !summary.QueueMissing || s.queuer == nil {
+			continue
+		}
+		if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+			continue
+		}
+
+		if _, dupDir := queuedDirs[mediaDir]; dupDir {
+			summary.SkippedDuplicateDir++
+			continue
+		}
+
+		if !hasPotentialCandidate(item, s.cfg.TMDBAPIKey != "") {
+			summary.SkippedNoCandidates++
+			continue
+		}
+
+		_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
+			ItemID:    item.Id,
+			ItemName:  item.Name,
+			ItemType:  item.Type,
+			MaxHeight: s.cfg.MaxHeight,
+			Source:    source,
+		})
+		if qErr != nil {
+			if errors.Is(qErr, database.ErrActiveJobExists) {
+				summary.SkippedExistingJob++
+				queuedDirs[mediaDir] = struct{}{}
+				continue
+			}
+			s.logger.Warn("failed queuing missing trailer", "item_id", item.Id, "err", s.redactor.Error(qErr))
+			continue
+		}
+
+		queuedDirs[mediaDir] = struct{}{}
+		summary.QueuedCount++
+	}
+
+	if fullScan {
+		pruned, pruneErr := s.db.PruneItemsMissingFrom(ctx, presentIDs)
+		if pruneErr != nil {
+			s.logger.Warn("failed pruning removed items", "err", s.redactor.Error(pruneErr))
+		} else {
+			summary.PrunedRemovedItems = pruned
+		}
+	}
+
+	completed := time.Now().UTC()
+	summary.CompletedAt = completed
+	summary.DurationMS = completed.Sub(started).Milliseconds()
+	s.recordSuccess(ctx, summary)
+
+	s.logger.Info(
+		"scan completed",
+		"source", summary.Source,
+		"total", summary.TotalItems,
+		"present", summary.AlreadyPresentCount,
+		"missing", summary.MissingCount,
+		"queued", summary.QueuedCount,
+		"dry_run", summary.DryRun,
+	)
+	return summary, nil
+}
+
+// Status returns the current scan state and last scan summary.
+func (s *Scanner) Status() StatusSnapshot {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	snap := StatusSnapshot{
+		Scanning:      s.scanning,
+		LastScanError: s.lastErr,
+	}
+	if !s.lastAt.IsZero() {
+		t := s.lastAt
+		snap.LastScanAt = &t
+	}
+	if s.lastSum != nil {
+		cp := *s.lastSum
+		snap.LastScanSummary = &cp
+	}
+	return snap
+}
+
+func (s *Scanner) setScanning(active bool) {
+	s.stateMu.Lock()
+	s.scanning = active
+	s.stateMu.Unlock()
+}
+
+func (s *Scanner) recordError(ctx context.Context, msg string) {
+	now := time.Now().UTC()
+	s.stateMu.Lock()
+	s.lastAt = now
+	s.lastErr = msg
+	s.stateMu.Unlock()
+	_ = s.db.SetScanMetadata(ctx, "last_scan_at", now.Format(time.RFC3339Nano))
+	_ = s.db.SetScanMetadata(ctx, "last_scan_error", msg)
+}
+
+func (s *Scanner) recordSuccess(ctx context.Context, summary *ScanSummary) {
+	s.stateMu.Lock()
+	s.lastAt = summary.CompletedAt
+	s.lastErr = ""
+	cp := *summary
+	s.lastSum = &cp
+	s.stateMu.Unlock()
+
+	_ = s.db.SetScanMetadata(ctx, "last_scan_at", summary.CompletedAt.Format(time.RFC3339Nano))
+	_ = s.db.SetScanMetadata(ctx, "last_scan_error", "")
+	if b, err := json.Marshal(summary); err == nil {
+		_ = s.db.SetScanMetadata(ctx, "last_scan_summary", string(b))
+	}
+}
+
+func (s *Scanner) loadPersistedStatus(ctx context.Context) {
+	if s.db == nil {
+		return
+	}
+	if rawAt, err := s.db.GetScanMetadata(ctx, "last_scan_at"); err == nil && rawAt != "" {
+		if t, parseErr := time.Parse(time.RFC3339Nano, rawAt); parseErr == nil {
+			s.lastAt = t
+		}
+	}
+	if rawErr, err := s.db.GetScanMetadata(ctx, "last_scan_error"); err == nil {
+		s.lastErr = rawErr
+	}
+	if rawSum, err := s.db.GetScanMetadata(ctx, "last_scan_summary"); err == nil && rawSum != "" {
+		var sum ScanSummary
+		if jsonErr := json.Unmarshal([]byte(rawSum), &sum); jsonErr == nil {
+			s.lastSum = &sum
+		}
+	}
+}
+
+func hasPotentialCandidate(item jellyfin.MediaItem, tmdbEnabled bool) bool {
+	if len(item.RemoteTrailers) > 0 {
+		return true
+	}
+	if tmdbEnabled {
+		for k, v := range item.ProviderIds {
+			if v != "" && (k == "Tmdb" || k == "tmdb" || k == "TMDB") {
+				return true
+			}
+		}
+	}
+	return false
+}

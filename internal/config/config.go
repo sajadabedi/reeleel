@@ -1,0 +1,330 @@
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds validated runtime configuration for Reeleel.
+type Config struct {
+	JellyfinURL        string
+	JellyfinAPIKey     string
+	JellyfinClientName string
+	JellyfinDeviceName string
+	JellyfinDeviceID   string
+
+	MediaPath         string
+	ConfigPath        string
+	ListenAddr        string
+	ServiceAPIToken   string
+	TMDBAPIKey        string
+	WebhookSecret     string
+	AutoDownload      bool
+	ScanInterval      time.Duration
+	StartupScanDelay  time.Duration
+	Concurrency       int
+	MaxHeight         int
+	DownloadDelay     time.Duration
+	TrailerDirName    string
+	TrailerFilename   string
+	CookiesFile       string
+	CommandTimeout    time.Duration
+	ProbeTimeout      time.Duration
+	LogLevel          slog.Level
+	LogLevelRaw       string
+	TZ                string
+	YTDLPBin          string
+	FFProbeBin        string
+	FFmpegBin         string
+	Version           string
+}
+
+// RedactedSummary returns a safe map of configuration values with secrets masked.
+type RedactedSummary struct {
+	JellyfinURL        string `json:"jellyfin_url"`
+	JellyfinAPIKeySet  bool   `json:"jellyfin_api_key_set"`
+	MediaPath          string `json:"media_path"`
+	ConfigPath         string `json:"config_path"`
+	ListenAddr         string `json:"listen_addr"`
+	ServiceAuthEnabled bool   `json:"service_auth_enabled"`
+	TMDBConfigured     bool   `json:"tmdb_configured"`
+	WebhookSecretSet   bool   `json:"webhook_secret_set"`
+	AutoDownload       bool   `json:"auto_download"`
+	ScanInterval       string `json:"scan_interval"`
+	StartupScanDelay   string `json:"startup_scan_delay"`
+	Concurrency        int    `json:"concurrency"`
+	MaxHeight          int    `json:"max_height"`
+	DownloadDelay      string `json:"download_delay"`
+	TrailerDirName     string `json:"trailer_dir_name"`
+	TrailerFilename    string `json:"trailer_filename"`
+	CookiesFile        string `json:"cookies_file"`
+	CookiesPresent     bool   `json:"cookies_present"`
+	CommandTimeout     string `json:"command_timeout"`
+	ProbeTimeout       string `json:"probe_timeout"`
+	LogLevel           string `json:"log_level"`
+	TZ                 string `json:"tz"`
+}
+
+// Summary produces a non-secret configuration summary suitable for API responses and startup logs.
+func (c Config) Summary() RedactedSummary {
+	cookiesPresent := false
+	if c.CookiesFile != "" {
+		if info, err := os.Stat(c.CookiesFile); err == nil && !info.IsDir() {
+			cookiesPresent = true
+		}
+	}
+	return RedactedSummary{
+		JellyfinURL:        c.JellyfinURL,
+		JellyfinAPIKeySet:  c.JellyfinAPIKey != "",
+		MediaPath:          c.MediaPath,
+		ConfigPath:         c.ConfigPath,
+		ListenAddr:         c.ListenAddr,
+		ServiceAuthEnabled: c.ServiceAPIToken != "",
+		TMDBConfigured:     c.TMDBAPIKey != "",
+		WebhookSecretSet:   c.WebhookSecret != "",
+		AutoDownload:       c.AutoDownload,
+		ScanInterval:       c.ScanInterval.String(),
+		StartupScanDelay:   c.StartupScanDelay.String(),
+		Concurrency:        c.Concurrency,
+		MaxHeight:          c.MaxHeight,
+		DownloadDelay:      c.DownloadDelay.String(),
+		TrailerDirName:     c.TrailerDirName,
+		TrailerFilename:    c.TrailerFilename,
+		CookiesFile:        c.CookiesFile,
+		CookiesPresent:     cookiesPresent,
+		CommandTimeout:     c.CommandTimeout.String(),
+		ProbeTimeout:       c.ProbeTimeout.String(),
+		LogLevel:           c.LogLevelRaw,
+		TZ:                 c.TZ,
+	}
+}
+
+// DBPath returns the SQLite database path inside ConfigPath.
+func (c Config) DBPath() string {
+	return filepath.Join(c.ConfigPath, "trailers.db")
+}
+
+// Load reads configuration from the process environment using os.Getenv and validates all settings.
+func Load(version string) (Config, error) {
+	return LoadFromEnv(os.Getenv, version)
+}
+
+// LoadFromEnv reads configuration from a lookup function and validates all settings.
+func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
+	get := func(key, def string) string {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+		return def
+	}
+
+	cfg := Config{
+		JellyfinURL:        strings.TrimSpace(getenv("JELLYFIN_URL")),
+		JellyfinAPIKey:     strings.TrimSpace(getenv("JELLYFIN_API_KEY")),
+		JellyfinClientName: get("JELLYFIN_CLIENT_NAME", "Reeleel"),
+		JellyfinDeviceName: get("JELLYFIN_DEVICE_NAME", "Reeleel"),
+		JellyfinDeviceID:   get("JELLYFIN_DEVICE_ID", "reeleel-service"),
+		MediaPath:          get("MEDIA_PATH", "/data"),
+		ConfigPath:         get("CONFIG_PATH", "/config"),
+		ListenAddr:         get("LISTEN_ADDR", ":7890"),
+		ServiceAPIToken:    strings.TrimSpace(getenv("SERVICE_API_TOKEN")),
+		TMDBAPIKey:         strings.TrimSpace(getenv("TMDB_API_KEY")),
+		WebhookSecret:      strings.TrimSpace(getenv("WEBHOOK_SECRET")),
+		TrailerDirName:     get("TRAILER_DIR_NAME", "trailers"),
+		TrailerFilename:    get("TRAILER_FILENAME", "Official Trailer.mp4"),
+		CookiesFile:        get("COOKIES_FILE", "/config/cookies.txt"),
+		LogLevelRaw:        strings.ToLower(get("LOG_LEVEL", "info")),
+		TZ:                 get("TZ", "UTC"),
+		YTDLPBin:           get("YTDLP_BIN", "yt-dlp"),
+		FFProbeBin:         get("FFPROBE_BIN", "ffprobe"),
+		FFmpegBin:          get("FFMPEG_BIN", "ffmpeg"),
+		Version:            version,
+	}
+
+	var err error
+	if cfg.AutoDownload, err = parseBool(get("AUTO_DOWNLOAD", "false"), "AUTO_DOWNLOAD"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ScanInterval, err = parseDuration(get("SCAN_INTERVAL", "30m"), "SCAN_INTERVAL", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.StartupScanDelay, err = parseDuration(get("STARTUP_SCAN_DELAY", "30s"), "STARTUP_SCAN_DELAY", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.Concurrency, err = parseInt(get("CONCURRENCY", "1"), "CONCURRENCY"); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxHeight, err = parseInt(get("MAX_HEIGHT", "1080"), "MAX_HEIGHT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.DownloadDelay, err = parseDuration(get("DOWNLOAD_DELAY", "2m"), "DOWNLOAD_DELAY", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.CommandTimeout, err = parseDuration(get("COMMAND_TIMEOUT", "15m"), "COMMAND_TIMEOUT", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.ProbeTimeout, err = parseDuration(get("PROBE_TIMEOUT", "45s"), "PROBE_TIMEOUT", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.LogLevel, err = parseLogLevel(cfg.LogLevelRaw); err != nil {
+		return Config{}, err
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate validates and normalizes all configuration fields.
+func (c *Config) Validate() error {
+	if c.JellyfinURL == "" {
+		return fmt.Errorf("JELLYFIN_URL is required")
+	}
+	u, err := url.Parse(c.JellyfinURL)
+	if err != nil {
+		return fmt.Errorf("JELLYFIN_URL is invalid: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("JELLYFIN_URL must be an http or https URL with a host")
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	c.JellyfinURL = strings.TrimRight(u.String(), "/")
+
+	if c.JellyfinAPIKey == "" {
+		return fmt.Errorf("JELLYFIN_API_KEY is required")
+	}
+
+	if !filepath.IsAbs(c.MediaPath) {
+		return fmt.Errorf("MEDIA_PATH must be an absolute path, got %q", c.MediaPath)
+	}
+	c.MediaPath = filepath.Clean(c.MediaPath)
+
+	if !filepath.IsAbs(c.ConfigPath) {
+		return fmt.Errorf("CONFIG_PATH must be an absolute path, got %q", c.ConfigPath)
+	}
+	c.ConfigPath = filepath.Clean(c.ConfigPath)
+
+	if _, _, err := net.SplitHostPort(c.ListenAddr); err != nil {
+		return fmt.Errorf("LISTEN_ADDR must be host:port or :port, got %q: %w", c.ListenAddr, err)
+	}
+
+	if c.Concurrency < 1 || c.Concurrency > 4 {
+		return fmt.Errorf("CONCURRENCY must be between 1 and 4, got %d", c.Concurrency)
+	}
+	if c.MaxHeight != 720 && c.MaxHeight != 1080 {
+		return fmt.Errorf("MAX_HEIGHT must be 720 or 1080, got %d", c.MaxHeight)
+	}
+	if c.ScanInterval < 0 {
+		return fmt.Errorf("SCAN_INTERVAL must be >= 0")
+	}
+	if c.StartupScanDelay < 0 {
+		return fmt.Errorf("STARTUP_SCAN_DELAY must be >= 0")
+	}
+	if c.DownloadDelay < 0 {
+		return fmt.Errorf("DOWNLOAD_DELAY must be >= 0")
+	}
+	if c.CommandTimeout <= 0 {
+		return fmt.Errorf("COMMAND_TIMEOUT must be > 0")
+	}
+	if c.ProbeTimeout <= 0 {
+		return fmt.Errorf("PROBE_TIMEOUT must be > 0")
+	}
+
+	if err := validateSafeName(c.TrailerDirName, "TRAILER_DIR_NAME"); err != nil {
+		return err
+	}
+	if err := validateSafeName(c.TrailerFilename, "TRAILER_FILENAME"); err != nil {
+		return err
+	}
+	if c.CookiesFile != "" && !filepath.IsAbs(c.CookiesFile) {
+		return fmt.Errorf("COOKIES_FILE must be an absolute path, got %q", c.CookiesFile)
+	}
+	if c.CookiesFile != "" {
+		c.CookiesFile = filepath.Clean(c.CookiesFile)
+	}
+	if _, err := time.LoadLocation(c.TZ); err != nil {
+		return fmt.Errorf("TZ %q is invalid: %w", c.TZ, err)
+	}
+	return nil
+}
+
+// ValidatePaths verifies runtime filesystem directories exist or can be created safely.
+func (c Config) ValidatePaths() error {
+	info, err := os.Stat(c.MediaPath)
+	if err != nil {
+		return fmt.Errorf("MEDIA_PATH %q is not accessible: %w", c.MediaPath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("MEDIA_PATH %q is not a directory", c.MediaPath)
+	}
+	if err := os.MkdirAll(c.ConfigPath, 0o750); err != nil {
+		return fmt.Errorf("CONFIG_PATH %q cannot be created/accessed: %w", c.ConfigPath, err)
+	}
+	return nil
+}
+
+// NewRedactor constructs a Redactor configured with all active secrets.
+func (c Config) NewRedactor() *Redactor {
+	return NewRedactor(c.JellyfinAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
+}
+
+func validateSafeName(val, envName string) error {
+	if val == "" || val == "." || val == ".." {
+		return fmt.Errorf("%s must be a non-empty single path component", envName)
+	}
+	if strings.ContainsAny(val, `/\`) || strings.Contains(val, "..") {
+		return fmt.Errorf("%s must not contain path separators or traversal sequences, got %q", envName, val)
+	}
+	return nil
+}
+
+func parseBool(raw, name string) (bool, error) {
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean, got %q", name, raw)
+	}
+	return b, nil
+}
+
+func parseInt(raw, name string) (int, error) {
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer, got %q", name, raw)
+	}
+	return v, nil
+}
+
+func parseDuration(raw, name string, allowZero bool) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration (e.g. 30m, 45s), got %q", name, raw)
+	}
+	if (!allowZero && d <= 0) || (allowZero && d < 0) {
+		return 0, fmt.Errorf("%s out of range: %s", name, d)
+	}
+	return d, nil
+}
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error; got %q", raw)
+	}
+}

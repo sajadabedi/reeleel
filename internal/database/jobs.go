@@ -1,0 +1,454 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// JobState enumerates the lifecycle states of a download job.
+type JobState string
+
+const (
+	JobStateQueued      JobState = "queued"
+	JobStateProbing     JobState = "probing"
+	JobStateDownloading JobState = "downloading"
+	JobStateValidating  JobState = "validating"
+	JobStateRefreshing  JobState = "refreshing"
+	JobStateCompleted   JobState = "completed"
+	JobStateFailed      JobState = "failed"
+	JobStateCancelled   JobState = "cancelled"
+)
+
+// ErrActiveJobExists indicates an active (non-terminal) job already exists for the item.
+var ErrActiveJobExists = errors.New("an active job already exists for this item")
+
+// JobRecord represents a persisted download job row.
+type JobRecord struct {
+	ID             string     `json:"id"`
+	JellyfinItemID string     `json:"jellyfin_item_id"`
+	ItemName       string     `json:"item_name"`
+	ItemType       string     `json:"item_type"`
+	CandidateURL   string     `json:"candidate_url,omitempty"`
+	YouTubeVideoID string     `json:"youtube_video_id,omitempty"`
+	State          JobState   `json:"state"`
+	Force          bool       `json:"force"`
+	MaxHeight      int        `json:"max_height"`
+	AttemptCount   int        `json:"attempt_count"`
+	MaxAttempts    int        `json:"max_attempts"`
+	NextAttemptAt  time.Time  `json:"next_attempt_at"`
+	LastError      string     `json:"last_error,omitempty"`
+	LastErrorClass string     `json:"last_error_class,omitempty"`
+	FinalMediaPath string     `json:"final_media_path,omitempty"`
+	Source         string     `json:"source"`
+	CreatedAt      time.Time  `json:"created_at"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// JobFilter filters jobs returned by ListJobs.
+type JobFilter struct {
+	State  string
+	ItemID string
+	Limit  int
+	Offset int
+}
+
+// IsTerminal reports whether s is a finished job state.
+func (s JobState) IsTerminal() bool {
+	return s == JobStateCompleted || s == JobStateFailed || s == JobStateCancelled
+}
+
+// CreateJob inserts a new queued job, returning ErrActiveJobExists if the item already has a non-terminal job.
+func (d *DB) CreateJob(ctx context.Context, job JobRecord) (JobRecord, error) {
+	now := time.Now().UTC()
+	if job.State == "" {
+		job.State = JobStateQueued
+	}
+	if job.MaxHeight == 0 {
+		job.MaxHeight = 1080
+	}
+	if job.MaxAttempts <= 0 {
+		job.MaxAttempts = 3
+	}
+	if job.NextAttemptAt.IsZero() {
+		job.NextAttemptAt = now
+	}
+	if job.Source == "" {
+		job.Source = "manual"
+	}
+	job.CreatedAt = now
+	job.UpdatedAt = now
+
+	forceInt := 0
+	if job.Force {
+		forceInt = 1
+	}
+
+	const q = `
+INSERT INTO jobs (
+	id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+	state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+	last_error, last_error_class, final_media_path, source,
+	created_at, started_at, completed_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?);`
+
+	_, err := d.sql.ExecContext(ctx, q,
+		job.ID, job.JellyfinItemID, job.ItemName, job.ItemType, job.CandidateURL, job.YouTubeVideoID,
+		string(job.State), forceInt, job.MaxHeight, job.AttemptCount, job.MaxAttempts, formatTime(job.NextAttemptAt),
+		job.LastError, job.LastErrorClass, job.FinalMediaPath, job.Source,
+		formatTime(job.CreatedAt), formatTime(job.UpdatedAt),
+	)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return JobRecord{}, ErrActiveJobExists
+		}
+		return JobRecord{}, err
+	}
+	return job, nil
+}
+
+// GetActiveJobForItem returns the non-terminal job for itemID if one exists.
+func (d *DB) GetActiveJobForItem(ctx context.Context, itemID string) (*JobRecord, error) {
+	const q = `
+SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       last_error, last_error_class, final_media_path, source,
+       created_at, started_at, completed_at, updated_at
+FROM jobs
+WHERE jellyfin_item_id = ?
+  AND state IN ('queued','probing','downloading','validating','refreshing')
+LIMIT 1;`
+	rec, err := scanJobRow(d.sql.QueryRowContext(ctx, q, itemID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// GetJob fetches a job by ID.
+func (d *DB) GetJob(ctx context.Context, jobID string) (*JobRecord, error) {
+	const q = `
+SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       last_error, last_error_class, final_media_path, source,
+       created_at, started_at, completed_at, updated_at
+FROM jobs
+WHERE id = ?;`
+	rec, err := scanJobRow(d.sql.QueryRowContext(ctx, q, jobID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// ListJobs queries jobs ordered newest first.
+func (d *DB) ListJobs(ctx context.Context, f JobFilter) ([]JobRecord, error) {
+	var conds []string
+	var args []any
+
+	if strings.TrimSpace(f.State) != "" {
+		conds = append(conds, "LOWER(state) = LOWER(?)")
+		args = append(args, strings.TrimSpace(f.State))
+	}
+	if strings.TrimSpace(f.ItemID) != "" {
+		conds = append(conds, "jellyfin_item_id = ?")
+		args = append(args, strings.TrimSpace(f.ItemID))
+	}
+
+	limit := f.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	q := fmt.Sprintf(`
+SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       last_error, last_error_class, final_media_path, source,
+       created_at, started_at, completed_at, updated_at
+FROM jobs
+%s
+ORDER BY created_at DESC, id DESC
+LIMIT ? OFFSET ?;`, where)
+	args = append(args, limit, offset)
+
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []JobRecord
+	for rows.Next() {
+		rec, scanErr := scanJobRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// ClaimNextReadyJob atomically transitions the oldest ready queued job to probing and increments attempt_count.
+func (d *DB) ClaimNextReadyJob(ctx context.Context, now time.Time) (*JobRecord, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const selectQ = `
+SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       last_error, last_error_class, final_media_path, source,
+       created_at, started_at, completed_at, updated_at
+FROM jobs
+WHERE state = 'queued' AND next_attempt_at <= ?
+ORDER BY next_attempt_at ASC, created_at ASC
+LIMIT 1;`
+
+	rec, err := scanJobRow(tx.QueryRowContext(ctx, selectQ, formatTime(now)))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	nowStr := formatTime(now)
+	rec.State = JobStateProbing
+	rec.AttemptCount++
+	if rec.StartedAt == nil {
+		started := now.UTC()
+		rec.StartedAt = &started
+	}
+	rec.UpdatedAt = now.UTC()
+
+	const updateQ = `
+UPDATE jobs
+SET state = 'probing',
+    attempt_count = ?,
+    started_at = COALESCE(started_at, ?),
+    updated_at = ?
+WHERE id = ? AND state = 'queued';`
+	res, err := tx.ExecContext(ctx, updateQ, rec.AttemptCount, nowStr, nowStr, rec.ID)
+	if err != nil {
+		return nil, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// UpdateJobState updates a job's lifecycle state and optional candidate/path metadata.
+func (d *DB) UpdateJobState(ctx context.Context, jobID string, state JobState, candidateURL, videoID, finalPath string) error {
+	nowStr := formatTime(time.Now().UTC())
+	var completedVal any
+	if state.IsTerminal() {
+		completedVal = nowStr
+	}
+
+	const q = `
+UPDATE jobs
+SET state = ?,
+    candidate_url = COALESCE(NULLIF(?, ''), candidate_url),
+    youtube_video_id = COALESCE(NULLIF(?, ''), youtube_video_id),
+    final_media_path = COALESCE(NULLIF(?, ''), final_media_path),
+    completed_at = COALESCE(?, completed_at),
+    updated_at = ?
+WHERE id = ?;`
+	res, err := d.sql.ExecContext(ctx, q, string(state), candidateURL, videoID, finalPath, completedVal, nowStr, jobID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RequeueJobWithBackoff puts a failed attempt back into queued with next_attempt_at and error details.
+func (d *DB) RequeueJobWithBackoff(ctx context.Context, jobID string, nextAttemptAt time.Time, maxAttempts int, errMsg, errClass string) error {
+	nowStr := formatTime(time.Now().UTC())
+	const q = `
+UPDATE jobs
+SET state = 'queued',
+    next_attempt_at = ?,
+    max_attempts = CASE WHEN ? > max_attempts THEN ? ELSE max_attempts END,
+    last_error = ?,
+    last_error_class = ?,
+    updated_at = ?
+WHERE id = ? AND state != 'cancelled';`
+	_, err := d.sql.ExecContext(ctx, q, formatTime(nextAttemptAt), maxAttempts, maxAttempts, errMsg, errClass, nowStr, jobID)
+	return err
+}
+
+// FailJob marks a job permanently failed with error details.
+func (d *DB) FailJob(ctx context.Context, jobID, errMsg, errClass string) error {
+	nowStr := formatTime(time.Now().UTC())
+	const q = `
+UPDATE jobs
+SET state = 'failed',
+    last_error = ?,
+    last_error_class = ?,
+    completed_at = ?,
+    updated_at = ?
+WHERE id = ? AND state != 'cancelled';`
+	_, err := d.sql.ExecContext(ctx, q, errMsg, errClass, nowStr, nowStr, jobID)
+	return err
+}
+
+// CancelJob marks an active/queued job as cancelled. Returns ErrNotFound if missing.
+func (d *DB) CancelJob(ctx context.Context, jobID string) (*JobRecord, error) {
+	nowStr := formatTime(time.Now().UTC())
+	const q = `
+UPDATE jobs
+SET state = 'cancelled',
+    completed_at = COALESCE(completed_at, ?),
+    updated_at = ?
+WHERE id = ? AND state IN ('queued','probing','downloading','validating','refreshing');`
+	_, err := d.sql.ExecContext(ctx, q, nowStr, nowStr, jobID)
+	if err != nil {
+		return nil, err
+	}
+	return d.GetJob(ctx, jobID)
+}
+
+// RecoverInterruptedJobs resets jobs interrupted mid-flight back to queued so workers resume them after restart.
+func (d *DB) RecoverInterruptedJobs(ctx context.Context) ([]JobRecord, error) {
+	const selectQ = `
+SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id,
+       state, force, max_height, attempt_count, max_attempts, next_attempt_at,
+       last_error, last_error_class, final_media_path, source,
+       created_at, started_at, completed_at, updated_at
+FROM jobs
+WHERE state IN ('probing','downloading','validating','refreshing');`
+
+	rows, err := d.sql.QueryContext(ctx, selectQ)
+	if err != nil {
+		return nil, err
+	}
+	var interrupted []JobRecord
+	for rows.Next() {
+		rec, scanErr := scanJobRow(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		interrupted = append(interrupted, rec)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(interrupted) == 0 {
+		return nil, nil
+	}
+
+	nowStr := formatTime(time.Now().UTC())
+	const resetQ = `
+UPDATE jobs
+SET state = 'queued',
+    next_attempt_at = ?,
+    last_error = CASE WHEN last_error = '' THEN 'recovered after service restart' ELSE last_error END,
+    updated_at = ?
+WHERE state IN ('probing','downloading','validating','refreshing');`
+	if _, err := d.sql.ExecContext(ctx, resetQ, nowStr, nowStr); err != nil {
+		return nil, err
+	}
+	for i := range interrupted {
+		interrupted[i].State = JobStateQueued
+	}
+	return interrupted, nil
+}
+
+// GetJobCounts returns job totals grouped by state.
+func (d *DB) GetJobCounts(ctx context.Context) (map[JobState]int, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT state, COUNT(*) FROM jobs GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := map[JobState]int{
+		JobStateQueued:      0,
+		JobStateProbing:     0,
+		JobStateDownloading: 0,
+		JobStateValidating:  0,
+		JobStateRefreshing:  0,
+		JobStateCompleted:   0,
+		JobStateFailed:      0,
+		JobStateCancelled:   0,
+	}
+	for rows.Next() {
+		var state string
+		var cnt int
+		if err := rows.Scan(&state, &cnt); err != nil {
+			return nil, err
+		}
+		counts[JobState(state)] = cnt
+	}
+	return counts, rows.Err()
+}
+
+func scanJobRow(row scannable) (JobRecord, error) {
+	var rec JobRecord
+	var stateStr string
+	var forceInt int
+	var nextAttemptRaw, createdRaw, updatedRaw string
+	var startedNull, completedNull sql.NullString
+
+	err := row.Scan(
+		&rec.ID, &rec.JellyfinItemID, &rec.ItemName, &rec.ItemType, &rec.CandidateURL, &rec.YouTubeVideoID,
+		&stateStr, &forceInt, &rec.MaxHeight, &rec.AttemptCount, &rec.MaxAttempts, &nextAttemptRaw,
+		&rec.LastError, &rec.LastErrorClass, &rec.FinalMediaPath, &rec.Source,
+		&createdRaw, &startedNull, &completedNull, &updatedRaw,
+	)
+	if err != nil {
+		return JobRecord{}, err
+	}
+
+	rec.State = JobState(stateStr)
+	rec.Force = forceInt == 1
+	rec.NextAttemptAt, _ = parseTime(nextAttemptRaw)
+	rec.CreatedAt, _ = parseTime(createdRaw)
+	rec.UpdatedAt, _ = parseTime(updatedRaw)
+	if startedNull.Valid && startedNull.String != "" {
+		if t, parseErr := parseTime(startedNull.String); parseErr == nil {
+			rec.StartedAt = &t
+		}
+	}
+	if completedNull.Valid && completedNull.String != "" {
+		if t, parseErr := parseTime(completedNull.String); parseErr == nil {
+			rec.CompletedAt = &t
+		}
+	}
+	return rec, nil
+}

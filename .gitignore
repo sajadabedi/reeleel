@@ -1,0 +1,33 @@
+# Binaries and build artifacts
+/reeleel
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Runtime data & secrets
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+cookies.txt
+/config/
+/data/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

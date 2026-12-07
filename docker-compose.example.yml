@@ -1,0 +1,39 @@
+services:
+  reeleel:
+    image: ghcr.io/sajadabedi/reeleel:v0.1.0
+    container_name: reeleel
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      JELLYFIN_URL: ${JELLYFIN_URL}
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY}
+      MEDIA_PATH: ${MEDIA_PATH:-/data}
+      CONFIG_PATH: /config
+      LISTEN_ADDR: :7890
+      SERVICE_API_TOKEN: ${SERVICE_API_TOKEN:-}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      AUTO_DOWNLOAD: ${AUTO_DOWNLOAD:-false}
+      SCAN_INTERVAL: ${SCAN_INTERVAL:-30m}
+      STARTUP_SCAN_DELAY: ${STARTUP_SCAN_DELAY:-30s}
+      CONCURRENCY: ${CONCURRENCY:-1}
+      MAX_HEIGHT: ${MAX_HEIGHT:-1080}
+      DOWNLOAD_DELAY: ${DOWNLOAD_DELAY:-2m}
+      TRAILER_DIR_NAME: ${TRAILER_DIR_NAME:-trailers}
+      COOKIES_FILE: /config/cookies.txt
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${HOST_MEDIA_PATH:-/mnt/media}:${MEDIA_PATH:-/data}:rw
+      - ./config:/config
+    ports:
+      - "127.0.0.1:${LISTEN_PORT:-7890}:7890"
+    mem_limit: 384m
+    # If Jellyfin runs on another Docker Compose network (e.g., http://jellyfin:8096),
+    # uncomment the networks block below and declare that network as external.
+    # networks:
+    #   - media_net
+
+# networks:
+#   media_net:
+#     external: true

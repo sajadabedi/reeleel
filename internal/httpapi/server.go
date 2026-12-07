@@ -1,0 +1,148 @@
+package httpapi
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/sajadabedi/reeleel/internal/candidates"
+	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/scanner"
+)
+
+// JellyfinProvider exposes the Jellyfin calls required by the HTTP API.
+type JellyfinProvider interface {
+	GetSystemInfo(ctx context.Context) (*jellyfin.SystemInfo, error)
+	GetItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error)
+}
+
+// ServerOptions configures the HTTP API Server.
+type ServerOptions struct {
+	Config           config.Config
+	DB               *database.DB
+	Jellyfin         JellyfinProvider
+	Discoverer       *candidates.Discoverer
+	Jobs             *jobs.Manager
+	Scanner          *scanner.Scanner
+	Redactor         *config.Redactor
+	Logger           *slog.Logger
+	SkipBinaryChecks bool
+}
+
+// Server wraps the HTTP router and graceful shutdown lifecycle.
+type Server struct {
+	cfg              config.Config
+	db               *database.DB
+	jf               JellyfinProvider
+	discoverer       *candidates.Discoverer
+	jobs             *jobs.Manager
+	scanner          *scanner.Scanner
+	redactor         *config.Redactor
+	logger           *slog.Logger
+	startedAt        time.Time
+	httpServer       *http.Server
+	skipBinaryChecks bool
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+}
+
+// NewServer constructs the Reeleel HTTP API server.
+func NewServer(opts ServerOptions) *Server {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	redactor := opts.Redactor
+	if redactor == nil {
+		redactor = opts.Config.NewRedactor()
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	s := &Server{
+		cfg:              opts.Config,
+		db:               opts.DB,
+		jf:               opts.Jellyfin,
+		discoverer:       opts.Discoverer,
+		jobs:             opts.Jobs,
+		scanner:          opts.Scanner,
+		redactor:         redactor,
+		logger:           logger,
+		startedAt:        time.Now().UTC(),
+		skipBinaryChecks: opts.SkipBinaryChecks,
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+	}
+
+	s.httpServer = &http.Server{
+		Addr:              opts.Config.ListenAddr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return s
+}
+
+// Handler builds the top-level http.Handler with routing, auth, and logging middleware.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Unauthenticated health endpoints.
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
+
+	// Authenticated REST API v1 endpoints.
+	mux.Handle("GET /api/v1/status", s.requireAPIAuth(http.HandlerFunc(s.handleStatus)))
+	mux.Handle("POST /api/v1/scan", s.requireAPIAuth(http.HandlerFunc(s.handleScan)))
+	mux.Handle("GET /api/v1/items", s.requireAPIAuth(http.HandlerFunc(s.handleListItems)))
+	mux.Handle("GET /api/v1/items/{itemId}", s.requireAPIAuth(http.HandlerFunc(s.handleGetItem)))
+	mux.Handle("GET /api/v1/items/{itemId}/candidates", s.requireAPIAuth(http.HandlerFunc(s.handleListCandidates)))
+	mux.Handle("POST /api/v1/items/{itemId}/download", s.requireAPIAuth(http.HandlerFunc(s.handleDownloadItem)))
+	mux.Handle("GET /api/v1/jobs", s.requireAPIAuth(http.HandlerFunc(s.handleListJobs)))
+	mux.Handle("GET /api/v1/jobs/{jobId}", s.requireAPIAuth(http.HandlerFunc(s.handleGetJob)))
+	mux.Handle("DELETE /api/v1/jobs/{jobId}", s.requireAPIAuth(http.HandlerFunc(s.handleCancelJob)))
+	mux.Handle("GET /api/v1/openapi.yaml", s.requireAPIAuth(http.HandlerFunc(s.handleOpenAPI)))
+
+	// Webhook endpoint supports dedicated WEBHOOK_SECRET or SERVICE_API_TOKEN.
+	mux.Handle("POST /api/v1/webhooks/jellyfin", s.requireWebhookAuth(http.HandlerFunc(s.handleJellyfinWebhook)))
+
+	return s.withRequestContext(mux)
+}
+
+// ListenAndServe binds the configured ListenAddr and serves until Shutdown or error.
+func (s *Server) ListenAndServe() error {
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	return s.httpServer.Serve(ln)
+}
+
+// Shutdown gracefully closes the HTTP server and waits for background webhook scans.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.bgCancel()
+	err := s.httpServer.Shutdown(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	return err
+}

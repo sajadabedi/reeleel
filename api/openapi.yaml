@@ -1,0 +1,575 @@
+openapi: 3.1.0
+info:
+  title: Reeleel API
+  version: 0.1.0
+  description: Lightweight self-hosted Jellyfin trailer service API.
+  license:
+    name: MIT
+servers:
+  - url: http://127.0.0.1:7890
+    description: Local host-bound service
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /readyz:
+    get:
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: Service dependencies are ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: One or more dependencies are not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+  /api/v1/status:
+    get:
+      summary: Get service, inventory, queue, and scan status
+      responses:
+        "200":
+          description: Current status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/scan:
+    post:
+      summary: Trigger a library scan or batch backfill
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+      responses:
+        "200":
+          description: Scan summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScanSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /api/v1/items:
+    get:
+      summary: List inventoried Jellyfin movies and series
+      parameters:
+        - name: missing
+          in: query
+          schema:
+            type: boolean
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [Movie, Series]
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Matching items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ItemRecord"
+                  count:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/items/{itemId}:
+    get:
+      summary: Get details for a single inventoried item
+      parameters:
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: Item details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemDetailResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/items/{itemId}/candidates:
+    get:
+      summary: Discover, probe, and score trailer candidates for an item
+      parameters:
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: Scored candidates ordered best-first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidatesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/items/{itemId}/download:
+    post:
+      summary: Queue a trailer download job for an item
+      parameters:
+        - $ref: "#/components/parameters/ItemId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DownloadRequest"
+      responses:
+        "202":
+          description: Download job queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job:
+                    $ref: "#/components/schemas/JobRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Active job already exists or local trailer already exists without force=true
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/jobs:
+    get:
+      summary: List trailer download jobs
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum: [queued, probing, downloading, validating, refreshing, completed, failed, cancelled]
+        - name: item_id
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Job list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/JobRecord"
+                  count:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/jobs/{jobId}:
+    get:
+      summary: Get status for a single job
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Job details
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job:
+                    $ref: "#/components/schemas/JobRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: Cancel a queued or running job
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: Job state after cancellation request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job:
+                    $ref: "#/components/schemas/JobRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/webhooks/jellyfin:
+    post:
+      summary: Trigger an asynchronous scan for a Jellyfin webhook event
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                NotificationType:
+                  type: string
+                ItemId:
+                  type: string
+                Item:
+                  type: object
+                  properties:
+                    Id:
+                      type: string
+      responses:
+        "202":
+          description: Item scan accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted:
+                    type: boolean
+                  item_id:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/openapi.yaml:
+    get:
+      summary: Retrieve the OpenAPI specification
+      responses:
+        "200":
+          description: OpenAPI YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    ItemId:
+      name: itemId
+      in: path
+      required: true
+      schema:
+        type: string
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Invalid request input
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    BadGateway:
+      description: Upstream Jellyfin request failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        version:
+          type: string
+        uptime_seconds:
+          type: number
+    ReadyResponse:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            request_id:
+              type: string
+    ScanRequest:
+      type: object
+      properties:
+        dry_run:
+          type: boolean
+        queue_missing:
+          type: boolean
+        item_ids:
+          type: array
+          items:
+            type: string
+        limit:
+          type: integer
+    ScanSummary:
+      type: object
+      properties:
+        source:
+          type: string
+        dry_run:
+          type: boolean
+        queue_missing:
+          type: boolean
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        duration_ms:
+          type: integer
+        total_items:
+          type: integer
+        already_present_count:
+          type: integer
+        missing_count:
+          type: integer
+        queued_count:
+          type: integer
+        skipped_existing_job:
+          type: integer
+        skipped_duplicate_dir:
+          type: integer
+        skipped_invalid_path:
+          type: integer
+        skipped_no_candidates:
+          type: integer
+        pruned_removed_items:
+          type: integer
+    DownloadRequest:
+      type: object
+      properties:
+        candidate_url:
+          type: string
+        video_id:
+          type: string
+        force:
+          type: boolean
+        max_height:
+          type: integer
+          enum: [720, 1080]
+    ItemRecord:
+      type: object
+      properties:
+        jellyfin_id:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+        production_year:
+          type: integer
+        path:
+          type: string
+        media_dir:
+          type: string
+        has_local_trailer:
+          type: boolean
+        local_trailers:
+          type: array
+          items:
+            type: string
+    ItemDetailResponse:
+      type: object
+      properties:
+        item:
+          $ref: "#/components/schemas/ItemRecord"
+        downloaded_trailer:
+          type: object
+          nullable: true
+        active_job:
+          $ref: "#/components/schemas/JobRecord"
+          nullable: true
+    Candidate:
+      type: object
+      properties:
+        url:
+          type: string
+        video_id:
+          type: string
+        title:
+          type: string
+        channel:
+          type: string
+        duration:
+          type: number
+        max_height:
+          type: integer
+        score:
+          type: integer
+        rejected:
+          type: boolean
+        reject_reason:
+          type: string
+        selected:
+          type: boolean
+        reasons:
+          type: array
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              delta:
+                type: integer
+              detail:
+                type: string
+    CandidatesResponse:
+      type: object
+      properties:
+        item_id:
+          type: string
+        item_name:
+          type: string
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/Candidate"
+        count:
+          type: integer
+    JobRecord:
+      type: object
+      properties:
+        id:
+          type: string
+        jellyfin_item_id:
+          type: string
+        item_name:
+          type: string
+        item_type:
+          type: string
+        candidate_url:
+          type: string
+        youtube_video_id:
+          type: string
+        state:
+          type: string
+        force:
+          type: boolean
+        max_height:
+          type: integer
+        attempt_count:
+          type: integer
+        max_attempts:
+          type: integer
+        last_error:
+          type: string
+        last_error_class:
+          type: string
+        final_media_path:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    StatusResponse:
+      type: object
+      properties:
+        version:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        uptime_seconds:
+          type: number
+        jellyfin:
+          type: object
+        config:
+          type: object
+        inventory:
+          type: object
+        jobs:
+          type: object
+        worker:
+          type: object
+        scanner:
+          type: object
