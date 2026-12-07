@@ -42,6 +42,20 @@ generate_token() {
   fi
 }
 
+detect_timezone() {
+  local tz=""
+  if [[ -f /etc/timezone ]]; then
+    tz="$(tr -d '[:space:]' </etc/timezone 2>/dev/null || true)"
+  elif [[ -L /etc/localtime ]]; then
+    local target
+    target="$(readlink /etc/localtime 2>/dev/null || true)"
+    if [[ "$target" == *zoneinfo/* ]]; then
+      tz="${target#*zoneinfo/}"
+    fi
+  fi
+  printf '%s' "${tz:-UTC}"
+}
+
 prompt_value() {
   local prompt_text="$1"
   local default_val="${2:-}"
@@ -143,12 +157,14 @@ main() {
   local jellyfin_key="${env_jellyfin_key:-${old_jellyfin_key:-}}"
   local host_media_path="${env_host_media:-${old_host_media:-/mnt/media}}"
   local media_path="${env_media_path:-${old_media_path:-/data}}"
-  local auto_download="${env_auto_download:-${old_auto_dl:-false}}"
+  local auto_download="${env_auto_download:-${old_auto_dl:-true}}"
   local max_height="${env_max_height:-${old_max_height:-1080}}"
   local tmdb_api_key="${env_tmdb_key:-${old_tmdb:-}}"
   local docker_network="${env_docker_net:-${old_net:-}}"
   local listen_port="${env_listen_port:-${old_port:-7890}}"
-  local tz_val="${env_tz:-${old_tz:-UTC}}"
+  local detected_tz
+  detected_tz="$(detect_timezone)"
+  local tz_val="${env_tz:-${old_tz:-$detected_tz}}"
   local puid pgid
   puid="${env_puid:-$(id -u)}"
   pgid="${env_pgid:-$(id -g)}"

@@ -149,7 +149,7 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	}
 
 	var err error
-	if cfg.AutoDownload, err = parseBool(get("AUTO_DOWNLOAD", "false"), "AUTO_DOWNLOAD"); err != nil {
+	if cfg.AutoDownload, err = parseBool(get("AUTO_DOWNLOAD", "true"), "AUTO_DOWNLOAD"); err != nil {
 		return Config{}, err
 	}
 	if cfg.ScanInterval, err = parseDuration(get("SCAN_INTERVAL", "30m"), "SCAN_INTERVAL", true); err != nil {

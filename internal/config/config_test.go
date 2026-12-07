@@ -38,8 +38,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ListenAddr != ":7890" {
 		t.Fatalf("expected LISTEN_ADDR=:7890, got %q", cfg.ListenAddr)
 	}
-	if cfg.AutoDownload {
-		t.Fatalf("expected AUTO_DOWNLOAD=false")
+	if !cfg.AutoDownload {
+		t.Fatalf("expected AUTO_DOWNLOAD=true")
 	}
 	if cfg.ScanInterval != 30*time.Minute {
 		t.Fatalf("expected SCAN_INTERVAL=30m, got %v", cfg.ScanInterval)

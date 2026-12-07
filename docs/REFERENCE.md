@@ -1,0 +1,243 @@
+# Reeleel Technical Reference
+
+This document covers architecture, configuration variables, operational modes, HTTP API usage, container networking, maintenance, and troubleshooting.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    JF["Jellyfin API\n(MediaBrowser Token Auth)"] <-->|"1. Scan Movies & Series\n5. POST /Items/{id}/Refresh"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
+    TMDB["TMDb API\n(Optional Fallback)"] -.->|"If RemoteTrailers empty"| SVC
+    SVC -->|"2. Probe & Download"| YTDLP["yt-dlp"]
+    YTDLP -->|"Stage .reeleel-tmp-*"| MEDIA["Shared Media Mount\n(/data/.../trailers/)"]
+    SVC -->|"3. Validate Streams"| FFPROBE["ffprobe / ffmpeg"]
+    FFPROBE -->|"4. Atomic Rename"| MEDIA
+    API["Local HTTP API\n(127.0.0.1:7890)"] --> SVC
+```
+
+Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using embedded pure-Go SQLite (`WAL` mode), calling `yt-dlp` for candidate extraction/downloads and `ffprobe`/`ffmpeg` for stream copy/MP4 remuxing and media validation.
+
+---
+
+## Installer Options
+
+### Interactive
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.0/scripts/install.sh | bash
+```
+
+### Noninteractive
+
+```bash
+NONINTERACTIVE=1 \
+JELLYFIN_URL="http://jellyfin:8096" \
+JELLYFIN_API_KEY="your-jellyfin-api-key" \
+HOST_MEDIA_PATH="/path/to/media" \
+MEDIA_PATH="/data" \
+AUTO_DOWNLOAD="true" \
+MAX_HEIGHT="1080" \
+DOCKER_NETWORK="jellyfin_default" \
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.0/scripts/install.sh)
+```
+
+Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
+
+---
+
+## Attaching to an Existing Jellyfin Docker Network
+
+If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`, attach Reeleel to Jellyfin's Docker network without modifying your Jellyfin Compose file:
+
+1. Inspect Jellyfin's network name:
+   ```bash
+   docker inspect jellyfin --format '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}'
+   ```
+2. Pass `DOCKER_NETWORK=<network_name>` when running `scripts/install.sh`, or uncomment the external `networks` block in [docker-compose.example.yml](../docker-compose.example.yml).
+
+---
+
+## Configuration Reference
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `JELLYFIN_URL` | *(required)* | Base URL of Jellyfin (`http://` or `https://`) |
+| `JELLYFIN_API_KEY` | *(required)* | Jellyfin API key |
+| `MEDIA_PATH` | `/data` | Container path matching Jellyfin's view of the media library |
+| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` and optional `cookies.txt` |
+| `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
+| `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
+| `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used when `RemoteTrailers` is empty |
+| `WEBHOOK_SECRET` | *(optional)* | Dedicated secret for `/api/v1/webhooks/jellyfin` (falls back to `SERVICE_API_TOKEN`) |
+| `AUTO_DOWNLOAD` | `true` | Automatically queue missing trailers during startup and periodic scans |
+| `SCAN_INTERVAL` | `30m` | Interval between automatic library scans (`0s` disables periodic scans) |
+| `STARTUP_SCAN_DELAY` | `30s` | Delay before the initial startup scan |
+| `CONCURRENCY` | `1` | Worker count (`1`–`4`; keep `1` on low-power hardware) |
+| `MAX_HEIGHT` | `1080` | Maximum video resolution (`720` or `1080`) |
+| `DOWNLOAD_DELAY` | `2m` | Minimum pause between consecutive YouTube downloads |
+| `TRAILER_DIR_NAME` | `trailers` | Subdirectory name inside each movie or series directory |
+| `TRAILER_FILENAME` | `Official Trailer.mp4` | Final trailer filename |
+| `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
+| `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
+| `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+| `TZ` | `UTC` | Container timezone |
+
+---
+
+## Operational Modes
+
+- **Automatic scan (`AUTO_DOWNLOAD=true`, default)**: Runs after `STARTUP_SCAN_DELAY` and every `SCAN_INTERVAL`, reconciles local trailer files, and queues the highest-scoring candidate for any item missing one.
+- **Inventory-only mode (`AUTO_DOWNLOAD=false`)**: Indexes Jellyfin items and local trailers in SQLite without queuing downloads automatically.
+- **Batch backfill**: Call `POST /api/v1/scan` with `{"queue_missing": true}` (optionally `"limit": 10` to pace large libraries). Passing `"dry_run": true` never queues jobs.
+- **Manual/on-demand**: Inspect scored candidates at `GET /api/v1/items/{itemId}/candidates` and trigger `POST /api/v1/items/{itemId}/download`. Existing local trailers are preserved unless `"force": true` is explicitly set.
+- **Webhook trigger (optional)**: Configure Jellyfin's Webhook plugin to `POST /api/v1/webhooks/jellyfin` on `ItemAdded` to trigger an immediate single-item scan without waiting for `SCAN_INTERVAL`.
+
+---
+
+## HTTP API Examples
+
+Load the generated token from `.env`:
+
+```bash
+TOKEN=$(grep '^SERVICE_API_TOKEN=' ~/docker/reeleel/.env | cut -d= -f2-)
+BASE=http://127.0.0.1:7890
+```
+
+Health & readiness (unauthenticated):
+```bash
+curl -fsS "${BASE}/healthz"
+curl -fsS "${BASE}/readyz"
+```
+
+Service status:
+```bash
+curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/status"
+```
+
+Dry-run scan:
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"dry_run":true}' \
+  "${BASE}/api/v1/scan"
+```
+
+List items missing trailers:
+```bash
+curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/items?missing=true"
+```
+
+Inspect scored candidates:
+```bash
+curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/items/<ITEM_ID>/candidates"
+```
+
+Queue a specific candidate (pass `"force": true` to overwrite an existing trailer):
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"candidate_url":"https://www.youtube.com/watch?v=VIDEO_ID","force":false,"max_height":1080}' \
+  "${BASE}/api/v1/items/<ITEM_ID>/download"
+```
+
+Batch backfill (first 5 missing items):
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"queue_missing":true,"limit":5}' \
+  "${BASE}/api/v1/scan"
+```
+
+List or cancel jobs:
+```bash
+curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/jobs"
+curl -fsS -X DELETE -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/jobs/<JOB_ID>"
+```
+
+OpenAPI 3.1 specification: [api/openapi.yaml](../api/openapi.yaml) (`GET /api/v1/openapi.yaml`).
+
+---
+
+## Local Trailer Detection Rules
+
+Before queuing any download, Reeleel checks case-insensitively for existing Jellyfin-compatible local trailers:
+
+- `trailers/*.mp4`, `trailers/*.mkv`, `trailers/*.webm`, `.m4v`, `.mov`, `.avi`, `.ts`, `.wmv`, `.flv`, `.mpg`, `.mpeg`
+- `*-trailer.<ext>`
+- `*.trailer.<ext>`
+- `*_trailer.<ext>`
+- `* trailer.<ext>`
+- `trailer.<ext>`
+
+Temporary staging files (`.reeleel-tmp-*`, `*.part`, `*.ytdl`) are ignored during detection and cleaned automatically on failure.
+
+---
+
+## Cookies & YouTube Rate-Limit Guidance
+
+> [!WARNING]
+> **YouTube Rate Limiting & Account Risk:** Large automated YouTube download batches can trigger HTTP 429 rate limits or `"Sign in to confirm you're not a bot"` checks. **Do not** export cookies from a primary or valuable personal Google/YouTube account—automated fetching with account cookies can lead to account flags or restrictions. Keep `CONCURRENCY=1` and `DOWNLOAD_DELAY` nonzero (default `2m`), and use `"limit"` for large initial backfills.
+
+To provide optional cookies:
+1. Export Netscape-format cookies from a dedicated disposable account.
+2. Save the file to `./config/cookies.txt` (`chmod 600`), which maps to `/config/cookies.txt` inside the container.
+3. Reeleel detects it automatically when present; cookies are never required for startup.
+
+---
+
+## Upgrade, Backup, Restore & Uninstall
+
+### Upgrade
+
+```bash
+cd ~/docker/reeleel
+docker compose pull
+docker compose up -d
+```
+
+### Backup & Restore
+
+```bash
+cd ~/docker/reeleel
+docker compose stop
+tar -czf ~/reeleel-backup-$(date +%F).tar.gz .env docker-compose.yml config/
+docker compose start
+```
+
+Restore by unpacking into `~/docker/reeleel` and running `docker compose up -d`. Because local trailer files on disk are authoritative, starting from an empty database simply re-indexes existing trailers on the first scan.
+
+### Uninstall
+
+```bash
+cd ~/docker/reeleel
+docker compose down -v
+rm -rf ~/docker/reeleel
+```
+
+Trailers saved inside your media library folders remain untouched.
+
+---
+
+## Security & Resource Profile
+
+- Host port binds strictly to `127.0.0.1:7890` by default.
+- Constant-time Bearer authentication (`SERVICE_API_TOKEN`) protects `/api/v1/*`; `/healthz` and `/readyz` stay unauthenticated for container probes.
+- Runs as non-root `1000:1000`.
+- Canonical path validation (`EvalSymlinks`) prevents writes or symlink traversal outside `MEDIA_PATH`.
+- Configured secrets (`JELLYFIN_API_KEY`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
+- Multi-architecture container image supports `linux/amd64` and `linux/arm64` with `mem_limit: 384m` and stream copy / MP4 remuxing rather than routine video transcoding.
+
+---
+
+## Troubleshooting
+
+- **`/readyz` reports `jellyfin: error: ...`**: Check `JELLYFIN_URL`, `JELLYFIN_API_KEY`, and attach `DOCKER_NETWORK` if using a Compose service hostname.
+- **`destination media directory is read-only`**: Confirm your media mount uses `:rw` and is writable by UID/GID `1000:1000` (or your configured `PUID`/`PGID`).
+- **YouTube bot check / HTTP 429**: Reeleel backs off automatically and applies a global YouTube cooldown. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.
+- **View logs**: `docker compose -f ~/docker/reeleel/docker-compose.yml logs -f`
