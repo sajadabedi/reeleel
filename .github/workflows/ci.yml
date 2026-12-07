@@ -82,8 +82,8 @@ jobs:
 
             docker run --rm --platform "linux/${arch}" "$img" --version
             docker run --rm --platform "linux/${arch}" --entrypoint yt-dlp "$img" --version
-            docker run --rm --platform "linux/${arch}" --entrypoint ffmpeg "$img" -version | head -n 1
-            docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | head -n 1
+            docker run --rm --platform "linux/${arch}" --entrypoint ffmpeg "$img" -version | sed -n '1p'
+            docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | sed -n '1p'
 
             tmp="$(mktemp -d)"
             mkdir -p "${tmp}/media/Movies/Test (2025)" "${tmp}/config"
