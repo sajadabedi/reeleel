@@ -13,7 +13,7 @@ No separate media managers, no extra databases to babysit, and sensible defaults
 ### Option 1: One-line installer (recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.2.0/scripts/install.sh | bash
 ```
 
 It checks your system, asks a few simple questions (your Jellyfin address, API key, and where your media lives), and starts Reeleel in the background with safe defaults.
@@ -25,7 +25,7 @@ Create a `docker-compose.yml` file with just your Jellyfin details and media fol
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.1.1
+    image: ghcr.io/sajadabedi/reeleel:v0.2.0
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"
