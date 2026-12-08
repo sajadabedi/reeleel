@@ -154,7 +154,7 @@ Batch backfill (first 5 missing items):
 curl -fsS -X POST \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"queue_missing":true,"limit":5}' \
+  -d '{"mode":"all","limit":5}' \
   "${BASE}/api/v1/scan"
 ```
 

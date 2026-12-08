@@ -26,7 +26,6 @@ type Config struct {
 	ServiceAPIToken  string
 	TMDBAPIKey       string
 	WebhookSecret    string
-	AutoDownload     bool
 	AutoDownloadMode string
 	ScanInterval     time.Duration
 	StartupScanDelay time.Duration
@@ -91,7 +90,7 @@ func (c Config) Summary() RedactedSummary {
 		ServiceAuthEnabled: c.ServiceAPIToken != "",
 		TMDBConfigured:     c.TMDBAPIKey != "",
 		WebhookSecretSet:   c.WebhookSecret != "",
-		AutoDownload:       c.AutoDownload,
+		AutoDownload:       c.AutoDownloadMode == "new" || c.AutoDownloadMode == "all",
 		AutoDownloadMode:   c.AutoDownloadMode,
 		ScanInterval:       c.ScanInterval.String(),
 		StartupScanDelay:   c.StartupScanDelay.String(),
@@ -112,19 +111,6 @@ func (c Config) Summary() RedactedSummary {
 // DBPath returns the SQLite database path inside ConfigPath.
 func (c Config) DBPath() string {
 	return filepath.Join(c.ConfigPath, "trailers.db")
-}
-
-// EffectiveAutoDownloadMode returns the configured automatic scan behavior.
-// The boolean fallback keeps programmatically constructed Config values and
-// older integrations working while AUTO_DOWNLOAD_MODE is rolled out.
-func (c Config) EffectiveAutoDownloadMode() string {
-	if c.AutoDownloadMode != "" {
-		return c.AutoDownloadMode
-	}
-	if c.AutoDownload {
-		return "all"
-	}
-	return "off"
 }
 
 // Load reads configuration from the process environment using os.Getenv and validates all settings.
@@ -186,7 +172,6 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		return Config{}, fmt.Errorf("AUTO_DOWNLOAD_MODE must be one of new, all, off; got %q", modeRaw)
 	}
 	cfg.AutoDownloadMode = modeRaw
-	cfg.AutoDownload = modeRaw != "off"
 	if cfg.ScanInterval, err = parseDuration(get("SCAN_INTERVAL", "30m"), "SCAN_INTERVAL", true); err != nil {
 		return Config{}, err
 	}

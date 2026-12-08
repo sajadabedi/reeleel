@@ -2,17 +2,17 @@ package main
 
 import (
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 )
 
 func TestRunScanCommand(t *testing.T) {
-	var gotAuth string
+	var gotMethod, gotPath, gotAuth string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 			t.Errorf("decode request: %v", err)
@@ -22,25 +22,23 @@ func TestRunScanCommand(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LISTEN_ADDR", ":"+port)
+	t.Setenv("LISTEN_ADDR", srv.Listener.Addr().String())
 	t.Setenv("SERVICE_API_TOKEN", "test-token")
 
-	if code := runScanCommand([]string{"--all", "--limit", "10"}); code != 0 {
-		t.Fatalf("expected exit 0, got %d", code)
-	}
-	if gotAuth != "Bearer test-token" {
-		t.Fatalf("unexpected auth header %q", gotAuth)
-	}
-	if gotBody["mode"] != "all" || gotBody["limit"] != float64(10) {
-		t.Fatalf("unexpected request body: %#v", gotBody)
+	for _, args := range [][]string{{"--all", "--limit", "10"}, {"--all", "--limit=10"}} {
+		gotBody = nil
+		if code := runScanCommand(args); code != 0 {
+			t.Fatalf("args %v: expected exit 0, got %d", args, code)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/api/v1/scan" {
+			t.Fatalf("args %v: unexpected request %s %s", args, gotMethod, gotPath)
+		}
+		if gotAuth != "Bearer test-token" {
+			t.Fatalf("args %v: unexpected auth header %q", args, gotAuth)
+		}
+		if gotBody["mode"] != "all" || gotBody["limit"] != float64(10) {
+			t.Fatalf("args %v: unexpected request body: %#v", args, gotBody)
+		}
 	}
 }
 

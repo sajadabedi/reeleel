@@ -159,8 +159,17 @@ main() {
   local jellyfin_key="${env_jellyfin_key:-${old_jellyfin_key:-}}"
   local host_media_path="${env_host_media:-${old_host_media:-/mnt/media}}"
   local media_path="${env_media_path:-${old_media_path:-/data}}"
-  local auto_download_mode="${env_auto_mode:-${old_auto_mode:-}}"
-  local legacy_auto_download="${env_auto_download:-${old_auto_dl:-}}"
+  local auto_download_mode="$env_auto_mode"
+  local legacy_auto_download=""
+  if [[ -z "$auto_download_mode" ]]; then
+    if [[ -n "$env_auto_download" ]]; then
+      legacy_auto_download="$env_auto_download"
+    elif [[ -n "$old_auto_mode" ]]; then
+      auto_download_mode="$old_auto_mode"
+    else
+      legacy_auto_download="$old_auto_dl"
+    fi
+  fi
   if [[ -z "$auto_download_mode" ]]; then
     case "$legacy_auto_download" in
       true) auto_download_mode="all" ;;

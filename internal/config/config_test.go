@@ -38,8 +38,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ListenAddr != ":7890" {
 		t.Fatalf("expected LISTEN_ADDR=:7890, got %q", cfg.ListenAddr)
 	}
-	if !cfg.AutoDownload || cfg.AutoDownloadMode != "new" {
-		t.Fatalf("expected default AUTO_DOWNLOAD_MODE=new, got mode=%q enabled=%v", cfg.AutoDownloadMode, cfg.AutoDownload)
+	if cfg.AutoDownloadMode != "new" || !cfg.Summary().AutoDownload {
+		t.Fatalf("expected default AUTO_DOWNLOAD_MODE=new, got mode=%q summary_enabled=%v", cfg.AutoDownloadMode, cfg.Summary().AutoDownload)
 	}
 	if cfg.ScanInterval != 30*time.Minute {
 		t.Fatalf("expected SCAN_INTERVAL=30m, got %v", cfg.ScanInterval)
@@ -74,7 +74,6 @@ func TestAutoDownloadModesAndLegacyCompatibility(t *testing.T) {
 		mode    string
 		enabled bool
 	}{
-		{name: "default new", env: nil, mode: "new", enabled: true},
 		{name: "explicit all", env: map[string]string{"AUTO_DOWNLOAD_MODE": "all"}, mode: "all", enabled: true},
 		{name: "explicit off", env: map[string]string{"AUTO_DOWNLOAD_MODE": "off"}, mode: "off", enabled: false},
 		{name: "legacy true", env: map[string]string{"AUTO_DOWNLOAD": "true"}, mode: "all", enabled: true},
@@ -87,13 +86,10 @@ func TestAutoDownloadModesAndLegacyCompatibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.AutoDownloadMode != tc.mode || cfg.AutoDownload != tc.enabled {
-				t.Fatalf("got mode=%q enabled=%v", cfg.AutoDownloadMode, cfg.AutoDownload)
+			if cfg.AutoDownloadMode != tc.mode || cfg.Summary().AutoDownload != tc.enabled {
+				t.Fatalf("got mode=%q summary_enabled=%v", cfg.AutoDownloadMode, cfg.Summary().AutoDownload)
 			}
 		})
-	}
-	if _, err := LoadFromEnv(baseEnv(map[string]string{"AUTO_DOWNLOAD_MODE": "sometimes"}), "test"); err == nil {
-		t.Fatal("expected invalid AUTO_DOWNLOAD_MODE to fail")
 	}
 }
 
@@ -102,6 +98,7 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		name string
 		env  map[string]string
 	}{
+		{"invalid auto download mode", map[string]string{"AUTO_DOWNLOAD_MODE": "sometimes"}},
 		{"missing jellyfin url", map[string]string{"JELLYFIN_URL": ""}},
 		{"invalid jellyfin scheme", map[string]string{"JELLYFIN_URL": "ftp://jellyfin:8096"}},
 		{"missing jellyfin api key", map[string]string{"JELLYFIN_API_KEY": ""}},

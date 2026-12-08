@@ -134,7 +134,12 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 		if schCtx.Err() != nil {
 			return
 		}
-		_, _ = s.RunScan(schCtx, s.automaticScanOptions("startup"))
+		opts := ScanOptions{
+			QueueMissing: s.cfg.AutoDownloadMode == "all" || s.cfg.AutoDownloadMode == "new",
+			OnlyNew:      s.cfg.AutoDownloadMode == "new",
+			Source:       "startup",
+		}
+		_, _ = s.RunScan(schCtx, opts)
 
 		if s.cfg.ScanInterval <= 0 {
 			return
@@ -142,27 +147,16 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 		ticker := time.NewTicker(s.cfg.ScanInterval)
 		defer ticker.Stop()
 
+		opts.Source = "scheduled"
 		for {
 			select {
 			case <-schCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.RunScan(schCtx, s.automaticScanOptions("scheduled"))
+				_, _ = s.RunScan(schCtx, opts)
 			}
 		}
 	}()
-}
-
-func (s *Scanner) automaticScanOptions(source string) ScanOptions {
-	opts := ScanOptions{Source: source}
-	switch s.cfg.EffectiveAutoDownloadMode() {
-	case "all":
-		opts.QueueMissing = true
-	case "new":
-		opts.QueueMissing = true
-		opts.OnlyNew = true
-	}
-	return opts
 }
 
 // StopScheduler stops background scheduled scans and waits for completion.
@@ -216,11 +210,11 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	fullScan := len(opts.ItemIDs) == 0
 	baselineOnly := false
 	if opts.OnlyNew && fullScan {
-		stats, statsErr := s.db.GetItemStats(ctx)
-		if statsErr != nil {
-			return nil, fmt.Errorf("read inventory state: %w", statsErr)
+		if _, metaErr := s.db.GetScanMetadata(ctx, "baseline_completed"); errors.Is(metaErr, database.ErrNotFound) {
+			baselineOnly = true
+		} else if metaErr != nil {
+			return nil, fmt.Errorf("read baseline state: %w", metaErr)
 		}
-		baselineOnly = stats.Total == 0
 	}
 
 	if fullScan {
@@ -246,12 +240,13 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	}
 
 	summary := &ScanSummary{
-		Source:       source,
-		DryRun:       opts.DryRun,
-		QueueMissing: opts.QueueMissing && !opts.DryRun,
-		OnlyNew:      opts.OnlyNew,
-		StartedAt:    started,
-		TotalItems:   len(jfItems),
+		Source:              source,
+		DryRun:              opts.DryRun,
+		QueueMissing:        opts.QueueMissing && !opts.DryRun,
+		OnlyNew:             opts.OnlyNew,
+		EstablishedBaseline: baselineOnly,
+		StartedAt:           started,
+		TotalItems:          len(jfItems),
 	}
 
 	presentIDs := make(map[string]struct{}, len(jfItems))
@@ -262,15 +257,6 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			return nil, ctx.Err()
 		}
 		presentIDs[item.Id] = struct{}{}
-		wasKnown := true
-		if opts.OnlyNew {
-			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
-				wasKnown = false
-			} else if getErr != nil {
-				s.logger.Warn("failed checking existing inventory item", "item_id", item.Id, "err", s.redactor.Error(getErr))
-				continue
-			}
-		}
 
 		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
 		if pathErr != nil {
@@ -287,6 +273,21 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 
 		hasLocal := len(localTrailers) > 0
+		wasKnown := true
+		if opts.OnlyNew && !baselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal {
+			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
+				wasKnown = false
+			} else if getErr != nil {
+				s.logger.Warn("failed checking existing inventory item", "item_id", item.Id, "err", s.redactor.Error(getErr))
+				continue
+			}
+			// Defer recording unqueued new items beyond Limit so the next --new scan still sees them as new.
+			if !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+				summary.MissingCount++
+				continue
+			}
+		}
+
 		rec := database.ItemRecord{
 			JellyfinID:      item.Id,
 			Name:            item.Name,
@@ -374,9 +375,9 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		} else {
 			summary.PrunedRemovedItems = pruned
 		}
-	}
-	if baselineOnly {
-		summary.EstablishedBaseline = true
+		if metaErr := s.db.SetScanMetadata(ctx, "baseline_completed", time.Now().UTC().Format(time.RFC3339Nano)); metaErr != nil {
+			s.logger.Warn("failed recording scan baseline", "err", s.redactor.Error(metaErr))
+		}
 	}
 
 	completed := time.Now().UTC()

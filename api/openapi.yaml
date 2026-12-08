@@ -280,7 +280,7 @@ paths:
                       type: string
       responses:
         "202":
-          description: Item scan accepted
+          description: Item scan accepted or ignored
           content:
             application/json:
               schema:
@@ -288,6 +288,10 @@ paths:
                 properties:
                   accepted:
                     type: boolean
+                  ignored:
+                    type: boolean
+                  reason:
+                    type: string
                   item_id:
                     type: string
         "400":

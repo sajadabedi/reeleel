@@ -154,34 +154,25 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	queueMissing := false
-	onlyNew := false
-	if mode != "" {
+	var queueMissing, onlyNew bool
+	if req.QueueMissing != nil {
+		queueMissing = *req.QueueMissing
+	} else {
+		if mode == "" {
+			mode = s.cfg.AutoDownloadMode
+		}
 		switch mode {
 		case "all":
 			queueMissing = true
 		case "new":
 			queueMissing = true
 			onlyNew = true
-		case "inventory", "off":
+		case "inventory", "off", "":
 			// Inventory without creating jobs.
 		default:
 			writeError(w, r, http.StatusBadRequest, "invalid_scan_mode", "mode must be one of new, all, inventory")
 			return
 		}
-	} else if req.QueueMissing != nil {
-		queueMissing = *req.QueueMissing
-	} else {
-		switch s.cfg.EffectiveAutoDownloadMode() {
-		case "all":
-			queueMissing = true
-		case "new":
-			queueMissing = true
-			onlyNew = true
-		}
-	}
-	if req.DryRun {
-		queueMissing = false
 	}
 
 	summary, err := s.scanner.RunScan(r.Context(), scanner.ScanOptions{
@@ -492,7 +483,8 @@ func (s *Server) handleJellyfinWebhook(w http.ResponseWriter, r *http.Request) {
 		defer s.bgWG.Done()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
 		defer cancel()
-		_, _ = s.scanner.ScanSingleItem(ctx, id, s.cfg.AutoDownload, "webhook")
+		queueIfMissing := s.cfg.AutoDownloadMode == "new" || s.cfg.AutoDownloadMode == "all"
+		_, _ = s.scanner.ScanSingleItem(ctx, id, queueIfMissing, "webhook")
 	}(itemID)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
