@@ -20,30 +20,31 @@ type Config struct {
 	JellyfinDeviceName string
 	JellyfinDeviceID   string
 
-	MediaPath         string
-	ConfigPath        string
-	ListenAddr        string
-	ServiceAPIToken   string
-	TMDBAPIKey        string
-	WebhookSecret     string
-	AutoDownload      bool
-	ScanInterval      time.Duration
-	StartupScanDelay  time.Duration
-	Concurrency       int
-	MaxHeight         int
-	DownloadDelay     time.Duration
-	TrailerDirName    string
-	TrailerFilename   string
-	CookiesFile       string
-	CommandTimeout    time.Duration
-	ProbeTimeout      time.Duration
-	LogLevel          slog.Level
-	LogLevelRaw       string
-	TZ                string
-	YTDLPBin          string
-	FFProbeBin        string
-	FFmpegBin         string
-	Version           string
+	MediaPath        string
+	ConfigPath       string
+	ListenAddr       string
+	ServiceAPIToken  string
+	TMDBAPIKey       string
+	WebhookSecret    string
+	AutoDownload     bool
+	AutoDownloadMode string
+	ScanInterval     time.Duration
+	StartupScanDelay time.Duration
+	Concurrency      int
+	MaxHeight        int
+	DownloadDelay    time.Duration
+	TrailerDirName   string
+	TrailerFilename  string
+	CookiesFile      string
+	CommandTimeout   time.Duration
+	ProbeTimeout     time.Duration
+	LogLevel         slog.Level
+	LogLevelRaw      string
+	TZ               string
+	YTDLPBin         string
+	FFProbeBin       string
+	FFmpegBin        string
+	Version          string
 }
 
 // RedactedSummary returns a safe map of configuration values with secrets masked.
@@ -57,6 +58,7 @@ type RedactedSummary struct {
 	TMDBConfigured     bool   `json:"tmdb_configured"`
 	WebhookSecretSet   bool   `json:"webhook_secret_set"`
 	AutoDownload       bool   `json:"auto_download"`
+	AutoDownloadMode   string `json:"auto_download_mode"`
 	ScanInterval       string `json:"scan_interval"`
 	StartupScanDelay   string `json:"startup_scan_delay"`
 	Concurrency        int    `json:"concurrency"`
@@ -90,6 +92,7 @@ func (c Config) Summary() RedactedSummary {
 		TMDBConfigured:     c.TMDBAPIKey != "",
 		WebhookSecretSet:   c.WebhookSecret != "",
 		AutoDownload:       c.AutoDownload,
+		AutoDownloadMode:   c.AutoDownloadMode,
 		ScanInterval:       c.ScanInterval.String(),
 		StartupScanDelay:   c.StartupScanDelay.String(),
 		Concurrency:        c.Concurrency,
@@ -109,6 +112,19 @@ func (c Config) Summary() RedactedSummary {
 // DBPath returns the SQLite database path inside ConfigPath.
 func (c Config) DBPath() string {
 	return filepath.Join(c.ConfigPath, "trailers.db")
+}
+
+// EffectiveAutoDownloadMode returns the configured automatic scan behavior.
+// The boolean fallback keeps programmatically constructed Config values and
+// older integrations working while AUTO_DOWNLOAD_MODE is rolled out.
+func (c Config) EffectiveAutoDownloadMode() string {
+	if c.AutoDownloadMode != "" {
+		return c.AutoDownloadMode
+	}
+	if c.AutoDownload {
+		return "all"
+	}
+	return "off"
 }
 
 // Load reads configuration from the process environment using os.Getenv and validates all settings.
@@ -149,9 +165,28 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	}
 
 	var err error
-	if cfg.AutoDownload, err = parseBool(get("AUTO_DOWNLOAD", "true"), "AUTO_DOWNLOAD"); err != nil {
-		return Config{}, err
+	modeRaw := strings.ToLower(strings.TrimSpace(getenv("AUTO_DOWNLOAD_MODE")))
+	if modeRaw == "" {
+		legacyRaw := strings.TrimSpace(getenv("AUTO_DOWNLOAD"))
+		if legacyRaw == "" {
+			modeRaw = "new"
+		} else {
+			legacyEnabled, parseErr := parseBool(legacyRaw, "AUTO_DOWNLOAD")
+			if parseErr != nil {
+				return Config{}, parseErr
+			}
+			if legacyEnabled {
+				modeRaw = "all"
+			} else {
+				modeRaw = "off"
+			}
+		}
 	}
+	if modeRaw != "new" && modeRaw != "all" && modeRaw != "off" {
+		return Config{}, fmt.Errorf("AUTO_DOWNLOAD_MODE must be one of new, all, off; got %q", modeRaw)
+	}
+	cfg.AutoDownloadMode = modeRaw
+	cfg.AutoDownload = modeRaw != "off"
 	if cfg.ScanInterval, err = parseDuration(get("SCAN_INTERVAL", "30m"), "SCAN_INTERVAL", true); err != nil {
 		return Config{}, err
 	}

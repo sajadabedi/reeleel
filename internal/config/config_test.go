@@ -38,8 +38,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ListenAddr != ":7890" {
 		t.Fatalf("expected LISTEN_ADDR=:7890, got %q", cfg.ListenAddr)
 	}
-	if !cfg.AutoDownload {
-		t.Fatalf("expected AUTO_DOWNLOAD=true")
+	if !cfg.AutoDownload || cfg.AutoDownloadMode != "new" {
+		t.Fatalf("expected default AUTO_DOWNLOAD_MODE=new, got mode=%q enabled=%v", cfg.AutoDownloadMode, cfg.AutoDownload)
 	}
 	if cfg.ScanInterval != 30*time.Minute {
 		t.Fatalf("expected SCAN_INTERVAL=30m, got %v", cfg.ScanInterval)
@@ -64,6 +64,36 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	}
 	if cfg.TZ != "UTC" {
 		t.Fatalf("expected TZ=UTC, got %q", cfg.TZ)
+	}
+}
+
+func TestAutoDownloadModesAndLegacyCompatibility(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		mode    string
+		enabled bool
+	}{
+		{name: "default new", env: nil, mode: "new", enabled: true},
+		{name: "explicit all", env: map[string]string{"AUTO_DOWNLOAD_MODE": "all"}, mode: "all", enabled: true},
+		{name: "explicit off", env: map[string]string{"AUTO_DOWNLOAD_MODE": "off"}, mode: "off", enabled: false},
+		{name: "legacy true", env: map[string]string{"AUTO_DOWNLOAD": "true"}, mode: "all", enabled: true},
+		{name: "legacy false", env: map[string]string{"AUTO_DOWNLOAD": "false"}, mode: "off", enabled: false},
+		{name: "mode wins over legacy", env: map[string]string{"AUTO_DOWNLOAD_MODE": "new", "AUTO_DOWNLOAD": "false"}, mode: "new", enabled: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(tc.env), "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AutoDownloadMode != tc.mode || cfg.AutoDownload != tc.enabled {
+				t.Fatalf("got mode=%q enabled=%v", cfg.AutoDownloadMode, cfg.AutoDownload)
+			}
+		})
+	}
+	if _, err := LoadFromEnv(baseEnv(map[string]string{"AUTO_DOWNLOAD_MODE": "sometimes"}), "test"); err == nil {
+		t.Fatal("expected invalid AUTO_DOWNLOAD_MODE to fail")
 	}
 }
 

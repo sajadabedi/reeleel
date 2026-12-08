@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -36,10 +40,12 @@ func main() {
 		case "version", "--version", "-v":
 			fmt.Printf("reeleel %s (%s %s)\n", version, commit, date)
 			return
+		case "scan":
+			os.Exit(runScanCommand(os.Args[2:]))
 		case "serve":
 			// Fall through to normal server startup.
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, healthcheck, or version\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, scan, healthcheck, or version\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -48,6 +54,89 @@ func main() {
 		fmt.Fprintf(os.Stderr, "reeleel failed: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func runScanCommand(args []string) int {
+	mode := ""
+	limit := 0
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--all":
+			if mode != "" && mode != "all" {
+				fmt.Fprintln(os.Stderr, "scan modes are mutually exclusive")
+				return 2
+			}
+			mode = "all"
+		case "--new":
+			if mode != "" && mode != "new" {
+				fmt.Fprintln(os.Stderr, "scan modes are mutually exclusive")
+				return 2
+			}
+			mode = "new"
+		case "--inventory", "--off":
+			if mode != "" && mode != "inventory" {
+				fmt.Fprintln(os.Stderr, "scan modes are mutually exclusive")
+				return 2
+			}
+			mode = "inventory"
+		case "--limit":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil || v < 1 {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			limit = v
+		default:
+			fmt.Fprintf(os.Stderr, "unknown scan option %q\n", args[i])
+			return 2
+		}
+	}
+	if mode == "" {
+		fmt.Fprintln(os.Stderr, "usage: reeleel scan --all|--new|--inventory [--limit N]")
+		return 2
+	}
+
+	payload := map[string]any{"mode": mode}
+	if limit > 0 {
+		payload["limit"] = limit
+	}
+	body, _ := json.Marshal(payload)
+	listenAddr := os.Getenv("LISTEN_ADDR")
+	if listenAddr == "" {
+		listenAddr = ":7890"
+	}
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		port = "7890"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+port+"/api/v1/scan", bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := os.Getenv("SERVICE_API_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scan request failed:", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(os.Stdout, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 1
+	}
+	return 0
 }
 
 func runHealthcheck() int {
@@ -151,6 +240,7 @@ func runServer() error {
 			"jellyfin_url", cfg.JellyfinURL,
 			"media_path", cfg.MediaPath,
 			"auto_download", cfg.AutoDownload,
+			"auto_download_mode", cfg.EffectiveAutoDownloadMode(),
 			"max_height", cfg.MaxHeight,
 			"concurrency", cfg.Concurrency,
 		)

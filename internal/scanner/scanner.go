@@ -31,6 +31,7 @@ type JobQueuer interface {
 type ScanOptions struct {
 	DryRun       bool     `json:"dry_run"`
 	QueueMissing bool     `json:"queue_missing"`
+	OnlyNew      bool     `json:"only_new"`
 	ItemIDs      []string `json:"item_ids,omitempty"`
 	Limit        int      `json:"limit,omitempty"`
 	Source       string   `json:"source,omitempty"`
@@ -38,21 +39,24 @@ type ScanOptions struct {
 
 // ScanSummary describes the outcome of a completed scan.
 type ScanSummary struct {
-	Source               string    `json:"source"`
-	DryRun               bool      `json:"dry_run"`
-	QueueMissing         bool      `json:"queue_missing"`
-	StartedAt            time.Time `json:"started_at"`
-	CompletedAt          time.Time `json:"completed_at"`
-	DurationMS           int64     `json:"duration_ms"`
-	TotalItems           int       `json:"total_items"`
-	AlreadyPresentCount  int       `json:"already_present_count"`
-	MissingCount         int       `json:"missing_count"`
-	QueuedCount          int       `json:"queued_count"`
-	SkippedExistingJob   int       `json:"skipped_existing_job"`
-	SkippedDuplicateDir  int       `json:"skipped_duplicate_dir"`
-	SkippedInvalidPath   int       `json:"skipped_invalid_path"`
-	SkippedNoCandidates  int       `json:"skipped_no_candidates"`
-	PrunedRemovedItems   int64     `json:"pruned_removed_items"`
+	Source              string    `json:"source"`
+	DryRun              bool      `json:"dry_run"`
+	QueueMissing        bool      `json:"queue_missing"`
+	OnlyNew             bool      `json:"only_new"`
+	StartedAt           time.Time `json:"started_at"`
+	CompletedAt         time.Time `json:"completed_at"`
+	DurationMS          int64     `json:"duration_ms"`
+	TotalItems          int       `json:"total_items"`
+	AlreadyPresentCount int       `json:"already_present_count"`
+	MissingCount        int       `json:"missing_count"`
+	QueuedCount         int       `json:"queued_count"`
+	SkippedExistingJob  int       `json:"skipped_existing_job"`
+	SkippedDuplicateDir int       `json:"skipped_duplicate_dir"`
+	SkippedInvalidPath  int       `json:"skipped_invalid_path"`
+	SkippedNoCandidates int       `json:"skipped_no_candidates"`
+	SkippedNotNew       int       `json:"skipped_not_new"`
+	EstablishedBaseline bool      `json:"established_baseline"`
+	PrunedRemovedItems  int64     `json:"pruned_removed_items"`
 }
 
 // StatusSnapshot reports the scanner's latest state for /api/v1/status.
@@ -130,10 +134,7 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 		if schCtx.Err() != nil {
 			return
 		}
-		_, _ = s.RunScan(schCtx, ScanOptions{
-			QueueMissing: s.cfg.AutoDownload,
-			Source:       "startup",
-		})
+		_, _ = s.RunScan(schCtx, s.automaticScanOptions("startup"))
 
 		if s.cfg.ScanInterval <= 0 {
 			return
@@ -146,13 +147,22 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 			case <-schCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.RunScan(schCtx, ScanOptions{
-					QueueMissing: s.cfg.AutoDownload,
-					Source:       "scheduled",
-				})
+				_, _ = s.RunScan(schCtx, s.automaticScanOptions("scheduled"))
 			}
 		}
 	}()
+}
+
+func (s *Scanner) automaticScanOptions(source string) ScanOptions {
+	opts := ScanOptions{Source: source}
+	switch s.cfg.EffectiveAutoDownloadMode() {
+	case "all":
+		opts.QueueMissing = true
+	case "new":
+		opts.QueueMissing = true
+		opts.OnlyNew = true
+	}
+	return opts
 }
 
 // StopScheduler stops background scheduled scans and waits for completion.
@@ -204,6 +214,14 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	var jfItems []jellyfin.MediaItem
 	var err error
 	fullScan := len(opts.ItemIDs) == 0
+	baselineOnly := false
+	if opts.OnlyNew && fullScan {
+		stats, statsErr := s.db.GetItemStats(ctx)
+		if statsErr != nil {
+			return nil, fmt.Errorf("read inventory state: %w", statsErr)
+		}
+		baselineOnly = stats.Total == 0
+	}
 
 	if fullScan {
 		jfItems, err = s.jf.ListMediaItems(ctx)
@@ -231,6 +249,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		Source:       source,
 		DryRun:       opts.DryRun,
 		QueueMissing: opts.QueueMissing && !opts.DryRun,
+		OnlyNew:      opts.OnlyNew,
 		StartedAt:    started,
 		TotalItems:   len(jfItems),
 	}
@@ -243,6 +262,15 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			return nil, ctx.Err()
 		}
 		presentIDs[item.Id] = struct{}{}
+		wasKnown := true
+		if opts.OnlyNew {
+			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
+				wasKnown = false
+			} else if getErr != nil {
+				s.logger.Warn("failed checking existing inventory item", "item_id", item.Id, "err", s.redactor.Error(getErr))
+				continue
+			}
+		}
 
 		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
 		if pathErr != nil {
@@ -291,6 +319,10 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 
 		summary.MissingCount++
 		if !summary.QueueMissing || s.queuer == nil {
+			continue
+		}
+		if opts.OnlyNew && (baselineOnly || wasKnown) {
+			summary.SkippedNotNew++
 			continue
 		}
 		if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
@@ -342,6 +374,9 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		} else {
 			summary.PrunedRemovedItems = pruned
 		}
+	}
+	if baselineOnly {
+		summary.EstablishedBaseline = true
 	}
 
 	completed := time.Now().UTC()

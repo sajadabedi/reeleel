@@ -39,7 +39,7 @@ services:
       - "127.0.0.1:7890:7890"
 ```
 
-Then run `docker compose up -d`. Everything else—automatic scans, 1080p quality, polite download pacing—uses sensible defaults.
+Then run `docker compose up -d`. By default Reeleel inventories the existing library without backfilling it, then automatically downloads trailers only for titles added afterward. Quality stays at 1080p and downloads are politely paced.
 
 > **Tip:** Make sure the container path on the right side of your media volume (`/data` above) matches the folder path Jellyfin sees inside its own container.
 
@@ -56,11 +56,28 @@ Then run `docker compose up -d`. Everything else—automatic scans, 1080p qualit
 
 ## What happens once it’s running
 
+- **Builds a safe baseline:** The first scan records your current library without suddenly queueing hundreds of old titles.
 - **Scans automatically:** Reeleel checks Jellyfin shortly after starting up, and again every 30 minutes.
-- **Newest items first:** Recently added Jellyfin content is always checked and downloaded ahead of older items.
-- **Downloads missing trailers:** When an item in your Jellyfin content doesn't have a trailer yet, Reeleel picks the best official trailer available (up to 1080p) and saves it next to the files.
+- **Downloads new titles:** After the baseline, newly discovered Jellyfin movies and shows automatically get trailer jobs.
 - **Skips what you already have:** If a trailer is already there, Reeleel skips it completely and leaves your own files alone.
 - **Refreshes Jellyfin:** Once a new trailer lands, Reeleel nudges Jellyfin so the trailer button shows up right away.
+
+### Backfill everything or download nothing
+
+The default mode is `new`. You can select all three behaviors with `AUTO_DOWNLOAD_MODE`:
+
+- `new` — baseline the current library, then download trailers only for newly discovered titles.
+- `all` — automatically backfill every title missing a trailer.
+- `off` — keep the inventory updated without automatically downloading anything.
+
+You can also trigger one-off scans against the running container:
+
+```bash
+docker exec reeleel reeleel scan --all
+docker exec reeleel reeleel scan --all --limit 10
+docker exec reeleel reeleel scan --new
+docker exec reeleel reeleel scan --inventory
+```
 
 ---
 
