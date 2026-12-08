@@ -2,7 +2,7 @@
 
 **Automatic local trailers for your Jellyfin library, with zero fuss.**
 
-Reeleel watches your Jellyfin content, quietly downloads official trailers for anything missing one, and tucks them right next to your files so Jellyfin picks them up naturally.
+Reeleel watches your Jellyfin library, quietly downloads official trailers for newly added titles (or your whole library on demand), and tucks them right next to your files so Jellyfin picks them up naturally.
 
 No separate media managers, no extra databases to babysit, and sensible defaults that work straight out of the box.
 
