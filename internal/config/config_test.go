@@ -38,8 +38,8 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.ListenAddr != ":7890" {
 		t.Fatalf("expected LISTEN_ADDR=:7890, got %q", cfg.ListenAddr)
 	}
-	if !cfg.AutoDownload {
-		t.Fatalf("expected AUTO_DOWNLOAD=true")
+	if cfg.AutoDownloadMode != "new" || !cfg.Summary().AutoDownload {
+		t.Fatalf("expected default AUTO_DOWNLOAD_MODE=new, got mode=%q summary_enabled=%v", cfg.AutoDownloadMode, cfg.Summary().AutoDownload)
 	}
 	if cfg.ScanInterval != 30*time.Minute {
 		t.Fatalf("expected SCAN_INTERVAL=30m, got %v", cfg.ScanInterval)
@@ -67,11 +67,38 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	}
 }
 
+func TestAutoDownloadModesAndLegacyCompatibility(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		mode    string
+		enabled bool
+	}{
+		{name: "explicit all", env: map[string]string{"AUTO_DOWNLOAD_MODE": "all"}, mode: "all", enabled: true},
+		{name: "explicit off", env: map[string]string{"AUTO_DOWNLOAD_MODE": "off"}, mode: "off", enabled: false},
+		{name: "legacy true", env: map[string]string{"AUTO_DOWNLOAD": "true"}, mode: "all", enabled: true},
+		{name: "legacy false", env: map[string]string{"AUTO_DOWNLOAD": "false"}, mode: "off", enabled: false},
+		{name: "mode wins over legacy", env: map[string]string{"AUTO_DOWNLOAD_MODE": "new", "AUTO_DOWNLOAD": "false"}, mode: "new", enabled: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(tc.env), "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AutoDownloadMode != tc.mode || cfg.Summary().AutoDownload != tc.enabled {
+				t.Fatalf("got mode=%q summary_enabled=%v", cfg.AutoDownloadMode, cfg.Summary().AutoDownload)
+			}
+		})
+	}
+}
+
 func TestLoadFromEnvValidationErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		env  map[string]string
 	}{
+		{"invalid auto download mode", map[string]string{"AUTO_DOWNLOAD_MODE": "sometimes"}},
 		{"missing jellyfin url", map[string]string{"JELLYFIN_URL": ""}},
 		{"invalid jellyfin scheme", map[string]string{"JELLYFIN_URL": "ftp://jellyfin:8096"}},
 		{"missing jellyfin api key", map[string]string{"JELLYFIN_API_KEY": ""}},

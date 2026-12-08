@@ -136,6 +136,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 type scanRequest struct {
 	DryRun       bool     `json:"dry_run"`
 	QueueMissing *bool    `json:"queue_missing"`
+	Mode         string   `json:"mode"`
 	ItemIDs      []string `json:"item_ids"`
 	Limit        int      `json:"limit"`
 }
@@ -147,17 +148,37 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	queueMissing := s.cfg.AutoDownload
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "" && req.QueueMissing != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_scan_mode", "mode and queue_missing cannot be used together")
+		return
+	}
+
+	var queueMissing, onlyNew bool
 	if req.QueueMissing != nil {
 		queueMissing = *req.QueueMissing
-	}
-	if req.DryRun {
-		queueMissing = false
+	} else {
+		if mode == "" {
+			mode = s.cfg.AutoDownloadMode
+		}
+		switch mode {
+		case "all":
+			queueMissing = true
+		case "new":
+			queueMissing = true
+			onlyNew = true
+		case "inventory", "off", "":
+			// Inventory without creating jobs.
+		default:
+			writeError(w, r, http.StatusBadRequest, "invalid_scan_mode", "mode must be one of new, all, inventory")
+			return
+		}
 	}
 
 	summary, err := s.scanner.RunScan(r.Context(), scanner.ScanOptions{
 		DryRun:       req.DryRun,
 		QueueMissing: queueMissing,
+		OnlyNew:      onlyNew,
 		ItemIDs:      req.ItemIDs,
 		Limit:        req.Limit,
 		Source:       "api",
@@ -439,6 +460,15 @@ func (s *Server) handleJellyfinWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	if event := strings.TrimSpace(payload.NotificationType); event != "" && !strings.EqualFold(event, "ItemAdded") {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": false,
+			"ignored":  true,
+			"reason":   "notification is not ItemAdded",
+		})
+		return
+	}
+
 	itemID := strings.TrimSpace(payload.ItemId)
 	if itemID == "" && payload.Item != nil {
 		itemID = strings.TrimSpace(payload.Item.Id)
@@ -453,7 +483,8 @@ func (s *Server) handleJellyfinWebhook(w http.ResponseWriter, r *http.Request) {
 		defer s.bgWG.Done()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
 		defer cancel()
-		_, _ = s.scanner.ScanSingleItem(ctx, id, s.cfg.AutoDownload, "webhook")
+		queueIfMissing := s.cfg.AutoDownloadMode == "new" || s.cfg.AutoDownloadMode == "all"
+		_, _ = s.scanner.ScanSingleItem(ctx, id, queueIfMissing, "webhook")
 	}(itemID)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{

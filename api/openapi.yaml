@@ -280,7 +280,7 @@ paths:
                       type: string
       responses:
         "202":
-          description: Item scan accepted
+          description: Item scan accepted or ignored
           content:
             application/json:
               schema:
@@ -288,6 +288,10 @@ paths:
                 properties:
                   accepted:
                     type: boolean
+                  ignored:
+                    type: boolean
+                  reason:
+                    type: string
                   item_id:
                     type: string
         "400":
@@ -385,6 +389,11 @@ components:
           type: boolean
         queue_missing:
           type: boolean
+          description: Legacy override; true means full backfill and false means inventory only
+        mode:
+          type: string
+          enum: [new, all, inventory]
+          description: Scan behavior; cannot be combined with queue_missing
         item_ids:
           type: array
           items:
@@ -399,6 +408,8 @@ components:
         dry_run:
           type: boolean
         queue_missing:
+          type: boolean
+        only_new:
           type: boolean
         started_at:
           type: string
@@ -424,6 +435,10 @@ components:
           type: integer
         skipped_no_candidates:
           type: integer
+        skipped_not_new:
+          type: integer
+        established_baseline:
+          type: boolean
         pruned_removed_items:
           type: integer
     DownloadRequest:

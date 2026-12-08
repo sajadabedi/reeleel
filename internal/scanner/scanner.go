@@ -31,6 +31,7 @@ type JobQueuer interface {
 type ScanOptions struct {
 	DryRun       bool     `json:"dry_run"`
 	QueueMissing bool     `json:"queue_missing"`
+	OnlyNew      bool     `json:"only_new"`
 	ItemIDs      []string `json:"item_ids,omitempty"`
 	Limit        int      `json:"limit,omitempty"`
 	Source       string   `json:"source,omitempty"`
@@ -38,21 +39,24 @@ type ScanOptions struct {
 
 // ScanSummary describes the outcome of a completed scan.
 type ScanSummary struct {
-	Source               string    `json:"source"`
-	DryRun               bool      `json:"dry_run"`
-	QueueMissing         bool      `json:"queue_missing"`
-	StartedAt            time.Time `json:"started_at"`
-	CompletedAt          time.Time `json:"completed_at"`
-	DurationMS           int64     `json:"duration_ms"`
-	TotalItems           int       `json:"total_items"`
-	AlreadyPresentCount  int       `json:"already_present_count"`
-	MissingCount         int       `json:"missing_count"`
-	QueuedCount          int       `json:"queued_count"`
-	SkippedExistingJob   int       `json:"skipped_existing_job"`
-	SkippedDuplicateDir  int       `json:"skipped_duplicate_dir"`
-	SkippedInvalidPath   int       `json:"skipped_invalid_path"`
-	SkippedNoCandidates  int       `json:"skipped_no_candidates"`
-	PrunedRemovedItems   int64     `json:"pruned_removed_items"`
+	Source              string    `json:"source"`
+	DryRun              bool      `json:"dry_run"`
+	QueueMissing        bool      `json:"queue_missing"`
+	OnlyNew             bool      `json:"only_new"`
+	StartedAt           time.Time `json:"started_at"`
+	CompletedAt         time.Time `json:"completed_at"`
+	DurationMS          int64     `json:"duration_ms"`
+	TotalItems          int       `json:"total_items"`
+	AlreadyPresentCount int       `json:"already_present_count"`
+	MissingCount        int       `json:"missing_count"`
+	QueuedCount         int       `json:"queued_count"`
+	SkippedExistingJob  int       `json:"skipped_existing_job"`
+	SkippedDuplicateDir int       `json:"skipped_duplicate_dir"`
+	SkippedInvalidPath  int       `json:"skipped_invalid_path"`
+	SkippedNoCandidates int       `json:"skipped_no_candidates"`
+	SkippedNotNew       int       `json:"skipped_not_new"`
+	EstablishedBaseline bool      `json:"established_baseline"`
+	PrunedRemovedItems  int64     `json:"pruned_removed_items"`
 }
 
 // StatusSnapshot reports the scanner's latest state for /api/v1/status.
@@ -130,10 +134,12 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 		if schCtx.Err() != nil {
 			return
 		}
-		_, _ = s.RunScan(schCtx, ScanOptions{
-			QueueMissing: s.cfg.AutoDownload,
+		opts := ScanOptions{
+			QueueMissing: s.cfg.AutoDownloadMode == "all" || s.cfg.AutoDownloadMode == "new",
+			OnlyNew:      s.cfg.AutoDownloadMode == "new",
 			Source:       "startup",
-		})
+		}
+		_, _ = s.RunScan(schCtx, opts)
 
 		if s.cfg.ScanInterval <= 0 {
 			return
@@ -141,15 +147,13 @@ func (s *Scanner) StartScheduler(ctx context.Context) {
 		ticker := time.NewTicker(s.cfg.ScanInterval)
 		defer ticker.Stop()
 
+		opts.Source = "scheduled"
 		for {
 			select {
 			case <-schCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.RunScan(schCtx, ScanOptions{
-					QueueMissing: s.cfg.AutoDownload,
-					Source:       "scheduled",
-				})
+				_, _ = s.RunScan(schCtx, opts)
 			}
 		}
 	}()
@@ -204,6 +208,14 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	var jfItems []jellyfin.MediaItem
 	var err error
 	fullScan := len(opts.ItemIDs) == 0
+	baselineOnly := false
+	if opts.OnlyNew && fullScan {
+		if _, metaErr := s.db.GetScanMetadata(ctx, "baseline_completed"); errors.Is(metaErr, database.ErrNotFound) {
+			baselineOnly = true
+		} else if metaErr != nil {
+			return nil, fmt.Errorf("read baseline state: %w", metaErr)
+		}
+	}
 
 	if fullScan {
 		jfItems, err = s.jf.ListMediaItems(ctx)
@@ -228,11 +240,13 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	}
 
 	summary := &ScanSummary{
-		Source:       source,
-		DryRun:       opts.DryRun,
-		QueueMissing: opts.QueueMissing && !opts.DryRun,
-		StartedAt:    started,
-		TotalItems:   len(jfItems),
+		Source:              source,
+		DryRun:              opts.DryRun,
+		QueueMissing:        opts.QueueMissing && !opts.DryRun,
+		OnlyNew:             opts.OnlyNew,
+		EstablishedBaseline: baselineOnly,
+		StartedAt:           started,
+		TotalItems:          len(jfItems),
 	}
 
 	presentIDs := make(map[string]struct{}, len(jfItems))
@@ -259,6 +273,21 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 
 		hasLocal := len(localTrailers) > 0
+		wasKnown := true
+		if opts.OnlyNew && !baselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal {
+			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
+				wasKnown = false
+			} else if getErr != nil {
+				s.logger.Warn("failed checking existing inventory item", "item_id", item.Id, "err", s.redactor.Error(getErr))
+				continue
+			}
+			// Defer recording unqueued new items beyond Limit so the next --new scan still sees them as new.
+			if !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+				summary.MissingCount++
+				continue
+			}
+		}
+
 		rec := database.ItemRecord{
 			JellyfinID:      item.Id,
 			Name:            item.Name,
@@ -291,6 +320,10 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 
 		summary.MissingCount++
 		if !summary.QueueMissing || s.queuer == nil {
+			continue
+		}
+		if opts.OnlyNew && (baselineOnly || wasKnown) {
+			summary.SkippedNotNew++
 			continue
 		}
 		if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
@@ -341,6 +374,9 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			s.logger.Warn("failed pruning removed items", "err", s.redactor.Error(pruneErr))
 		} else {
 			summary.PrunedRemovedItems = pruned
+		}
+		if metaErr := s.db.SetScanMetadata(ctx, "baseline_completed", time.Now().UTC().Format(time.RFC3339Nano)); metaErr != nil {
+			s.logger.Warn("failed recording scan baseline", "err", s.redactor.Error(metaErr))
 		}
 	}
 

@@ -249,3 +249,130 @@ func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestScanModesAndWebhookFiltering(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	for _, d := range []string{movieDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiToken = "service-bearer-secret"
+	cfg := config.Config{
+		JellyfinURL:      "http://localhost:8096",
+		JellyfinAPIKey:   "jf-secret",
+		MediaPath:        mediaRoot,
+		ConfigPath:       configDir,
+		ListenAddr:       "127.0.0.1:0",
+		ServiceAPIToken:  apiToken,
+		AutoDownloadMode: "new",
+		Concurrency:      1,
+		MaxHeight:        1080,
+		TrailerDirName:   "trailers",
+		TrailerFilename:  "Official Trailer.mp4",
+		CommandTimeout:   time.Minute,
+		ProbeTimeout:     10 * time.Second,
+		TZ:               "UTC",
+		Version:          "v0.1.0",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := stubAPIJF{
+		items: []jellyfin.MediaItem{
+			{
+				Id:             "dune-1",
+				Name:           "Dune",
+				Type:           "Movie",
+				ProductionYear: 2021,
+				Path:           filepath.Join(movieDir, "Dune (2021).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"}},
+			},
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(fakeProbeCmd{}, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(fakeProbeCmd{}, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, body := range []string{`{"mode":"new","queue_missing":true}`, `{"mode":"invalid"}`} {
+		rec := post("/api/v1/scan", body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_scan_mode"`) {
+			t.Fatalf("body %s expected 400 invalid_scan_mode, got %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	rec := post("/api/v1/scan", `{"mode":"new"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mode=new expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var newSum scanner.ScanSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &newSum); err != nil {
+		t.Fatal(err)
+	}
+	if !newSum.EstablishedBaseline || newSum.QueuedCount != 0 {
+		t.Fatalf("expected baseline with 0 queued, got %+v", newSum)
+	}
+
+	rec = post("/api/v1/scan", `{"mode":"all"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mode=all expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var allSum scanner.ScanSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &allSum); err != nil {
+		t.Fatal(err)
+	}
+	if allSum.QueuedCount != 1 {
+		t.Fatalf("expected 1 queued in mode=all, got %+v", allSum)
+	}
+
+	whRec := post("/api/v1/webhooks/jellyfin", `{"NotificationType":"PlaybackStart","ItemId":"dune-1"}`)
+	if whRec.Code != http.StatusAccepted {
+		t.Fatalf("webhook expected 202, got %d: %s", whRec.Code, whRec.Body.String())
+	}
+	var whBody map[string]any
+	if err := json.Unmarshal(whRec.Body.Bytes(), &whBody); err != nil {
+		t.Fatal(err)
+	}
+	if whBody["accepted"] != false || whBody["ignored"] != true {
+		t.Fatalf("expected ignored non-ItemAdded webhook, got %+v", whBody)
+	}
+}

@@ -37,7 +37,7 @@ JELLYFIN_URL="http://jellyfin:8096" \
 JELLYFIN_API_KEY="your-jellyfin-api-key" \
 HOST_MEDIA_PATH="/path/to/media" \
 MEDIA_PATH="/data" \
-AUTO_DOWNLOAD="true" \
+AUTO_DOWNLOAD_MODE="new" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
 bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.1.1/scripts/install.sh)
@@ -71,7 +71,8 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
 | `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used when `RemoteTrailers` is empty |
 | `WEBHOOK_SECRET` | *(optional)* | Dedicated secret for `/api/v1/webhooks/jellyfin` (falls back to `SERVICE_API_TOKEN`) |
-| `AUTO_DOWNLOAD` | `true` | Automatically queue missing trailers during startup and periodic scans |
+| `AUTO_DOWNLOAD_MODE` | `new` | Automatic behavior: `new` downloads only titles discovered after the baseline scan, `all` backfills every missing title, and `off` inventories without automatic jobs |
+| `AUTO_DOWNLOAD` | *(legacy)* | Backward compatibility only: explicit `true` maps to `all`, explicit `false` maps to `off`; ignored when `AUTO_DOWNLOAD_MODE` is set |
 | `SCAN_INTERVAL` | `30m` | Interval between automatic library scans (`0s` disables periodic scans) |
 | `STARTUP_SCAN_DELAY` | `30s` | Delay before the initial startup scan |
 | `CONCURRENCY` | `1` | Worker count (`1`–`4`; keep `1` on low-power hardware) |
@@ -89,10 +90,12 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 
 ## Operational Modes
 
-- **Automatic scan (`AUTO_DOWNLOAD=true`, default)**: Runs after `STARTUP_SCAN_DELAY` and every `SCAN_INTERVAL`, scans Jellyfin items newest-first (`DateCreated DESC`), skips items with local trailers, and queues the highest-scoring candidate for missing items. After a download succeeds, Reeleel triggers a targeted Jellyfin item refresh (`MetadataRefreshMode=FullRefresh`, `ReplaceAllMetadata=false`) so the new trailer file is indexed immediately without overwriting existing metadata.
+- **New-title mode (`AUTO_DOWNLOAD_MODE=new`, default)**: The first full scan establishes an inventory baseline without queueing the existing library. Later startup and periodic scans queue only Jellyfin items that were not previously inventoried.
+- **Full automatic backfill (`AUTO_DOWNLOAD_MODE=all`)**: Startup and periodic scans queue every missing trailer, newest Jellyfin content first (`DateCreated DESC`).
+- **Inventory-only mode (`AUTO_DOWNLOAD_MODE=off`)**: Indexes Jellyfin items and local trailers in SQLite without queuing downloads automatically.
 - **Priority queue**: Manual downloads and webhook-triggered `ItemAdded` events jump to the front (`priority: 100`), followed by backfill items ordered newest `DateCreated` first.
-- **Inventory-only mode (`AUTO_DOWNLOAD=false`)**: Indexes Jellyfin items and local trailers in SQLite without queuing downloads automatically.
-- **Batch backfill**: Call `POST /api/v1/scan` with `{"queue_missing": true}` (optionally `"limit": 10` to pace large libraries). Passing `"dry_run": true` never queues jobs.
+- **One-off scan command**: Run `docker exec reeleel reeleel scan --all`, `--new`, or `--inventory`; add `--limit 10` to cap queued jobs.
+- **Batch backfill API**: Call `POST /api/v1/scan` with `{"mode":"all"}` (optionally `"limit": 10`). Legacy `{"queue_missing":true}` still means full backfill. Passing `"dry_run": true` never queues jobs.
 - **Manual/on-demand**: Inspect scored candidates at `GET /api/v1/items/{itemId}/candidates` and trigger `POST /api/v1/items/{itemId}/download`. Existing local trailers are preserved unless `"force": true` is explicitly set.
 - **Webhook trigger (optional)**: Configure Jellyfin's Webhook plugin to `POST /api/v1/webhooks/jellyfin` on `ItemAdded` to trigger an immediate single-item scan without waiting for `SCAN_INTERVAL`.
 
@@ -151,7 +154,7 @@ Batch backfill (first 5 missing items):
 curl -fsS -X POST \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"queue_missing":true,"limit":5}' \
+  -d '{"mode":"all","limit":5}' \
   "${BASE}/api/v1/scan"
 ```
 

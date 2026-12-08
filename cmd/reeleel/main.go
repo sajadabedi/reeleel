@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -36,10 +41,12 @@ func main() {
 		case "version", "--version", "-v":
 			fmt.Printf("reeleel %s (%s %s)\n", version, commit, date)
 			return
+		case "scan":
+			os.Exit(runScanCommand(os.Args[2:]))
 		case "serve":
 			// Fall through to normal server startup.
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, healthcheck, or version\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, scan, healthcheck, or version\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -50,18 +57,92 @@ func main() {
 	}
 }
 
-func runHealthcheck() int {
-	listenAddr := os.Getenv("LISTEN_ADDR")
-	if listenAddr == "" {
-		listenAddr = ":7890"
+func runScanCommand(args []string) int {
+	modeFlags := map[string]string{
+		"--all":       "all",
+		"--new":       "new",
+		"--inventory": "inventory",
+		"--off":       "inventory",
 	}
-	_, port, err := net.SplitHostPort(listenAddr)
+	mode := ""
+	limit := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if m, ok := modeFlags[arg]; ok {
+			if mode != "" && mode != m {
+				fmt.Fprintln(os.Stderr, "scan modes are mutually exclusive")
+				return 2
+			}
+			mode = m
+			continue
+		}
+		rawLimit, hasLimit := strings.CutPrefix(arg, "--limit=")
+		if arg == "--limit" {
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			i++
+			rawLimit = args[i]
+			hasLimit = true
+		}
+		if hasLimit {
+			v, err := strconv.Atoi(rawLimit)
+			if err != nil || v < 1 {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			limit = v
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "unknown scan option %q\n", arg)
+		return 2
+	}
+	if mode == "" {
+		fmt.Fprintln(os.Stderr, "usage: reeleel scan --all|--new|--inventory [--limit N]")
+		return 2
+	}
+
+	body, _ := json.Marshal(struct {
+		Mode  string `json:"mode"`
+		Limit int    `json:"limit,omitempty"`
+	}{Mode: mode, Limit: limit})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, localBaseURL()+"/api/v1/scan", bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := os.Getenv("SERVICE_API_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scan request failed:", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(os.Stdout, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 1
+	}
+	return 0
+}
+
+func localBaseURL() string {
+	_, port, err := net.SplitHostPort(os.Getenv("LISTEN_ADDR"))
 	if err != nil || port == "" {
 		port = "7890"
 	}
+	return "http://127.0.0.1:" + port
+}
 
+func runHealthcheck() int {
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+	resp, err := client.Get(localBaseURL() + "/healthz")
 	if err != nil {
 		return 1
 	}
@@ -150,7 +231,7 @@ func runServer() error {
 			"listen_addr", cfg.ListenAddr,
 			"jellyfin_url", cfg.JellyfinURL,
 			"media_path", cfg.MediaPath,
-			"auto_download", cfg.AutoDownload,
+			"auto_download_mode", cfg.AutoDownloadMode,
 			"max_height", cfg.MaxHeight,
 			"concurrency", cfg.Concurrency,
 		)

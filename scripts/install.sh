@@ -118,6 +118,7 @@ main() {
   local env_jellyfin_key="${JELLYFIN_API_KEY:-}"
   local env_host_media="${HOST_MEDIA_PATH:-}"
   local env_media_path="${MEDIA_PATH:-}"
+  local env_auto_mode="${AUTO_DOWNLOAD_MODE:-}"
   local env_auto_download="${AUTO_DOWNLOAD:-}"
   local env_max_height="${MAX_HEIGHT:-}"
   local env_tmdb_key="${TMDB_API_KEY:-}"
@@ -137,13 +138,14 @@ main() {
   fi
 
   local old_jellyfin_url="" old_jellyfin_key="" old_host_media="" old_media_path=""
-  local old_auto_dl="" old_max_height="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
+  local old_auto_mode="" old_auto_dl="" old_max_height="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_jellyfin_url="$(read_existing_env_var "$existing_env" "JELLYFIN_URL" || true)"
     old_jellyfin_key="$(read_existing_env_var "$existing_env" "JELLYFIN_API_KEY" || true)"
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
     old_media_path="$(read_existing_env_var "$existing_env" "MEDIA_PATH" || true)"
+    old_auto_mode="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD_MODE" || true)"
     old_auto_dl="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD" || true)"
     old_max_height="$(read_existing_env_var "$existing_env" "MAX_HEIGHT" || true)"
     old_tmdb="$(read_existing_env_var "$existing_env" "TMDB_API_KEY" || true)"
@@ -157,7 +159,25 @@ main() {
   local jellyfin_key="${env_jellyfin_key:-${old_jellyfin_key:-}}"
   local host_media_path="${env_host_media:-${old_host_media:-/mnt/media}}"
   local media_path="${env_media_path:-${old_media_path:-/data}}"
-  local auto_download="${env_auto_download:-${old_auto_dl:-true}}"
+  local auto_download_mode="$env_auto_mode"
+  local legacy_auto_download=""
+  if [[ -z "$auto_download_mode" ]]; then
+    if [[ -n "$env_auto_download" ]]; then
+      legacy_auto_download="$env_auto_download"
+    elif [[ -n "$old_auto_mode" ]]; then
+      auto_download_mode="$old_auto_mode"
+    else
+      legacy_auto_download="$old_auto_dl"
+    fi
+  fi
+  if [[ -z "$auto_download_mode" ]]; then
+    case "$legacy_auto_download" in
+      true) auto_download_mode="all" ;;
+      false) auto_download_mode="off" ;;
+      "") auto_download_mode="new" ;;
+      *) die "AUTO_DOWNLOAD must be 'true' or 'false'." ;;
+    esac
+  fi
   local max_height="${env_max_height:-${old_max_height:-1080}}"
   local tmdb_api_key="${env_tmdb_key:-${old_tmdb:-}}"
   local docker_network="${env_docker_net:-${old_net:-}}"
@@ -183,7 +203,7 @@ main() {
     fi
     [[ -n "$env_host_media" ]] || host_media_path="$(prompt_value "Host media path" "$host_media_path")"
     [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path (must match Jellyfin's view)" "$media_path")"
-    [[ -n "$env_auto_download" ]] || auto_download="$(prompt_value "Enable automatic trailer downloads? (true/false)" "$auto_download")"
+    [[ -n "$env_auto_mode" || -n "$env_auto_download" ]] || auto_download_mode="$(prompt_value "Automatic trailer mode (new/all/off)" "$auto_download_mode")"
     [[ -n "$env_max_height" ]] || max_height="$(prompt_value "Maximum trailer height (720 or 1080)" "$max_height")"
     [[ -n "$env_docker_net" ]] || docker_network="$(prompt_value "External Docker network name if Jellyfin uses container DNS (optional)" "$docker_network")"
   fi
@@ -192,9 +212,9 @@ main() {
   [[ -n "$jellyfin_key" ]] || die "JELLYFIN_API_KEY is required."
   [[ "$jellyfin_url" =~ ^https?:// ]] || die "JELLYFIN_URL must begin with http:// or https://."
   [[ "$max_height" == "720" || "$max_height" == "1080" ]] || die "MAX_HEIGHT must be 720 or 1080."
-  case "$auto_download" in
-    true|false) ;;
-    *) die "AUTO_DOWNLOAD must be 'true' or 'false'." ;;
+  case "$auto_download_mode" in
+    new|all|off) ;;
+    *) die "AUTO_DOWNLOAD_MODE must be 'new', 'all', or 'off'." ;;
   esac
   if [[ ! -d "$host_media_path" ]]; then
     log_warn "Host media path '${host_media_path}' does not currently exist; verify your media mount before starting downloads."
@@ -224,7 +244,7 @@ PGID=${pgid}
 LISTEN_PORT=${listen_port}
 SERVICE_API_TOKEN=${service_token}
 TMDB_API_KEY=${tmdb_api_key}
-AUTO_DOWNLOAD=${auto_download}
+AUTO_DOWNLOAD_MODE=${auto_download_mode}
 SCAN_INTERVAL=30m
 STARTUP_SCAN_DELAY=30s
 CONCURRENCY=1
