@@ -1,3 +1,5 @@
+![Reeleel](docs/assets/cover.png)
+
 # Reeleel
 
 **Automatic local trailers for your Jellyfin library, with zero fuss.**
