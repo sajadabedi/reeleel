@@ -63,10 +63,12 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `JELLYFIN_URL` | *(required)* | Base URL of Jellyfin (`http://` or `https://`) |
-| `JELLYFIN_API_KEY` | *(required)* | Jellyfin API key |
-| `MEDIA_PATH` | `/data` | Container path matching Jellyfin's view of the media library |
-| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` and optional `cookies.txt` |
+| `JELLYFIN_URL` | *(required for Jellyfin)* | Base URL of Jellyfin (`http://` or `https://`) |
+| `EMBY_URL` | *(required for Emby)* | Base URL of Emby (`http://` or `https://`). Include any reverse-proxy path. A trailing `/emby` is optional. |
+| `EMBY_API_KEY` | *(required for Emby)* | Emby API key from the server dashboard. Set the Emby pair or the Jellyfin pair. |
+| `JELLYFIN_API_KEY` | *(required for Jellyfin)* | Jellyfin API key |
+| `MEDIA_PATH` | `/data` | Container path matching the media server's view of the library |
+| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` for Jellyfin or `trailers-emby.db` for Emby, and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
 | `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used for localized trailer discovery, `original` language resolution, and fallback when `RemoteTrailers` is empty |

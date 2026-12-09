@@ -1,12 +1,14 @@
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.4.0
+    image: ${REELEEL_IMAGE:-ghcr.io/sajadabedi/reeleel:v0.4.0}
     container_name: reeleel
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      JELLYFIN_URL: ${JELLYFIN_URL}
-      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY}
+      JELLYFIN_URL: ${JELLYFIN_URL:-}
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      EMBY_URL: ${EMBY_URL:-}
+      EMBY_API_KEY: ${EMBY_API_KEY:-}
       MEDIA_PATH: ${MEDIA_PATH:-/data}
       CONFIG_PATH: /config
       LISTEN_ADDR: :7890
@@ -32,7 +34,7 @@ services:
     ports:
       - "127.0.0.1:${LISTEN_PORT:-7890}:7890"
     mem_limit: 384m
-    # If Jellyfin runs on another Docker Compose network (e.g. http://jellyfin:8096),
+    # If your media server runs on another Docker Compose network,
     # uncomment the networks block below and declare that network as external.
     # networks:
     #   - media_net

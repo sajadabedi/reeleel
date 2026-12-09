@@ -645,6 +645,8 @@ components:
           type: number
         jellyfin:
           type: object
+        emby:
+          type: object
         config:
           type: object
         inventory:

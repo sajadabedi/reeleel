@@ -180,6 +180,7 @@ type itemsResponse struct {
 
 // Client interacts with the Jellyfin HTTP API using MediaBrowser header auth.
 type Client struct {
+	emby           bool
 	baseURL        string
 	apiKey         string
 	clientName     string
@@ -192,8 +193,9 @@ type Client struct {
 	includeSeasons bool
 }
 
-// Options configures a Jellyfin API client.
+// Options configures the media server API client.
 type Options struct {
+	Emby           bool
 	BaseURL        string
 	APIKey         string
 	ClientName     string
@@ -220,8 +222,13 @@ func NewClient(opts Options) *Client {
 	if redactor == nil {
 		redactor = config.NewRedactor(opts.APIKey)
 	}
+	baseURL := strings.TrimRight(opts.BaseURL, "/")
+	if opts.Emby && !strings.HasSuffix(baseURL, "/emby") {
+		baseURL += "/emby"
+	}
 	return &Client{
-		baseURL:        strings.TrimRight(opts.BaseURL, "/"),
+		baseURL:        baseURL,
+		emby:           opts.Emby,
 		apiKey:         opts.APIKey,
 		clientName:     sanitizeHeaderField(defaultIfEmpty(opts.ClientName, "Reeleel")),
 		deviceName:     sanitizeHeaderField(defaultIfEmpty(opts.DeviceName, "Reeleel")),
@@ -363,7 +370,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 	if err != nil {
 		return fmt.Errorf("build request %s %s: %s", method, path, c.redactor.Error(err))
 	}
-	req.Header.Set("Authorization", c.authHeader())
+	if c.emby {
+		req.Header.Set("X-Emby-Token", c.apiKey)
+	} else {
+		req.Header.Set("Authorization", c.authHeader())
+	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)

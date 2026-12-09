@@ -504,7 +504,7 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	if m.jf != nil {
 		if refreshErr := m.refreshWithSingleRetry(jobCtx, itemRec.JellyfinID); refreshErr != nil {
-			log.Warn("jellyfin item refresh failed after validated trailer placement", "err", m.redactor.Error(refreshErr))
+			log.Warn("media server item refresh failed after validated trailer placement", "server", m.cfg.ServerType(), "err", m.redactor.Error(refreshErr))
 		}
 	}
 

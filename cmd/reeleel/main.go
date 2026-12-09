@@ -181,7 +181,7 @@ func runServer() error {
 		}
 	}()
 
-	jfClient := jellyfin.NewClient(jellyfin.Options{
+	serverOptions := jellyfin.Options{
 		BaseURL:        cfg.JellyfinURL,
 		APIKey:         cfg.JellyfinAPIKey,
 		ClientName:     cfg.JellyfinClientName,
@@ -190,7 +190,13 @@ func runServer() error {
 		Version:        cfg.Version,
 		Redactor:       redactor,
 		IncludeSeasons: cfg.SeasonTrailers,
-	})
+	}
+	if cfg.EmbyURL != "" {
+		serverOptions.BaseURL = cfg.EmbyURL
+		serverOptions.APIKey = cfg.EmbyAPIKey
+		serverOptions.Emby = true
+	}
+	jfClient := jellyfin.NewClient(serverOptions)
 
 	runner := downloader.ExecRunner{}
 	prober := candidates.NewProber(runner, cfg.YTDLPBin, cfg.CookiesFile, redactor)
@@ -236,7 +242,7 @@ func runServer() error {
 		logger.Info("starting reeleel server",
 			"version", cfg.Version,
 			"listen_addr", cfg.ListenAddr,
-			"jellyfin_url", cfg.JellyfinURL,
+			cfg.ServerType()+"_url", serverOptions.BaseURL,
 			"media_path", cfg.MediaPath,
 			"auto_download_mode", cfg.AutoDownloadMode,
 			"max_height", cfg.MaxHeight,
@@ -246,7 +252,7 @@ func runServer() error {
 			"season_trailers", cfg.SeasonTrailers,
 		)
 		if cfg.SeasonTrailers && cfg.TMDBAPIKey == "" {
-			logger.Warn("SEASON_TRAILERS is enabled without TMDB_API_KEY; Jellyfin usually does not provide RemoteTrailers for seasons so automatic season discovery requires TMDB_API_KEY")
+			logger.Warn("SEASON_TRAILERS is enabled without TMDB_API_KEY; automatic season discovery requires TMDb when the server has no trailer links")
 		}
 		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr

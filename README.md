@@ -5,7 +5,7 @@
 <h1 align="center">Reeleel</h1>
 
 <p align="center">
-  <strong>Lightweight, automatic local trailers for your Jellyfin library.</strong>
+  <strong>Lightweight, automatic local trailers for Jellyfin and Emby.</strong>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 
 ---
 
-Reeleel watches your Jellyfin library, quietly downloads official trailers for newly added titles (or your whole library on demand), and saves them right next to your files so Jellyfin picks them up automatically. It runs effortlessly on a Raspberry Pi, mini PC, or NAS.
+Reeleel scans your Jellyfin or Emby library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. It runs on a Raspberry Pi, mini PC, or NAS.
 
 ## Why Reeleel
 
@@ -84,6 +84,17 @@ Then run `docker compose up -d`. By default, Reeleel inventories your existing l
 
 ---
 
+### Emby setup
+
+Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html), copy `.env.example` to `.env`, and replace the Jellyfin settings with `EMBY_URL` and `EMBY_API_KEY`. Set `HOST_MEDIA_PATH` to the writable library location on the Docker host and `MEDIA_PATH` to the path Emby reports for that same mount. To run Emby support from this checkout:
+
+```bash
+docker build -t reeleel:local .
+REELEEL_IMAGE=reeleel:local docker compose -f docker-compose.example.yml up -d
+```
+
+Reeleel checks Emby for new titles on its scan schedule. Emby may pick up the saved trailers on its next library scan. Set `TMDB_API_KEY` to find trailers for titles with no trailer link in Emby. For individual seasons, also set `SEASON_TRAILERS=true`.
+
 ## Getting a Jellyfin API key
 
 1. Open Jellyfin as an administrator.
@@ -96,9 +107,9 @@ Then run `docker compose up -d`. By default, Reeleel inventories your existing l
 ## How it works
 
 1. **Builds a safe baseline:** The first scan records your current library without queueing hundreds of old titles.
-2. **Watches automatically:** Scans shortly after startup and every 30 minutes (or on demand via webhook/CLI/API).
+2. **Watches automatically:** Scans shortly after startup and every 30 minutes. Jellyfin can also trigger scans via webhook.
 3. **Downloads & validates:** Fetches one 1080p trailer at a time, validates streams with `ffprobe`, and skips anything that already has a local trailer.
-4. **Refreshes Jellyfin:** Moves the finished file into place atomically and triggers a Jellyfin refresh so the trailer button appears immediately.
+4. **Refreshes the title:** Moves the finished file into place atomically and asks the media server to refresh the title.
 
 ### Auto-download modes
 

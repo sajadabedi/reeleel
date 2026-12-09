@@ -234,3 +234,26 @@ func TestClientIncludeSeasonsAndDisplayName(t *testing.T) {
 		t.Fatalf("expected Season TMDBID to prefer SeriesProviderIds, got %q", s.TMDBID())
 	}
 }
+
+func TestEmbyClientUsesEmbyPathAndToken(t *testing.T) {
+	const apiKey = "emby-test-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/media/emby/System/Info" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Emby-Token") != apiKey || r.URL.Query().Has("api_key") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ServerName":"Emby"}`))
+	}))
+	defer srv.Close()
+
+	for _, basePath := range []string{"/media", "/media/emby/"} {
+		client := NewClient(Options{BaseURL: srv.URL + basePath, APIKey: apiKey, Emby: true})
+		if _, err := client.GetSystemInfo(context.Background()); err != nil {
+			t.Errorf("base path %q: %v", basePath, err)
+		}
+	}
+}

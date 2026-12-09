@@ -4,9 +4,29 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestEmbyConfig(t *testing.T) {
+	const key = "secret-emby-key"
+	cfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"EMBY_URL":         "http://emby:8096/emby/",
+		"EMBY_API_KEY":     key,
+		"JELLYFIN_URL":     "",
+		"JELLYFIN_API_KEY": "",
+	}), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EmbyURL != "http://emby:8096/emby" || filepath.Base(cfg.DBPath()) != "trailers-emby.db" {
+		t.Fatal("expected normalized Emby URL and a separate database")
+	}
+	if strings.Contains(cfg.NewRedactor().String("token="+key), key) {
+		t.Fatal("Emby API key was not redacted")
+	}
+}
 
 func baseEnv(overrides map[string]string) func(string) string {
 	env := map[string]string{
@@ -153,6 +173,7 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"missing jellyfin url", map[string]string{"JELLYFIN_URL": ""}},
 		{"invalid jellyfin scheme", map[string]string{"JELLYFIN_URL": "ftp://jellyfin:8096"}},
 		{"missing jellyfin api key", map[string]string{"JELLYFIN_API_KEY": ""}},
+		{"mixed media servers", map[string]string{"EMBY_URL": "http://emby:8096", "EMBY_API_KEY": "emby-key"}},
 		{"relative media path", map[string]string{"MEDIA_PATH": "data/media"}},
 		{"relative config path", map[string]string{"CONFIG_PATH": "config"}},
 		{"invalid listen addr", map[string]string{"LISTEN_ADDR": "7890"}},
