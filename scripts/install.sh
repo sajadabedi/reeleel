@@ -152,6 +152,7 @@ main() {
       server_type="$(prompt_value "Media server (jellyfin/emby)" "$server_type")"
     fi
   fi
+  server_type="$(printf '%s' "$server_type" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
   local server_label url_var key_var
   case "$server_type" in
     jellyfin) server_label="Jellyfin"; url_var="JELLYFIN_URL"; key_var="JELLYFIN_API_KEY" ;;

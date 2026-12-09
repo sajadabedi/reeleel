@@ -18,11 +18,12 @@ import (
 
 const defaultPageSize = 200
 
-// ErrNotFound indicates a requested Jellyfin item does not exist.
-var ErrNotFound = errors.New("jellyfin item not found")
+// ErrNotFound indicates a requested media server item does not exist.
+var ErrNotFound = errors.New("media server item not found")
 
-// APIError represents a non-2xx HTTP response from Jellyfin.
+// APIError represents a non-2xx HTTP response from the media server.
 type APIError struct {
+	Server     string
 	StatusCode int
 	Method     string
 	Path       string
@@ -30,10 +31,14 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	if e.Body != "" {
-		return fmt.Sprintf("jellyfin %s %s returned HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+	server := e.Server
+	if server == "" {
+		server = "jellyfin"
 	}
-	return fmt.Sprintf("jellyfin %s %s returned HTTP %d", e.Method, e.Path, e.StatusCode)
+	if e.Body != "" {
+		return fmt.Sprintf("%s %s %s returned HTTP %d: %s", server, e.Method, e.Path, e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("%s %s %s returned HTTP %d", server, e.Method, e.Path, e.StatusCode)
 }
 
 // SystemInfo contains core metadata from Jellyfin /System/Info.
@@ -223,8 +228,11 @@ func NewClient(opts Options) *Client {
 		redactor = config.NewRedactor(opts.APIKey)
 	}
 	baseURL := strings.TrimRight(opts.BaseURL, "/")
-	if opts.Emby && !strings.HasSuffix(baseURL, "/emby") {
-		baseURL += "/emby"
+	if opts.Emby {
+		u, err := url.Parse(baseURL)
+		if err != nil || !strings.HasSuffix(strings.ToLower(strings.TrimRight(u.Path, "/")), "/emby") {
+			baseURL += "/emby"
+		}
 	}
 	return &Client{
 		baseURL:        baseURL,
@@ -349,6 +357,13 @@ func (c *Client) RefreshItem(ctx context.Context, itemID string) error {
 	return c.doJSON(ctx, http.MethodPost, path, q, nil)
 }
 
+func (c *Client) serverName() string {
+	if c.emby {
+		return "emby"
+	}
+	return "jellyfin"
+}
+
 func (c *Client) authHeader() string {
 	return fmt.Sprintf(
 		`MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s", Token="%s"`,
@@ -394,6 +409,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 			snippet = snippet[:512]
 		}
 		return &APIError{
+			Server:     c.serverName(),
 			StatusCode: resp.StatusCode,
 			Method:     method,
 			Path:       path,

@@ -30,10 +30,10 @@ Reeleel scans your Jellyfin or Emby library, downloads official trailers for new
 ## Why Reeleel
 
 - **Lightweight:** Single Go service with embedded SQLite and near-zero idle usage.
-- **No transcoding:** Stream-copies trailers straight to `.mp4` on a schedule or via Jellyfin webhook.
+- **No transcoding:** Stream-copies trailers straight to `.mp4` on a schedule (or via Jellyfin webhook).
 - **Safe by default:** Baselines your library first, skips existing trailers, and never touches your media.
 - **Language-aware:** Picks preferred trailer languages and YouTube audio tracks via `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md)).
-- **Jellyfin-native:** Saves to `trailers/Official Trailer.mp4` beside your media and refreshes Jellyfin automatically.
+- **Native layout:** Saves to `trailers/Official Trailer.mp4` beside your media and refreshes titles automatically.
 
 ---
 
@@ -41,10 +41,10 @@ Reeleel scans your Jellyfin or Emby library, downloads official trailers for new
 
 ### Option 1: Install with an LLM (recommended)
 
-Paste this prompt into an AI coding agent (Claude Code, Codex, etc.) on your Jellyfin host:
+Paste this prompt into an AI coding agent (Claude Code, Codex, etc.) on your media server host:
 
 ```text
-Install Reeleel from https://github.com/sajadabedi/reeleel for my Jellyfin server and verify it's running.
+Install Reeleel from https://github.com/sajadabedi/reeleel for my media server and verify it's running.
 ```
 
 ### Option 2: One-line installer
@@ -53,11 +53,11 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my Jellyfin serve
 curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.4.0/scripts/install.sh | bash
 ```
 
-Checks your system, prompts for your Jellyfin URL, API key, and media folder, and starts Reeleel in the background with safe defaults.
+Checks your system, prompts for your media server (Jellyfin or Emby), URL, API key, and media folder, and starts Reeleel in the background with safe defaults.
 
 ### Option 3: Docker Compose
 
-Create a `docker-compose.yml` with your Jellyfin details and media folder:
+Create a `docker-compose.yml` with your media server details and media folder:
 
 ```yaml
 services:
@@ -77,30 +77,27 @@ services:
       - "127.0.0.1:7890:7890"
 ```
 
-Then run `docker compose up -d`. By default, Reeleel inventories your existing library without backfilling it, then automatically downloads 1080p trailers for titles added afterward with polite pacing.
+Then run `docker compose up -d`. For Emby, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)). By default, Reeleel inventories your existing library without backfilling it, then automatically downloads 1080p trailers for titles added afterward with polite pacing.
 
 > [!TIP]
-> Make sure the container path on the right side of your media volume (`/data` above) matches the folder path Jellyfin sees inside its own container.
+> Make sure the container path on the right side of your media volume (`/data` above) matches the folder path your media server sees inside its own container.
 
 ---
 
-### Emby setup
+## Getting an API key
 
-Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html), copy `.env.example` to `.env`, and replace the Jellyfin settings with `EMBY_URL` and `EMBY_API_KEY`. Set `HOST_MEDIA_PATH` to the writable library location on the Docker host and `MEDIA_PATH` to the path Emby reports for that same mount. To run Emby support from this checkout:
-
-```bash
-docker build -t reeleel:local .
-REELEEL_IMAGE=reeleel:local docker compose -f docker-compose.example.yml up -d
-```
-
-Reeleel checks Emby for new titles on its scan schedule. Emby may pick up the saved trailers on its next library scan. Set `TMDB_API_KEY` to find trailers for titles with no trailer link in Emby. For individual seasons, also set `SEASON_TRAILERS=true`.
-
-## Getting a Jellyfin API key
+### Jellyfin
 
 1. Open Jellyfin as an administrator.
 2. Go to **Dashboard** → **API Keys**.
 3. Click **+** to create a key, name it `Reeleel`, and save.
 4. Paste that key into `JELLYFIN_API_KEY` (or when the installer prompts for it).
+
+### Emby
+
+1. Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) from the server dashboard and set `EMBY_URL` and `EMBY_API_KEY` (or select `emby` when the installer prompts for it).
+2. Reeleel checks Emby for new titles on its scan schedule; Emby may pick up saved trailers on its next library scan.
+3. Set `TMDB_API_KEY` to discover trailers for titles with no trailer link in Emby, and `SEASON_TRAILERS=true` for per-season trailers.
 
 ---
 
@@ -118,7 +115,7 @@ Set `AUTO_DOWNLOAD_MODE` to control automatic behavior (default: `new`):
 | Mode | Behavior |
 | --- | --- |
 | `new` | Baseline existing library, then download trailers only for newly discovered titles *(default)* |
-| `all` | Automatically backfill every title missing a trailer (newest Jellyfin additions first) |
+| `all` | Automatically backfill every title missing a trailer (newest additions first) |
 | `off` | Keep inventory updated without queuing automatic downloads |
 
 You can also trigger one-off scans against the running container:
@@ -132,7 +129,7 @@ docker exec reeleel reeleel scan --inventory
 
 ### Where trailers are saved
 
-Trailers are placed next to each item's files in a `trailers/` folder, which Jellyfin recognizes natively:
+Trailers are placed next to each item's files in a `trailers/` folder, which Jellyfin and Emby recognize natively:
 
 ```text
 Your Content Folder/
@@ -141,7 +138,7 @@ Your Content Folder/
     Official Trailer.mp4
 ```
 
-To also download trailers per TV season (`Season 01/trailers/Official Trailer.mp4`, supported natively in Jellyfin Web), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
+To also download trailers per TV season (`Season 01/trailers/Official Trailer.mp4`), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
 
 ---
 

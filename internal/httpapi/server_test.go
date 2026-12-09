@@ -420,3 +420,242 @@ func TestScanModesAndWebhookFiltering(t *testing.T) {
 		t.Fatalf("expected ignored non-ItemAdded webhook, got %+v", whBody)
 	}
 }
+
+type switchableAPIJF struct {
+	serverName string
+	version    string
+	items      []jellyfin.MediaItem
+	err        error
+}
+
+func (s *switchableAPIJF) GetSystemInfo(_ context.Context) (*jellyfin.SystemInfo, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &jellyfin.SystemInfo{ServerName: s.serverName, Version: s.version}, nil
+}
+
+func (s *switchableAPIJF) ListMediaItems(_ context.Context) ([]jellyfin.MediaItem, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.items, nil
+}
+
+func (s *switchableAPIJF) GetItem(_ context.Context, itemID string) (*jellyfin.MediaItem, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	for _, it := range s.items {
+		if it.Id == itemID {
+			cp := it
+			return &cp, nil
+		}
+	}
+	return nil, jellyfin.ErrNotFound
+}
+
+func (s *switchableAPIJF) RefreshItem(_ context.Context, _ string) error {
+	return s.err
+}
+
+func TestEmbyHTTPAPIStatusReadyzAndErrors(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	for _, d := range []string{mediaRoot, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiToken = "service-bearer-secret"
+	const embyKey = "emby-secret-key"
+	cfg := config.Config{
+		EmbyURL:         "http://emby:8096",
+		EmbyAPIKey:      embyKey,
+		MediaPath:       mediaRoot,
+		ConfigPath:      configDir,
+		ListenAddr:      "127.0.0.1:0",
+		ServiceAPIToken: apiToken,
+		Concurrency:     1,
+		MaxHeight:       1080,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		CommandTimeout:  time.Minute,
+		ProbeTimeout:    10 * time.Second,
+		TZ:              "UTC",
+		Version:         "v0.4.0",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &switchableAPIJF{serverName: "MockEmby", version: "4.10.3"}
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(fakeProbeCmd{}, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(fakeProbeCmd{}, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	// Healthy /readyz reports checks.emby without checks.jellyfin.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /readyz expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Ready  bool              `json:"ready"`
+			Checks map[string]string `json:"checks"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if !payload.Ready || payload.Checks["emby"] != "ok" {
+			t.Fatalf("unexpected Emby /readyz payload: %+v", payload)
+		}
+		if _, hasJF := payload.Checks["jellyfin"]; hasJF {
+			t.Fatalf("did not expect jellyfin check in Emby mode: %+v", payload.Checks)
+		}
+	}
+
+	// Healthy /api/v1/status reports emby and omits jellyfin and secret values.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/status expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, embyKey) || strings.Contains(body, apiToken) {
+			t.Fatalf("status endpoint leaked secret: %s", body)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasJF := payload["jellyfin"]; hasJF {
+			t.Fatalf("did not expect top-level jellyfin key in Emby status: %s", body)
+		}
+		embyMap, ok := payload["emby"].(map[string]any)
+		if !ok || embyMap["reachable"] != true || embyMap["server_name"] != "MockEmby" {
+			t.Fatalf("unexpected emby status block: %+v", payload["emby"])
+		}
+		cfgMap, ok := payload["config"].(map[string]any)
+		if !ok || cfgMap["emby_url"] != "http://emby:8096" || cfgMap["emby_api_key_set"] != true {
+			t.Fatalf("unexpected config summary: %+v", payload["config"])
+		}
+		if _, hasJFURL := cfgMap["jellyfin_url"]; hasJFURL {
+			t.Fatalf("did not expect jellyfin_url in Emby config summary: %+v", cfgMap)
+		}
+		if _, hasJFKey := cfgMap["jellyfin_api_key_set"]; hasJFKey {
+			t.Fatalf("did not expect jellyfin_api_key_set in Emby config summary: %+v", cfgMap)
+		}
+	}
+
+	// Upstream Emby errors surface with "emby " prefix, redact secrets, and avoid "jellyfin".
+	jf.err = &jellyfin.APIError{
+		Server:     "emby",
+		StatusCode: http.StatusUnauthorized,
+		Method:     http.MethodGet,
+		Path:       "/System/Info",
+		Body:       "bad token=" + embyKey,
+	}
+
+	{
+		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET /readyz error expected 503, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, embyKey) || strings.Contains(strings.ToLower(body), "jellyfin") {
+			t.Fatalf("readyz error leaked secret or mentioned jellyfin: %s", body)
+		}
+		var payload struct {
+			Ready  bool              `json:"ready"`
+			Checks map[string]string `json:"checks"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Ready || !strings.HasPrefix(payload.Checks["emby"], "error: emby ") {
+			t.Fatalf("unexpected Emby error /readyz payload: %+v", payload)
+		}
+	}
+
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/status error expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, embyKey) || strings.Contains(strings.ToLower(body), "jellyfin") {
+			t.Fatalf("status error leaked secret or mentioned jellyfin: %s", body)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		embyMap, ok := payload["emby"].(map[string]any)
+		if !ok || embyMap["reachable"] != false {
+			t.Fatalf("expected unreachable emby status, got %+v", payload["emby"])
+		}
+		errMsg, _ := embyMap["error"].(string)
+		if !strings.HasPrefix(errMsg, "emby ") {
+			t.Fatalf("expected emby error prefix, got %q", errMsg)
+		}
+	}
+
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/scan", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("POST /api/v1/scan error expected 502, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, embyKey) || strings.Contains(strings.ToLower(body), "jellyfin") {
+			t.Fatalf("scan 502 leaked secret or mentioned jellyfin: %s", body)
+		}
+		var payload apiErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Error.Code != "scan_failed" || !strings.Contains(payload.Error.Message, "emby ") {
+			t.Fatalf("unexpected scan 502 error payload: %+v", payload)
+		}
+	}
+}

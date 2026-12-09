@@ -27,7 +27,7 @@ ARG YTDLP_VERSION=2026.12.06
 ARG YTDLP_SHA256=72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d
 
 LABEL org.opencontainers.image.title="Reeleel" \
-      org.opencontainers.image.description="Lightweight self-hosted trailer downloader service for Jellyfin" \
+      org.opencontainers.image.description="Lightweight self-hosted trailer downloader service for Jellyfin and Emby" \
       org.opencontainers.image.url="https://github.com/sajadabedi/reeleel" \
       org.opencontainers.image.source="https://github.com/sajadabedi/reeleel" \
       org.opencontainers.image.licenses="MIT" \

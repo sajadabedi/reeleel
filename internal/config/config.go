@@ -55,8 +55,8 @@ type Config struct {
 
 // RedactedSummary returns a safe map of configuration values with secrets masked.
 type RedactedSummary struct {
-	JellyfinURL           string   `json:"jellyfin_url"`
-	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set"`
+	JellyfinURL           string   `json:"jellyfin_url,omitempty"`
+	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set,omitempty"`
 	EmbyURL               string   `json:"emby_url,omitempty"`
 	EmbyAPIKeySet         bool     `json:"emby_api_key_set,omitempty"`
 	MediaPath             string   `json:"media_path"`
