@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/language"
 	"github.com/sajadabedi/reeleel/internal/library"
 )
 
@@ -24,17 +25,19 @@ var (
 
 // DownloadRequest describes a single trailer download and placement operation.
 type DownloadRequest struct {
-	JobID           string
-	CandidateURL    string
-	MediaRoot       string
-	MediaDir        string
-	TrailerDirName  string
-	TrailerFilename string
-	MaxHeight       int
-	Force           bool
-	CookiesFile     string
-	CommandTimeout  time.Duration
-	ProbeTimeout    time.Duration
+	JobID               string
+	CandidateURL        string
+	MediaRoot           string
+	MediaDir            string
+	TrailerDirName      string
+	TrailerFilename     string
+	MaxHeight           int
+	AudioLanguages      []string
+	StrictAudioLanguage bool
+	Force               bool
+	CookiesFile         string
+	CommandTimeout      time.Duration
+	ProbeTimeout        time.Duration
 }
 
 // StagedDownload holds the temporary file produced by yt-dlp prior to validation.
@@ -50,6 +53,7 @@ type DownloadResult struct {
 	Height          int
 	VideoCodec      string
 	AudioCodec      string
+	AudioLanguage   string
 	DurationSeconds float64
 	SizeBytes       int64
 }
@@ -60,11 +64,12 @@ type ffprobeOutput struct {
 		Size     string `json:"size"`
 	} `json:"format"`
 	Streams []struct {
-		CodecType string `json:"codec_type"`
-		CodecName string `json:"codec_name"`
-		Width     int    `json:"width"`
-		Height    int    `json:"height"`
-		Duration  string `json:"duration"`
+		CodecType string            `json:"codec_type"`
+		CodecName string            `json:"codec_name"`
+		Width     int               `json:"width"`
+		Height    int               `json:"height"`
+		Duration  string            `json:"duration"`
+		Tags      map[string]string `json:"tags"`
 	} `json:"streams"`
 }
 
@@ -144,7 +149,7 @@ func (d *Downloader) Stage(ctx context.Context, req DownloadRequest) (*StagedDow
 	prefix := tempPrefix(req.JobID)
 	outputTemplate := filepath.Join(trailerDir, prefix+".%(ext)s")
 
-	args := buildYTDLPArgs(maxHeight, req.CookiesFile, outputTemplate, req.CandidateURL)
+	args := buildYTDLPArgs(maxHeight, req.AudioLanguages, req.StrictAudioLanguage, req.CookiesFile, outputTemplate, req.CandidateURL)
 
 	runCtx := ctx
 	if req.CommandTimeout > 0 {
@@ -250,8 +255,8 @@ func CleanupJobTempFiles(trailerDir, jobID string) {
 	}
 }
 
-func buildYTDLPArgs(maxHeight int, cookiesFile, outputTemplate, candidateURL string) []string {
-	formatSpec := fmt.Sprintf("bv*[height<=%d]+ba/b[height<=%d]/bv*+ba/b", maxHeight, maxHeight)
+func buildYTDLPArgs(maxHeight int, audioLanguages []string, strictAudio bool, cookiesFile, outputTemplate, candidateURL string) []string {
+	formatSpec := buildYTDLPFormatSpec(maxHeight, audioLanguages, strictAudio)
 	sortSpec := fmt.Sprintf("res:%d,vcodec:h264,acodec:aac", maxHeight)
 
 	args := []string{
@@ -348,6 +353,16 @@ func (d *Downloader) probeMediaFile(ctx context.Context, path string) (*Download
 			if res.AudioCodec == "" {
 				res.AudioCodec = s.CodecName
 			}
+			if res.AudioLanguage == "" {
+				for k, v := range s.Tags {
+					if strings.EqualFold(k, "language") {
+						if norm := language.NormalizeTag(v); norm != "" {
+							res.AudioLanguage = norm
+						}
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -368,6 +383,67 @@ func (d *Downloader) probeMediaFile(ctx context.Context, path string) (*Download
 		res.SizeBytes, _ = strconv.ParseInt(parsed.Format.Size, 10, 64)
 	}
 	return res, nil
+}
+
+func buildYTDLPFormatSpec(maxHeight int, audioLanguages []string, strictAudio bool) string {
+	filters := buildAudioLanguageFilters(audioLanguages)
+	if len(filters) == 0 {
+		return fmt.Sprintf("bv*[height<=%d]+ba/b[height<=%d]/bv*+ba/b", maxHeight, maxHeight)
+	}
+
+	baSelectors := make([]string, 0, len(filters)+1)
+	for _, f := range filters {
+		baSelectors = append(baSelectors, "ba"+f)
+	}
+
+	if strictAudio {
+		audioExpr := strings.Join(baSelectors, "/")
+		bHeightSelectors := make([]string, 0, len(filters))
+		bAnySelectors := make([]string, 0, len(filters))
+		for _, f := range filters {
+			bHeightSelectors = append(bHeightSelectors, fmt.Sprintf("b[height<=%d]%s", maxHeight, f))
+			bAnySelectors = append(bAnySelectors, "b"+f)
+		}
+		return fmt.Sprintf(
+			"bv*[height<=%d]+(%s)/%s/bv*+(%s)/%s",
+			maxHeight, audioExpr, strings.Join(bHeightSelectors, "/"), audioExpr, strings.Join(bAnySelectors, "/"),
+		)
+	}
+
+	baSelectors = append(baSelectors, "ba")
+	audioExpr := strings.Join(baSelectors, "/")
+	return fmt.Sprintf("bv*[height<=%d]+(%s)/b[height<=%d]/bv*+(%s)/b", maxHeight, audioExpr, maxHeight, audioExpr)
+}
+
+func buildAudioLanguageFilters(audioLanguages []string) []string {
+	var filters []string
+	seen := make(map[string]struct{})
+	add := func(expr string) {
+		if _, ok := seen[expr]; ok {
+			return
+		}
+		seen[expr] = struct{}{}
+		filters = append(filters, expr)
+	}
+
+	for _, raw := range audioLanguages {
+		bcp := language.NormalizeTag(raw)
+		if bcp == "" {
+			continue
+		}
+		base := language.Primary(bcp)
+		if bcp != base {
+			add("[language=" + bcp + "]")
+			add("[language^=" + bcp + "-]")
+			if lower := strings.ToLower(bcp); lower != bcp {
+				add("[language=" + lower + "]")
+				add("[language^=" + lower + "-]")
+			}
+		}
+		add("[language=" + base + "]")
+		add("[language^=" + base + "-]")
+	}
+	return filters
 }
 
 func chooseFinalFilename(configuredName, stagedPath string) string {

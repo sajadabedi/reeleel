@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +166,9 @@ func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
 		if strings.Contains(body, "jf-secret") || strings.Contains(body, apiToken) {
 			t.Fatalf("status endpoint leaked secret: %s", body)
 		}
+		if !strings.Contains(body, `"trailer_languages":["en"]`) || !strings.Contains(body, `"trailer_language_strict":false`) {
+			t.Fatalf("status endpoint missing trailer language config: %s", body)
+		}
 	}
 
 	// POST /api/v1/scan inventories Dune.
@@ -206,10 +210,47 @@ func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
 		}
 	}
 
-	// POST /api/v1/items/dune-1/download queues job, then DELETE cancels it.
+	// GET /api/v1/items/dune-1/candidates with language overrides and validation.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/items/dune-1/candidates?languages=de,en&strict_language=true", nil)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("candidates override expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"resolved_languages":["de","en"]`) || !strings.Contains(rec.Body.String(), `"strict_language":true`) {
+			t.Fatalf("expected resolved language override fields in response: %s", rec.Body.String())
+		}
+
+		for _, badPath := range []string{
+			"/api/v1/items/dune-1/candidates?languages=de,,en",
+			"/api/v1/items/dune-1/candidates?strict_language=notabool",
+		} {
+			badReq := httptest.NewRequest(http.MethodGet, badPath, nil)
+			badReq.Header.Set("Authorization", "Bearer "+apiToken)
+			badRec := httptest.NewRecorder()
+			h.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("%s expected 400, got %d: %s", badPath, badRec.Code, badRec.Body.String())
+			}
+		}
+	}
+
+	// POST /api/v1/items/dune-1/download validates languages and persists overrides, then DELETE cancels.
+	{
+		badReq := httptest.NewRequest(http.MethodPost, "/api/v1/items/dune-1/download", bytes.NewBufferString(`{"languages":["bad[lang]"]}`))
+		badReq.Header.Set("Authorization", "Bearer "+apiToken)
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"invalid_language"`) {
+			t.Fatalf("expected 400 invalid_language, got %d: %s", badRec.Code, badRec.Body.String())
+		}
+	}
+
 	var jobID string
 	{
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/items/dune-1/download", bytes.NewBufferString(`{"candidate_url":"https://www.youtube.com/watch?v=8g18jFHCLXk","max_height":1080}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/items/dune-1/download", bytes.NewBufferString(`{"candidate_url":"https://www.youtube.com/watch?v=8g18jFHCLXk","max_height":1080,"languages":["de","en"],"strict_language":true}`))
 		req.Header.Set("Authorization", "Bearer "+apiToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -221,6 +262,9 @@ func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(parsed.Job.Languages, []string{"de", "en"}) || !parsed.Job.StrictLanguage {
+			t.Fatalf("expected language overrides persisted on job, got %+v", parsed.Job)
 		}
 		jobID = parsed.Job.ID
 	}

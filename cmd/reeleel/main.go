@@ -194,7 +194,13 @@ func runServer() error {
 	runner := downloader.ExecRunner{}
 	prober := candidates.NewProber(runner, cfg.YTDLPBin, cfg.CookiesFile, redactor)
 	tmdb := candidates.NewTMDBClient(cfg.TMDBAPIKey, "", nil, redactor)
-	discoverer := candidates.NewDiscoverer(prober, tmdb)
+	discoverer := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
+		Prober:           prober,
+		TMDB:             tmdb,
+		SeriesLanguage:   jfClient,
+		DefaultLanguages: cfg.TrailerLanguages,
+		DefaultStrict:    cfg.TrailerLanguageStrict,
+	})
 	dl := downloader.NewDownloader(runner, cfg.YTDLPBin, cfg.FFProbeBin, redactor)
 
 	jobManager := jobs.NewManager(jobs.ManagerOptions{
@@ -234,6 +240,8 @@ func runServer() error {
 			"auto_download_mode", cfg.AutoDownloadMode,
 			"max_height", cfg.MaxHeight,
 			"concurrency", cfg.Concurrency,
+			"trailer_languages", cfg.TrailerLanguages,
+			"trailer_language_strict", cfg.TrailerLanguageStrict,
 		)
 		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr

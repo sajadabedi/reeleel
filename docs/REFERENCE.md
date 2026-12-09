@@ -69,7 +69,7 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 | `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
-| `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used when `RemoteTrailers` is empty |
+| `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used for localized trailer discovery, `original` language resolution, and fallback when `RemoteTrailers` is empty |
 | `WEBHOOK_SECRET` | *(optional)* | Dedicated secret for `/api/v1/webhooks/jellyfin` (falls back to `SERVICE_API_TOKEN`) |
 | `AUTO_DOWNLOAD_MODE` | `new` | Automatic behavior: `new` downloads only titles discovered after the baseline scan, `all` backfills every missing title, and `off` inventories without automatic jobs |
 | `AUTO_DOWNLOAD` | *(legacy)* | Backward compatibility only: explicit `true` maps to `all`, explicit `false` maps to `off`; ignored when `AUTO_DOWNLOAD_MODE` is set |
@@ -80,6 +80,8 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 | `DOWNLOAD_DELAY` | `2m` | Minimum pause between consecutive YouTube downloads |
 | `TRAILER_DIR_NAME` | `trailers` | Subdirectory name placed next to each item's files |
 | `TRAILER_FILENAME` | `Official Trailer.mp4` | Final trailer filename |
+| `TRAILER_LANGUAGES` | `en` | Ordered comma-separated preferred BCP-47 language tags and/or `original` (e.g., `de,en`, `pt-BR,en`, `original,en`) |
+| `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
 | `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
@@ -98,6 +100,20 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 - **Batch backfill API**: Call `POST /api/v1/scan` with `{"mode":"all"}` (optionally `"limit": 10`). Legacy `{"queue_missing":true}` still means full backfill. Passing `"dry_run": true` never queues jobs.
 - **Manual/on-demand**: Inspect scored candidates at `GET /api/v1/items/{itemId}/candidates` and trigger `POST /api/v1/items/{itemId}/download`. Existing local trailers are preserved unless `"force": true` is explicitly set.
 - **Webhook trigger (optional)**: Configure Jellyfin's Webhook plugin to `POST /api/v1/webhooks/jellyfin` on `ItemAdded` to trigger an immediate single-item scan without waiting for `SCAN_INTERVAL`.
+
+---
+
+## Language-Specific Trailers
+
+Reeleel chooses one best trailer per item according to `TRAILER_LANGUAGES` (default `en`):
+
+- **Ordered preferences & fallbacks**: Set `TRAILER_LANGUAGES=de,en` to prefer German trailers and fall back to English (or the best available trailer) when no German match exists. Regional tags such as `pt-BR,en` prioritize `pt-BR` > `pt` > `pt-PT` > `en`.
+- **Original title language (`original`)**: Use `TRAILER_LANGUAGES=original,en` to match each movie or series's own original language, resolved from TMDb `original_language` (when `TMDB_API_KEY` is set) or Jellyfin audio stream metadata.
+- **Strict matching (`TRAILER_LANGUAGE_STRICT=true`)**: Skips downloading (permanent failure on the job) if no candidate matches `TRAILER_LANGUAGES` in either its native language or a YouTube multi-language audio track.
+- **Localized TMDb + YouTube multi-audio**: When `TMDB_API_KEY` is configured, Reeleel queries TMDb's localized `/videos` endpoint (`language` & `include_video_language`) even when Jellyfin's `RemoteTrailers` already contains a default trailer. During download, `yt-dlp` also targets the matched audio language track when a video provides multiple dubbed audio tracks.
+- **Per-request API overrides**:
+  - `GET /api/v1/items/{itemId}/candidates?languages=de,en&strict_language=true`
+  - `POST /api/v1/items/{itemId}/download` with `{"languages":["de","en"],"strict_language":true}`
 
 ---
 

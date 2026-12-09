@@ -27,10 +27,13 @@ func TestBuildYTDLPArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	argsWithCookies := buildYTDLPArgs(720, cookies, "/data/Movie/trailers/.reeleel-tmp-1.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	argsWithCookies := buildYTDLPArgs(720, nil, false, cookies, "/data/Movie/trailers/.reeleel-tmp-1.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
 	joined := strings.Join(argsWithCookies, " ")
 	if !strings.Contains(joined, "res:720,vcodec:h264,acodec:aac") {
 		t.Fatalf("missing 720p sort spec: %s", joined)
+	}
+	if !strings.Contains(joined, "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b") {
+		t.Fatalf("expected default format spec when no audio languages configured: %s", joined)
 	}
 	if !strings.Contains(joined, "--cookies "+cookies) {
 		t.Fatalf("expected --cookies flag when file exists: %s", joined)
@@ -39,9 +42,28 @@ func TestBuildYTDLPArgs(t *testing.T) {
 		t.Fatalf("expected -- URL separator: %s", joined)
 	}
 
-	argsNoCookies := buildYTDLPArgs(1080, filepath.Join(tmp, "missing.txt"), "/out.%(ext)s", "https://example.com/v.mp4")
+	argsNoCookies := buildYTDLPArgs(1080, nil, false, filepath.Join(tmp, "missing.txt"), "/out.%(ext)s", "https://example.com/v.mp4")
 	if strings.Contains(strings.Join(argsNoCookies, " "), "--cookies") {
 		t.Fatalf("did not expect --cookies when file is absent")
+	}
+
+	argsLang := buildYTDLPArgs(1080, []string{"de", "en"}, false, "", "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	joinedLang := strings.Join(argsLang, " ")
+	wantLang := "bv*[height<=1080]+(ba[language=de]/ba[language^=de-]/ba[language=en]/ba[language^=en-]/ba)/b[height<=1080]/bv*+(ba[language=de]/ba[language^=de-]/ba[language=en]/ba[language^=en-]/ba)/b"
+	if !strings.Contains(joinedLang, wantLang) {
+		t.Fatalf("unexpected non-strict multi-audio format spec:\ngot:  %s\nwant: %s", joinedLang, wantLang)
+	}
+
+	argsRegionStrict := buildYTDLPArgs(1080, []string{"pt-BR", "en", "bad[tag]", "original"}, true, "", "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	joinedStrict := strings.Join(argsRegionStrict, " ")
+	if strings.Contains(joinedStrict, "bad[tag]") || strings.Contains(joinedStrict, "original") {
+		t.Fatalf("invalid or unresolved tag leaked into yt-dlp args: %s", joinedStrict)
+	}
+	if !strings.Contains(joinedStrict, "ba[language=pt-BR]/ba[language^=pt-BR-]/ba[language=pt-br]/ba[language^=pt-br-]/ba[language=pt]/ba[language^=pt-]") {
+		t.Fatalf("missing region-aware audio filters: %s", joinedStrict)
+	}
+	if strings.Contains(joinedStrict, "/ba)") || strings.HasSuffix(joinedStrict, "/b") || strings.Contains(joinedStrict, "/b/") {
+		t.Fatalf("strict mode must not include untagged audio/muxed fallback: %s", joinedStrict)
 	}
 }
 
@@ -69,7 +91,7 @@ func TestDownloadAndValidateLifecycle(t *testing.T) {
 				return []byte(staged + "\n"), nil, nil
 			}
 			if name == "ffprobe" {
-				return []byte(`{"format":{"duration":"52.4","size":"14"},"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+				return []byte(`{"format":{"duration":"52.4","size":"14"},"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720},{"codec_type":"audio","codec_name":"aac","tags":{"language":"deu"}}]}`), nil, nil
 			}
 			return nil, nil, errors.New("unknown tool")
 		},
@@ -96,7 +118,7 @@ func TestDownloadAndValidateLifecycle(t *testing.T) {
 	if res.FinalPath != wantPath {
 		t.Fatalf("FinalPath = %q, want %q", res.FinalPath, wantPath)
 	}
-	if res.Width != 1280 || res.Height != 720 || res.VideoCodec != "h264" || res.AudioCodec != "aac" {
+	if res.Width != 1280 || res.Height != 720 || res.VideoCodec != "h264" || res.AudioCodec != "aac" || res.AudioLanguage != "de" {
 		t.Fatalf("unexpected probe metadata: %+v", res)
 	}
 	if _, err := os.Stat(wantPath); err != nil {

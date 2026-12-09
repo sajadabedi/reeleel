@@ -23,6 +23,7 @@ type RemoteTrailerRecord struct {
 type ItemRecord struct {
 	JellyfinID      string                `json:"jellyfin_id"`
 	Name            string                `json:"name"`
+	OriginalTitle   string                `json:"original_title,omitempty"`
 	Type            string                `json:"type"`
 	ProductionYear  int                   `json:"production_year"`
 	DateCreated     string                `json:"date_created,omitempty"`
@@ -60,6 +61,7 @@ type DownloadedTrailerRecord struct {
 	YouTubeVideoID  string    `json:"youtube_video_id,omitempty"`
 	CandidateURL    string    `json:"candidate_url"`
 	FinalMediaPath  string    `json:"final_media_path"`
+	Language        string    `json:"language,omitempty"`
 	Width           int       `json:"width"`
 	Height          int       `json:"height"`
 	DurationSeconds float64   `json:"duration_seconds"`
@@ -107,12 +109,13 @@ func (d *DB) UpsertItem(ctx context.Context, item ItemRecord) error {
 
 	const q = `
 INSERT INTO items (
-	jellyfin_id, name, type, production_year, date_created, path, media_dir,
+	jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
 	provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
 	last_scanned_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(jellyfin_id) DO UPDATE SET
 	name = excluded.name,
+	original_title = excluded.original_title,
 	type = excluded.type,
 	production_year = excluded.production_year,
 	date_created = excluded.date_created,
@@ -126,7 +129,7 @@ ON CONFLICT(jellyfin_id) DO UPDATE SET
 	updated_at = excluded.updated_at;`
 
 	_, err = d.sql.ExecContext(ctx, q,
-		item.JellyfinID, item.Name, item.Type, item.ProductionYear, item.DateCreated, item.Path, item.MediaDir,
+		item.JellyfinID, item.Name, item.OriginalTitle, item.Type, item.ProductionYear, item.DateCreated, item.Path, item.MediaDir,
 		string(provBytes), string(remoteBytes), hasLocal, string(localBytes),
 		formatTime(item.LastScannedAt), formatTime(item.UpdatedAt),
 	)
@@ -157,7 +160,7 @@ func (d *DB) UpdateItemLocalTrailers(ctx context.Context, jellyfinID string, tra
 // GetItem fetches a single item by Jellyfin ID.
 func (d *DB) GetItem(ctx context.Context, jellyfinID string) (*ItemRecord, error) {
 	const q = `
-SELECT jellyfin_id, name, type, production_year, date_created, path, media_dir,
+SELECT jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
@@ -208,7 +211,7 @@ func (d *DB) ListItems(ctx context.Context, f ItemFilter) ([]ItemRecord, error) 
 		where = "WHERE " + strings.Join(conds, " AND ")
 	}
 	q := fmt.Sprintf(`
-SELECT jellyfin_id, name, type, production_year, date_created, path, media_dir,
+SELECT jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
@@ -309,13 +312,14 @@ func (d *DB) UpsertDownloadedTrailer(ctx context.Context, rec DownloadedTrailerR
 	}
 	const q = `
 INSERT INTO downloaded_trailers (
-	jellyfin_item_id, youtube_video_id, candidate_url, final_media_path,
+	jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language,
 	width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(jellyfin_item_id) DO UPDATE SET
 	youtube_video_id = excluded.youtube_video_id,
 	candidate_url = excluded.candidate_url,
 	final_media_path = excluded.final_media_path,
+	language = excluded.language,
 	width = excluded.width,
 	height = excluded.height,
 	duration_seconds = excluded.duration_seconds,
@@ -324,7 +328,7 @@ ON CONFLICT(jellyfin_item_id) DO UPDATE SET
 	size_bytes = excluded.size_bytes,
 	downloaded_at = excluded.downloaded_at;`
 	_, err := d.sql.ExecContext(ctx, q,
-		rec.JellyfinItemID, rec.YouTubeVideoID, rec.CandidateURL, rec.FinalMediaPath,
+		rec.JellyfinItemID, rec.YouTubeVideoID, rec.CandidateURL, rec.FinalMediaPath, rec.Language,
 		rec.Width, rec.Height, rec.DurationSeconds, rec.VideoCodec, rec.AudioCodec,
 		rec.SizeBytes, formatTime(rec.DownloadedAt),
 	)
@@ -334,14 +338,14 @@ ON CONFLICT(jellyfin_item_id) DO UPDATE SET
 // GetDownloadedTrailer fetches the provenance record for an item if one exists.
 func (d *DB) GetDownloadedTrailer(ctx context.Context, jellyfinID string) (*DownloadedTrailerRecord, error) {
 	const q = `
-SELECT jellyfin_item_id, youtube_video_id, candidate_url, final_media_path,
+SELECT jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language,
        width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
 FROM downloaded_trailers
 WHERE jellyfin_item_id = ?;`
 	var rec DownloadedTrailerRecord
 	var ts string
 	err := d.sql.QueryRowContext(ctx, q, jellyfinID).Scan(
-		&rec.JellyfinItemID, &rec.YouTubeVideoID, &rec.CandidateURL, &rec.FinalMediaPath,
+		&rec.JellyfinItemID, &rec.YouTubeVideoID, &rec.CandidateURL, &rec.FinalMediaPath, &rec.Language,
 		&rec.Width, &rec.Height, &rec.DurationSeconds, &rec.VideoCodec, &rec.AudioCodec,
 		&rec.SizeBytes, &ts,
 	)
@@ -390,7 +394,7 @@ func scanItemRow(row scannable) (ItemRecord, error) {
 	var lastScannedRaw, updatedRaw string
 
 	err := row.Scan(
-		&rec.JellyfinID, &rec.Name, &rec.Type, &rec.ProductionYear, &rec.DateCreated, &rec.Path, &rec.MediaDir,
+		&rec.JellyfinID, &rec.Name, &rec.OriginalTitle, &rec.Type, &rec.ProductionYear, &rec.DateCreated, &rec.Path, &rec.MediaDir,
 		&provJSON, &remoteJSON, &hasLocal, &localJSON,
 		&lastScannedRaw, &updatedRaw,
 	)

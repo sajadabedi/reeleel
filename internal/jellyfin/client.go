@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/language"
 )
 
 const defaultPageSize = 200
@@ -48,16 +49,64 @@ type RemoteTrailer struct {
 	Url  string `json:"Url"`
 }
 
+// MediaStream models a video, audio, or subtitle stream returned by Jellyfin.
+type MediaStream struct {
+	Type      string `json:"Type,omitempty"`
+	Language  string `json:"Language,omitempty"`
+	IsDefault bool   `json:"IsDefault,omitempty"`
+	IsForced  bool   `json:"IsForced,omitempty"`
+}
+
+// MediaSource models a physical or virtual media source containing streams.
+type MediaSource struct {
+	MediaStreams []MediaStream `json:"MediaStreams,omitempty"`
+}
+
 // MediaItem models a Movie or Series returned by Jellyfin /Items.
 type MediaItem struct {
 	Id             string            `json:"Id"`
 	Name           string            `json:"Name"`
+	OriginalTitle  string            `json:"OriginalTitle,omitempty"`
 	Type           string            `json:"Type"`
 	ProductionYear int               `json:"ProductionYear"`
 	DateCreated    string            `json:"DateCreated,omitempty"`
 	Path           string            `json:"Path"`
 	ProviderIds    map[string]string `json:"ProviderIds"`
 	RemoteTrailers []RemoteTrailer   `json:"RemoteTrailers"`
+	MediaStreams   []MediaStream     `json:"MediaStreams,omitempty"`
+	MediaSources   []MediaSource     `json:"MediaSources,omitempty"`
+}
+
+// PrimaryAudioLanguage returns the normalized BCP-47 language of the default (or first known) audio stream.
+func (m MediaItem) PrimaryAudioLanguage() string {
+	firstValid := ""
+	checkStreams := func(streams []MediaStream) string {
+		for _, s := range streams {
+			if !strings.EqualFold(strings.TrimSpace(s.Type), "Audio") {
+				continue
+			}
+			norm := language.NormalizeTag(s.Language)
+			if norm == "" {
+				continue
+			}
+			if s.IsDefault {
+				return norm
+			}
+			if firstValid == "" {
+				firstValid = norm
+			}
+		}
+		return ""
+	}
+	if def := checkStreams(m.MediaStreams); def != "" {
+		return def
+	}
+	for _, src := range m.MediaSources {
+		if def := checkStreams(src.MediaStreams); def != "" {
+			return def
+		}
+	}
+	return firstValid
 }
 
 // NormalizeTimestamp converts a Jellyfin ISO-8601 timestamp into canonical UTC RFC3339Nano
@@ -152,7 +201,7 @@ func (c *Client) ListMediaItems(ctx context.Context) ([]MediaItem, error) {
 		q := url.Values{}
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", "Movie,Series")
-		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated")
+		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated,OriginalTitle")
 		q.Set("SortBy", "DateCreated,SortName")
 		q.Set("SortOrder", "Descending")
 		q.Set("StartIndex", strconv.Itoa(startIndex))
@@ -186,7 +235,7 @@ func (c *Client) GetItem(ctx context.Context, itemID string) (*MediaItem, error)
 	}
 	q := url.Values{}
 	q.Set("Ids", itemID)
-	q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated")
+	q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated,OriginalTitle,MediaStreams,MediaSources")
 
 	var resp itemsResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/Items", q, &resp); err != nil {
@@ -197,6 +246,30 @@ func (c *Client) GetItem(ctx context.Context, itemID string) (*MediaItem, error)
 	}
 	item := resp.Items[0]
 	return &item, nil
+}
+
+// GetSeriesAudioLanguage queries the first episode of a series to determine its primary audio language.
+func (c *Client) GetSeriesAudioLanguage(ctx context.Context, seriesID string) (string, error) {
+	if strings.TrimSpace(seriesID) == "" {
+		return "", nil
+	}
+	q := url.Values{}
+	q.Set("ParentId", seriesID)
+	q.Set("Recursive", "true")
+	q.Set("IncludeItemTypes", "Episode")
+	q.Set("Fields", "MediaStreams,MediaSources")
+	q.Set("SortBy", "SortName")
+	q.Set("SortOrder", "Ascending")
+	q.Set("Limit", "1")
+
+	var resp itemsResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/Items", q, &resp); err != nil {
+		return "", err
+	}
+	if len(resp.Items) == 0 {
+		return "", nil
+	}
+	return resp.Items[0].PrimaryAudioLanguage(), nil
 }
 
 // RefreshItem triggers a Jellyfin metadata refresh for a specific item.

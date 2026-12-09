@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -22,6 +23,7 @@ func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
 	err = db.UpsertItem(ctx, ItemRecord{
 		JellyfinID:      "item-1",
 		Name:            "Sintel",
+		OriginalTitle:   "Sintel Orig",
 		Type:            "Movie",
 		ProductionYear:  2010,
 		Path:            "/data/Movies/Sintel (2010)/Sintel (2010).mkv",
@@ -36,7 +38,7 @@ func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
 
 	missing := true
 	items, err := db.ListItems(ctx, ItemFilter{Missing: &missing})
-	if err != nil || len(items) != 1 || items[0].JellyfinID != "item-1" {
+	if err != nil || len(items) != 1 || items[0].JellyfinID != "item-1" || items[0].OriginalTitle != "Sintel Orig" {
 		t.Fatalf("unexpected missing items result: %+v, err=%v", items, err)
 	}
 
@@ -48,6 +50,8 @@ func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
 		ItemName:       "Sintel",
 		ItemType:       "Movie",
 		MaxHeight:      1080,
+		Languages:      []string{"de", "en"},
+		StrictLanguage: true,
 		NextAttemptAt:  now,
 		Source:         "auto",
 	})
@@ -91,6 +95,25 @@ func TestDatabaseMigrationsDedupAndRecovery(t *testing.T) {
 	}
 	if len(recovered) != 1 || recovered[0].ID != "job-1" || recovered[0].State != JobStateQueued {
 		t.Fatalf("unexpected recovered jobs: %+v", recovered)
+	}
+	if !reflect.DeepEqual(recovered[0].Languages, []string{"de", "en"}) || !recovered[0].StrictLanguage {
+		t.Fatalf("expected job language settings preserved across recovery, got %+v", recovered[0])
+	}
+
+	// Record and read DownloadedTrailer with language.
+	if err := db2.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+		JellyfinItemID: "item-1",
+		CandidateURL:   "https://example.com/t.mp4",
+		FinalMediaPath: "/data/Movies/Sintel (2010)/trailers/Official Trailer.mp4",
+		Language:       "de",
+		Width:          1920,
+		Height:         1080,
+	}); err != nil {
+		t.Fatalf("UpsertDownloadedTrailer failed: %v", err)
+	}
+	gotDL, err := db2.GetDownloadedTrailer(ctx, "item-1")
+	if err != nil || gotDL.Language != "de" {
+		t.Fatalf("GetDownloadedTrailer got %+v err=%v, want language=de", gotDL, err)
 	}
 
 	// Complete job, then verify a second job for same item can now be created (e.g. force=true).
