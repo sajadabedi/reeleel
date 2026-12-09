@@ -25,23 +25,29 @@
 
 ---
 
-Reeleel watches your Jellyfin library, quietly downloads official trailers for newly added titles (or your whole library on demand), and saves them right next to your files so Jellyfin picks them up automatically.
-
-Written in Go with embedded SQLite, it uses **very little RAM and CPU**—no separate database, no video transcoding, and download tools only run briefly during an active download. Runs effortlessly on a Raspberry Pi, mini PC, or NAS.
+Reeleel watches your Jellyfin library, quietly downloads official trailers for newly added titles (or your whole library on demand), and saves them right next to your files so Jellyfin picks them up automatically. It runs effortlessly on a Raspberry Pi, mini PC, or NAS.
 
 ## Why Reeleel
 
-- **Low memory footprint:** Runs as a single lightweight Go service with embedded SQLite (capped at `384 MB` RAM, and tiny at idle since download tools only run on demand).
-- **Easy on CPU:** Stream-copies trailers into `.mp4` without transcoding and sleeps between 30-minute scans (or reacts instantly via optional Jellyfin webhook).
-- **Safe by default:** Baselines your existing library first without mass-downloading old items, skips existing trailers, and leaves your media files untouched.
-- **Language-aware:** Configure `TRAILER_LANGUAGES` (such as `de,en` or `original,en`) and optional `TRAILER_LANGUAGE_STRICT` to prefer localized TMDb trailers and YouTube multi-language audio tracks (see [docs/REFERENCE.md](docs/REFERENCE.md)).
-- **Jellyfin-native:** Saves trailers into `trailers/Official Trailer.mp4` beside your media and refreshes the item in Jellyfin right away.
+- **Lightweight:** Single Go service with embedded SQLite and near-zero idle usage.
+- **No transcoding:** Stream-copies trailers straight to `.mp4` on a schedule or via Jellyfin webhook.
+- **Safe by default:** Baselines your library first, skips existing trailers, and never touches your media.
+- **Language-aware:** Picks preferred trailer languages and YouTube audio tracks via `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md)).
+- **Jellyfin-native:** Saves to `trailers/Official Trailer.mp4` beside your media and refreshes Jellyfin automatically.
 
 ---
 
 ## Quick start
 
-### Option 1: One-line installer (recommended)
+### Option 1: Install with an LLM (recommended)
+
+Paste this prompt into an AI coding agent (Claude Code, Codex, etc.) on your Jellyfin host:
+
+```text
+Install Reeleel from https://github.com/sajadabedi/reeleel for my Jellyfin server and verify it's running.
+```
+
+### Option 2: One-line installer
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.3.0/scripts/install.sh | bash
@@ -49,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.3.0/scripts/i
 
 Checks your system, prompts for your Jellyfin URL, API key, and media folder, and starts Reeleel in the background with safe defaults.
 
-### Option 2: Docker Compose
+### Option 3: Docker Compose
 
 Create a `docker-compose.yml` with your Jellyfin details and media folder:
 
