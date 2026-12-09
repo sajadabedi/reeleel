@@ -225,6 +225,17 @@ To provide optional cookies:
 
 ---
 
+## Unraid
+
+Use [unraid/reeleel.xml](../unraid/reeleel.xml) by copying it to `/boot/config/plugins/dockerMan/templates-user/my-reeleel.xml` on your Unraid flash drive and selecting `reeleel` under **Docker → Add Container → Select a template** (or configure `ghcr.io/sajadabedi/reeleel:latest` manually).
+
+- **Permissions (`99:100`):** The template sets `--user 99:100` (`nobody:users`) via Extra Parameters so files in `/mnt/user/appdata/reeleel` and media shares match standard Unraid ownership.
+- **Media path matching:** Ensure the container media mount target and `MEDIA_PATH` match the folder path Jellyfin or Emby sees inside its own container (for example, `/data` or `/media`).
+- **Networking:** Place Reeleel on the same custom Docker network as your media server to use container hostnames, or point `JELLYFIN_URL`/`EMBY_URL` at your Unraid LAN IP.
+- **API auth:** Unraid bridge port mappings bind on the host LAN IP rather than `127.0.0.1`; set `SERVICE_API_TOKEN` (e.g. `openssl rand -hex 32`) or remove the port mapping if you only need scheduled scans and `docker exec reeleel reeleel scan ...`.
+
+---
+
 ## Upgrade, Backup, Restore & Uninstall
 
 ### Upgrade

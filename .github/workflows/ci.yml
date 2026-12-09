@@ -28,11 +28,12 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Validate installer script and OpenAPI YAML
+      - name: Validate installer script, OpenAPI YAML, and Unraid template
         run: |
           bash -n scripts/install.sh
           shellcheck scripts/install.sh
           python3 -c 'import yaml; data = yaml.safe_load(open("api/openapi.yaml")); assert data["openapi"] == "3.1.0"'
+          python3 -c 'import xml.etree.ElementTree as ET; root = ET.parse("unraid/reeleel.xml").getroot(); assert root.tag == "Container" and root.attrib.get("version") == "2"; assert root.findtext("Name") == "reeleel"; assert root.findtext("Repository") == "ghcr.io/sajadabedi/reeleel:latest"'
 
   docker-smoke:
     name: Multi-Arch Docker & Installer Smoke

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Container version="2">
+  <Name>reeleel</Name>
+  <Repository>ghcr.io/sajadabedi/reeleel:latest</Repository>
+  <Registry>https://github.com/sajadabedi/reeleel/pkgs/container/reeleel</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/sajadabedi/reeleel/issues</Support>
+  <Project>https://github.com/sajadabedi/reeleel</Project>
+  <Overview>Lightweight, automatic local trailer downloader for Jellyfin and Emby. Scans your library, downloads official trailers alongside your media, and refreshes titles automatically.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/sajadabedi/reeleel/main/unraid/reeleel.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/sajadabedi/reeleel/main/docs/assets/cover.jpeg</Icon>
+  <ExtraParams>--user 99:100 --memory=384m</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>A reachable Jellyfin or Emby server with an API key, and a writable media share mounted at the same path your media server sees.</Requires>
+  <Config Name="Media Path" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Host media share mapped into the container. Container target and MEDIA_PATH must match your media server's container path." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
+  <Config Name="Appdata Path" Target="/config" Default="/mnt/user/appdata/reeleel" Mode="rw" Description="Persistent directory for SQLite databases and optional cookies.txt." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/reeleel</Config>
+  <Config Name="API Port" Target="7890" Default="7890" Mode="tcp" Description="HTTP API port (7890 inside container). Remove this mapping if you only need scheduled scans and docker exec." Type="Port" Display="always" Required="false" Mask="false">7890</Config>
+  <Config Name="Jellyfin URL" Target="JELLYFIN_URL" Default="" Mode="" Description="Base URL of Jellyfin (http:// or https://). Leave blank if using Emby." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Jellyfin API Key" Target="JELLYFIN_API_KEY" Default="" Mode="" Description="Jellyfin API key. Leave blank if using Emby." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Emby URL" Target="EMBY_URL" Default="" Mode="" Description="Base URL of Emby (http:// or https://). Leave blank if using Jellyfin." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Emby API Key" Target="EMBY_API_KEY" Default="" Mode="" Description="Emby API key. Leave blank if using Jellyfin." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Service API Token" Target="SERVICE_API_TOKEN" Default="" Mode="" Description="Bearer token protecting /api/v1/*. Strongly recommended on Unraid because bridge ports bind on the host LAN IP." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Auto-Download Mode" Target="AUTO_DOWNLOAD_MODE" Default="new" Mode="" Description="Automatic mode: new (only titles added after initial baseline), all (backfill missing), or off (inventory only)." Type="Variable" Display="always" Required="false" Mask="false">new</Config>
+  <Config Name="TMDb API Key" Target="TMDB_API_KEY" Default="" Mode="" Description="Optional TMDb v3 API key or v4 bearer token for localized discovery, original language resolution, and season trailers." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Container Media Path" Target="MEDIA_PATH" Default="/data" Mode="" Description="Container path matching your media server's view of the library (must match the Media Path container target)." Type="Variable" Display="advanced" Required="false" Mask="false">/data</Config>
+  <Config Name="Trailer Languages" Target="TRAILER_LANGUAGES" Default="en" Mode="" Description="Comma-separated preferred BCP-47 language tags and/or original (for example: en or original,en)." Type="Variable" Display="advanced" Required="false" Mask="false">en</Config>
+  <Config Name="Season Trailers" Target="SEASON_TRAILERS" Default="false" Mode="" Description="Set to true to download trailers per TV season (requires TMDB_API_KEY for automatic discovery)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Max Height" Target="MAX_HEIGHT" Default="1080" Mode="" Description="Maximum trailer video height: 720 or 1080." Type="Variable" Display="advanced" Required="false" Mask="false">1080</Config>
+</Container>

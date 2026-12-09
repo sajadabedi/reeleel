@@ -49,7 +49,8 @@ COPY --from=builder /out/reeleel /usr/local/bin/reeleel
 USER 1000:1000
 WORKDIR /config
 
-ENV MEDIA_PATH=/data \
+ENV HOME=/config \
+    MEDIA_PATH=/data \
     CONFIG_PATH=/config \
     LISTEN_ADDR=:7890 \
     TZ=UTC
