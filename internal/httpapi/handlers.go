@@ -312,11 +312,17 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 
 	payload := map[string]any{
 		"item_id":            jfItem.Id,
-		"item_name":          jfItem.Name,
+		"item_name":          jfItem.DisplayName(),
 		"resolved_languages": res.ResolvedLanguages,
 		"strict_language":    res.StrictLanguage,
 		"candidates":         ranked,
 		"count":              len(ranked),
+	}
+	if strings.TrimSpace(jfItem.SeriesName) != "" {
+		payload["series_name"] = jfItem.SeriesName
+	}
+	if jfItem.IndexNumber != nil {
+		payload["season_number"] = *jfItem.IndexNumber
 	}
 	if res.OriginalLanguage != "" {
 		payload["original_language"] = res.OriginalLanguage
@@ -379,6 +385,9 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		DateCreated:     dateCreated,
 		Path:            jfItem.Path,
 		MediaDir:        mediaDir,
+		SeriesID:        jfItem.SeriesId,
+		SeriesName:      jfItem.SeriesName,
+		SeasonNumber:    jfItem.IndexNumber,
 		ProviderIds:     jfItem.ProviderIds,
 		HasLocalTrailer: len(localTrailers) > 0,
 		LocalTrailers:   localTrailers,
@@ -391,7 +400,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
 		ItemID:          jfItem.Id,
-		ItemName:        jfItem.Name,
+		ItemName:        jfItem.DisplayName(),
 		ItemType:        jfItem.Type,
 		ItemDateCreated: dateCreated,
 		Priority:        jobs.PriorityHigh,
@@ -541,6 +550,19 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error) {
+	jfItem, err := s.loadRawJellyfinItem(ctx, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(strings.TrimSpace(jfItem.Type), "Season") && strings.TrimSpace(jfItem.SeriesId) != "" {
+		if parent, pErr := s.loadRawJellyfinItem(ctx, jfItem.SeriesId); pErr == nil && parent != nil {
+			jfItem.ApplyParentSeries(parent.Name, parent.OriginalTitle, parent.ProviderIds)
+		}
+	}
+	return jfItem, nil
+}
+
+func (s *Server) loadRawJellyfinItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error) {
 	if item, err := s.jf.GetItem(ctx, itemID); err == nil && item != nil {
 		return item, nil
 	} else if errors.Is(err, jellyfin.ErrNotFound) {
@@ -560,6 +582,9 @@ func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin
 		ProductionYear: rec.ProductionYear,
 		DateCreated:    rec.DateCreated,
 		Path:           rec.Path,
+		SeriesId:       rec.SeriesID,
+		SeriesName:     rec.SeriesName,
+		IndexNumber:    rec.SeasonNumber,
 		ProviderIds:    rec.ProviderIds,
 	}
 	for _, rt := range rec.RemoteTrailers {

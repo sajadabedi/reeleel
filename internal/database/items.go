@@ -19,7 +19,7 @@ type RemoteTrailerRecord struct {
 	Url  string `json:"Url"`
 }
 
-// ItemRecord represents an inventoried Movie or Series item in SQLite.
+// ItemRecord represents an inventoried Movie, Series, or Season item in SQLite.
 type ItemRecord struct {
 	JellyfinID      string                `json:"jellyfin_id"`
 	Name            string                `json:"name"`
@@ -29,6 +29,9 @@ type ItemRecord struct {
 	DateCreated     string                `json:"date_created,omitempty"`
 	Path            string                `json:"path"`
 	MediaDir        string                `json:"media_dir"`
+	SeriesID        string                `json:"series_id,omitempty"`
+	SeriesName      string                `json:"series_name,omitempty"`
+	SeasonNumber    *int                  `json:"season_number,omitempty"`
 	ProviderIds     map[string]string     `json:"provider_ids"`
 	RemoteTrailers  []RemoteTrailerRecord `json:"remote_trailers"`
 	HasLocalTrailer bool                  `json:"has_local_trailer"`
@@ -51,6 +54,7 @@ type ItemStats struct {
 	Total       int `json:"total"`
 	Movies      int `json:"movies"`
 	Series      int `json:"series"`
+	Seasons     int `json:"seasons"`
 	WithTrailer int `json:"with_trailer"`
 	Missing     int `json:"missing"`
 }
@@ -107,12 +111,18 @@ func (d *DB) UpsertItem(ctx context.Context, item ItemRecord) error {
 		hasLocal = 1
 	}
 
+	var seasonNum sql.NullInt64
+	if item.SeasonNumber != nil {
+		seasonNum = sql.NullInt64{Int64: int64(*item.SeasonNumber), Valid: true}
+	}
+
 	const q = `
 INSERT INTO items (
 	jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
+	series_id, series_name, season_number,
 	provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
 	last_scanned_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(jellyfin_id) DO UPDATE SET
 	name = excluded.name,
 	original_title = excluded.original_title,
@@ -121,6 +131,9 @@ ON CONFLICT(jellyfin_id) DO UPDATE SET
 	date_created = excluded.date_created,
 	path = excluded.path,
 	media_dir = excluded.media_dir,
+	series_id = excluded.series_id,
+	series_name = excluded.series_name,
+	season_number = excluded.season_number,
 	provider_ids_json = excluded.provider_ids_json,
 	remote_trailers_json = excluded.remote_trailers_json,
 	has_local_trailer = excluded.has_local_trailer,
@@ -130,6 +143,7 @@ ON CONFLICT(jellyfin_id) DO UPDATE SET
 
 	_, err = d.sql.ExecContext(ctx, q,
 		item.JellyfinID, item.Name, item.OriginalTitle, item.Type, item.ProductionYear, item.DateCreated, item.Path, item.MediaDir,
+		item.SeriesID, item.SeriesName, seasonNum,
 		string(provBytes), string(remoteBytes), hasLocal, string(localBytes),
 		formatTime(item.LastScannedAt), formatTime(item.UpdatedAt),
 	)
@@ -161,6 +175,7 @@ func (d *DB) UpdateItemLocalTrailers(ctx context.Context, jellyfinID string, tra
 func (d *DB) GetItem(ctx context.Context, jellyfinID string) (*ItemRecord, error) {
 	const q = `
 SELECT jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
+       series_id, series_name, season_number,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
@@ -193,8 +208,9 @@ func (d *DB) ListItems(ctx context.Context, f ItemFilter) ([]ItemRecord, error) 
 		args = append(args, strings.TrimSpace(f.Type))
 	}
 	if strings.TrimSpace(f.Query) != "" {
-		conds = append(conds, "LOWER(name) LIKE ?")
-		args = append(args, "%"+strings.ToLower(strings.TrimSpace(f.Query))+"%")
+		conds = append(conds, "(LOWER(name) LIKE ? OR LOWER(series_name) LIKE ?)")
+		needle := "%" + strings.ToLower(strings.TrimSpace(f.Query)) + "%"
+		args = append(args, needle, needle)
 	}
 
 	limit := f.Limit
@@ -212,6 +228,7 @@ func (d *DB) ListItems(ctx context.Context, f ItemFilter) ([]ItemRecord, error) 
 	}
 	q := fmt.Sprintf(`
 SELECT jellyfin_id, name, original_title, type, production_year, date_created, path, media_dir,
+       series_id, series_name, season_number,
        provider_ids_json, remote_trailers_json, has_local_trailer, local_trailers_json,
        last_scanned_at, updated_at
 FROM items
@@ -292,6 +309,7 @@ SELECT
 	COUNT(*),
 	COALESCE(SUM(CASE WHEN LOWER(type) = 'movie' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN LOWER(type) = 'series' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN LOWER(type) = 'season' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN has_local_trailer = 1 THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN has_local_trailer = 0 THEN 1 ELSE 0 END), 0)
 FROM items;`
@@ -299,6 +317,7 @@ FROM items;`
 		&stats.Total,
 		&stats.Movies,
 		&stats.Series,
+		&stats.Seasons,
 		&stats.WithTrailer,
 		&stats.Missing,
 	)
@@ -391,15 +410,21 @@ func scanItemRow(row scannable) (ItemRecord, error) {
 	var rec ItemRecord
 	var provJSON, remoteJSON, localJSON string
 	var hasLocal int
+	var seasonNum sql.NullInt64
 	var lastScannedRaw, updatedRaw string
 
 	err := row.Scan(
 		&rec.JellyfinID, &rec.Name, &rec.OriginalTitle, &rec.Type, &rec.ProductionYear, &rec.DateCreated, &rec.Path, &rec.MediaDir,
+		&rec.SeriesID, &rec.SeriesName, &seasonNum,
 		&provJSON, &remoteJSON, &hasLocal, &localJSON,
 		&lastScannedRaw, &updatedRaw,
 	)
 	if err != nil {
 		return ItemRecord{}, err
+	}
+	if seasonNum.Valid {
+		n := int(seasonNum.Int64)
+		rec.SeasonNumber = &n
 	}
 
 	rec.HasLocalTrailer = hasLocal == 1

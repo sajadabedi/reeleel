@@ -22,6 +22,7 @@ services:
       TRAILER_DIR_NAME: ${TRAILER_DIR_NAME:-trailers}
       TRAILER_LANGUAGES: ${TRAILER_LANGUAGES:-en}
       TRAILER_LANGUAGE_STRICT: ${TRAILER_LANGUAGE_STRICT:-false}
+      SEASON_TRAILERS: ${SEASON_TRAILERS:-false}
       COOKIES_FILE: /config/cookies.txt
       LOG_LEVEL: ${LOG_LEVEL:-info}
       TZ: ${TZ:-UTC}

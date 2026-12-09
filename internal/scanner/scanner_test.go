@@ -391,3 +391,294 @@ func TestNewModeEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSeasonScanningBaselineFilteringAndWebhooks(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	s0Dir := filepath.Join(seriesDir, "Season 00")
+	s1Dir := filepath.Join(seriesDir, "Season 01")
+	s2Dir := filepath.Join(seriesDir, "Season 02")
+	noTMDBDir := filepath.Join(mediaRoot, "Shows", "LocalShow")
+	noTMDBS1Dir := filepath.Join(noTMDBDir, "Season 01")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	for _, d := range []string{s0Dir, s1Dir, s2Dir, noTMDBS1Dir, movieDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("full scan enriches out-of-order seasons skips virtual and specials and respects TMDB requirement", func(t *testing.T) {
+		cfg := config.Config{
+			JellyfinURL:     "http://localhost:8096",
+			JellyfinAPIKey:  "jf-key",
+			TMDBAPIKey:      "tmdb-key",
+			MediaPath:       mediaRoot,
+			ConfigPath:      filepath.Join(tmp, "cfg-full"),
+			TrailerDirName:  "trailers",
+			TrailerFilename: "Official Trailer.mp4",
+			SeasonTrailers:  true,
+			TZ:              "UTC",
+		}
+		ctx := context.Background()
+		db, err := database.Open(ctx, cfg.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		inv := &stubInventory{
+			items: []jellyfin.MediaItem{
+				// Seasons intentionally appear before parent Series.
+				{
+					Id:           "sev-s1",
+					Name:         "Season 1",
+					Type:         "Season",
+					SeriesId:     "sev-series",
+					SeriesName:   "Severance",
+					IndexNumber:  intPtr(1),
+					LocationType: "FileSystem",
+					Path:         s1Dir,
+				},
+				{
+					Id:           "sev-s2",
+					Name:         "Season 2",
+					Type:         "Season",
+					SeriesId:     "sev-series",
+					SeriesName:   "Severance",
+					IndexNumber:  intPtr(2),
+					LocationType: "FileSystem",
+					Path:         s2Dir,
+				},
+				{
+					Id:           "sev-s0",
+					Name:         "Specials",
+					Type:         "Season",
+					SeriesId:     "sev-series",
+					SeriesName:   "Severance",
+					IndexNumber:  intPtr(0),
+					LocationType: "FileSystem",
+					Path:         s0Dir,
+				},
+				{
+					Id:           "sev-s3-virtual",
+					Name:         "Season 3",
+					Type:         "Season",
+					SeriesId:     "sev-series",
+					SeriesName:   "Severance",
+					IndexNumber:  intPtr(3),
+					LocationType: "Virtual",
+					Path:         "",
+				},
+				{
+					Id:          "sev-series",
+					Name:        "Severance",
+					Type:        "Series",
+					Path:        seriesDir,
+					ProviderIds: map[string]string{"Tmdb": "95396"},
+				},
+				{
+					Id:          "local-s1",
+					Name:        "Season 1",
+					Type:        "Season",
+					SeriesId:    "local-series",
+					SeriesName:  "LocalShow",
+					IndexNumber: intPtr(1),
+					Path:        noTMDBS1Dir,
+				},
+				{
+					Id:   "local-series",
+					Name: "LocalShow",
+					Type: "Series",
+					Path: noTMDBDir,
+				},
+			},
+		}
+
+		q := &stubQueuer{}
+		sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+		sum, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "all"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// sev-s0 and sev-s3-virtual excluded cleanly; remaining 5 items: sev-s1, sev-s2, sev-series, local-s1, local-series.
+		if sum.TotalItems != 5 || sum.QueuedCount != 3 || sum.SkippedNoCandidates != 2 {
+			t.Fatalf("unexpected season scan summary: %+v", sum)
+		}
+		queuedMap := make(map[string]jobs.EnqueueRequest)
+		for _, req := range q.queued {
+			queuedMap[req.ItemID] = req
+		}
+		if queuedMap["sev-s1"].ItemName != "Severance - Season 1" || queuedMap["sev-s2"].ItemName != "Severance - Season 2" {
+			t.Fatalf("expected display names for queued seasons, got %+v", queuedMap)
+		}
+		recS1, err := db.GetItem(ctx, "sev-s1")
+		if err != nil || recS1.SeriesID != "sev-series" || recS1.SeriesName != "Severance" || recS1.SeasonNumber == nil || *recS1.SeasonNumber != 1 {
+			t.Fatalf("unexpected persisted season record: %+v err=%v", recS1, err)
+		}
+	})
+
+	t.Run("enabling SeasonTrailers on existing new-mode library baselines seasons separately", func(t *testing.T) {
+		cfg := config.Config{
+			JellyfinURL:      "http://localhost:8096",
+			JellyfinAPIKey:   "jf-key",
+			TMDBAPIKey:       "tmdb-key",
+			MediaPath:        mediaRoot,
+			ConfigPath:       filepath.Join(tmp, "cfg-baseline"),
+			AutoDownloadMode: "new",
+			TrailerDirName:   "trailers",
+			TrailerFilename:  "Official Trailer.mp4",
+			SeasonTrailers:   false,
+			TZ:               "UTC",
+		}
+		ctx := context.Background()
+		db, err := database.Open(ctx, cfg.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		inv := &stubInventory{
+			items: []jellyfin.MediaItem{
+				{
+					Id:          "sev-series",
+					Name:        "Severance",
+					Type:        "Series",
+					Path:        seriesDir,
+					ProviderIds: map[string]string{"Tmdb": "95396"},
+				},
+			},
+		}
+		q := &stubQueuer{}
+		sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+		base, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Source: "startup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !base.EstablishedBaseline || base.QueuedCount != 0 {
+			t.Fatalf("unexpected initial baseline: %+v", base)
+		}
+
+		// Now enable SeasonTrailers and also add a brand-new Movie + existing Season 1.
+		cfg.SeasonTrailers = true
+		scSeasons := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+		inv.items = []jellyfin.MediaItem{
+			{
+				Id:          "dune-new",
+				Name:        "Dune",
+				Type:        "Movie",
+				Path:        filepath.Join(movieDir, "Dune (2021).mkv"),
+				ProviderIds: map[string]string{"Tmdb": "438631"},
+			},
+			{
+				Id:          "sev-series",
+				Name:        "Severance",
+				Type:        "Series",
+				Path:        seriesDir,
+				ProviderIds: map[string]string{"Tmdb": "95396"},
+			},
+			{
+				Id:          "sev-s1",
+				Name:        "Season 1",
+				Type:        "Season",
+				SeriesId:    "sev-series",
+				SeriesName:  "Severance",
+				IndexNumber: intPtr(1),
+				Path:        s1Dir,
+			},
+		}
+		q.queued = nil
+		afterEnable, err := scSeasons.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Source: "startup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterEnable.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "dune-new" {
+			t.Fatalf("expected only new movie queued while existing season baselines, got sum=%+v queued=%+v", afterEnable, q.queued)
+		}
+		if afterEnable.SkippedNotNew != 2 {
+			t.Fatalf("expected sev-series + sev-s1 skipped as not new, got %+v", afterEnable)
+		}
+
+		// Subsequent scan: adding Season 2 should queue Season 2!
+		inv.items = append(inv.items, jellyfin.MediaItem{
+			Id:          "sev-s2",
+			Name:        "Season 2",
+			Type:        "Season",
+			SeriesId:    "sev-series",
+			SeriesName:  "Severance",
+			IndexNumber: intPtr(2),
+			Path:        s2Dir,
+		})
+		q.queued = nil
+		nextScan, err := scSeasons.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nextScan.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "sev-s2" {
+			t.Fatalf("expected newly added season-2 queued, got sum=%+v queued=%+v", nextScan, q.queued)
+		}
+	})
+
+	t.Run("webhook scan respects SeasonTrailers toggle and enriches parent series", func(t *testing.T) {
+		ctx := context.Background()
+		cfgOff := config.Config{
+			JellyfinURL:     "http://localhost:8096",
+			JellyfinAPIKey:  "jf-key",
+			TMDBAPIKey:      "tmdb-key",
+			MediaPath:       mediaRoot,
+			ConfigPath:      filepath.Join(tmp, "cfg-wh"),
+			TrailerDirName:  "trailers",
+			TrailerFilename: "Official Trailer.mp4",
+			SeasonTrailers:  false,
+			TZ:              "UTC",
+		}
+		db, err := database.Open(ctx, cfgOff.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		inv := &stubInventory{
+			items: []jellyfin.MediaItem{
+				{
+					Id:          "sev-series",
+					Name:        "Severance",
+					Type:        "Series",
+					Path:        seriesDir,
+					ProviderIds: map[string]string{"Tmdb": "95396"},
+				},
+				{
+					Id:          "sev-s1",
+					Name:        "Season 1",
+					Type:        "Season",
+					SeriesId:    "sev-series",
+					SeriesName:  "Severance",
+					IndexNumber: intPtr(1),
+					Path:        s1Dir,
+				},
+			},
+		}
+		q := &stubQueuer{}
+		scOff := New(cfgOff, db, inv, q, cfgOff.NewRedactor(), nil)
+		whOff, err := scOff.ScanSingleItem(ctx, "sev-s1", true, "webhook")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if whOff.TotalItems != 0 || whOff.QueuedCount != 0 || len(q.queued) != 0 {
+			t.Fatalf("expected webhook season ignored when SeasonTrailers=false, got sum=%+v queued=%+v", whOff, q.queued)
+		}
+
+		cfgOn := cfgOff
+		cfgOn.SeasonTrailers = true
+		scOn := New(cfgOn, db, inv, q, cfgOn.NewRedactor(), nil)
+		whOn, err := scOn.ScanSingleItem(ctx, "sev-s1", true, "webhook")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if whOn.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "sev-s1" || q.queued[0].Priority != jobs.PriorityHigh {
+			t.Fatalf("expected webhook season queued with PriorityHigh when SeasonTrailers=true, got sum=%+v queued=%+v", whOn, q.queued)
+		}
+	})
+}

@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -23,6 +25,8 @@ type MediaContext struct {
 	ID                 string
 	Name               string
 	OriginalTitle      string
+	SeriesName         string
+	SeasonNumber       *int
 	Type               string
 	ProductionYear     int
 	PreferredLanguages []string
@@ -108,6 +112,12 @@ var (
 	trailerRegex = regexp.MustCompile(`\btrailers?\b`)
 	teaserRegex  = regexp.MustCompile(`\bteasers?\b`)
 	tvSpotRegex  = regexp.MustCompile(`\btv\s+spots?\b`)
+
+	seasonKeywordAfterRegex  = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:season|staffel|saison|temporada|stagione|seizoen|sezon|сезон)\s*#?\s*0*([1-9]\d?)(?:$|[^\p{L}\p{N}])`)
+	seasonShorthandRegex     = regexp.MustCompile(`(?i)\bs0*([1-9]\d?)([.\s_-]*e\d+)?\b`)
+	seasonKeywordBeforeRegex = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])0*([1-9]\d?)(?:st|nd|rd|th|\.)?\s*(?:season|staffel|saison|temporada|stagione|seizoen|sezon|сезон)(?:$|[^\p{L}\p{N}])`)
+	seasonCJKPrefixRegex     = regexp.MustCompile(`(?:シーズン|시즌)\s*0*([1-9]\d?)(?:$|\D)`)
+	seasonCJKBracketRegex    = regexp.MustCompile(`第\s*0*([1-9]\d?)\s*[期季]`)
 
 	knownStudioChannels = []string{
 		"warner bros",
@@ -259,7 +269,8 @@ func ScoreCandidate(item MediaContext, c Candidate) ScoreResult {
 	normTitle := normalizeText(rawTitle)
 	normItemName := normalizeText(item.Name)
 	normOriginalTitle := normalizeText(item.OriginalTitle)
-	titleWithoutItem := stripItemTitles(normTitle, normItemName, normOriginalTitle)
+	normSeriesName := normalizeText(item.SeriesName)
+	titleWithoutItem := stripItemTitles(normTitle, normItemName, normOriginalTitle, normSeriesName)
 
 	for _, rule := range hardRejectTitleTerms {
 		if rule.regex.MatchString(titleWithoutItem) {
@@ -343,9 +354,24 @@ func ScoreCandidate(item MediaContext, c Candidate) ScoreResult {
 		add("title_trailer", 15, "title contains trailer")
 	}
 
-	if (normItemName != "" && strings.Contains(normTitle, normItemName)) ||
+	isSeason := strings.EqualFold(strings.TrimSpace(item.Type), "Season")
+	primaryName := normItemName
+	if isSeason && normSeriesName != "" {
+		primaryName = normSeriesName
+	}
+	if (primaryName != "" && strings.Contains(normTitle, primaryName)) ||
 		(normOriginalTitle != "" && strings.Contains(normTitle, normOriginalTitle)) {
 		add("title_matches_item", 15, "title contains item name")
+	}
+
+	if isSeason && item.SeasonNumber != nil && *item.SeasonNumber > 0 {
+		targetSeason := *item.SeasonNumber
+		mentioned := extractMentionedSeasons(stripSeriesFromRawTitle(rawTitle, item.SeriesName, item.OriginalTitle))
+		if len(mentioned) == 1 && mentioned[0] == targetSeason {
+			add("title_matches_season", 15, fmt.Sprintf("title mentions season %d", targetSeason))
+		} else if len(mentioned) > 0 && !slices.Contains(mentioned, targetSeason) {
+			add("wrong_season_penalty", -40, fmt.Sprintf("title references a different season than season %d", targetSeason))
+		}
 	}
 
 	if teaserRegex.MatchString(titleWithoutItem) && !hasOfficialTrailerTitle(titleWithoutItem) {
@@ -528,6 +554,52 @@ func collectKnownLanguages(c Candidate) []string {
 	for _, al := range c.AudioLanguages {
 		add(al)
 	}
+	return out
+}
+
+func stripSeriesFromRawTitle(rawTitle string, seriesTitles ...string) string {
+	out := strings.ToLower(rawTitle)
+	for _, title := range seriesTitles {
+		if trimmed := strings.ToLower(strings.TrimSpace(title)); utf8.RuneCountInString(trimmed) >= 3 {
+			out = strings.ReplaceAll(out, trimmed, " ")
+		}
+	}
+	return out
+}
+
+func extractMentionedSeasons(rawTitle string) []int {
+	seen := make(map[int]struct{})
+	addSeason := func(rawNum string) {
+		if n, err := strconv.Atoi(rawNum); err == nil {
+			seen[n] = struct{}{}
+		}
+	}
+
+	for _, re := range []*regexp.Regexp{
+		seasonKeywordAfterRegex,
+		seasonKeywordBeforeRegex,
+		seasonCJKPrefixRegex,
+		seasonCJKBracketRegex,
+	} {
+		for _, match := range re.FindAllStringSubmatch(rawTitle, -1) {
+			addSeason(match[1])
+		}
+	}
+
+	for _, match := range seasonShorthandRegex.FindAllStringSubmatch(rawTitle, -1) {
+		if match[2] == "" {
+			addSeason(match[1])
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	slices.Sort(out)
 	return out
 }
 

@@ -62,19 +62,67 @@ type MediaSource struct {
 	MediaStreams []MediaStream `json:"MediaStreams,omitempty"`
 }
 
-// MediaItem models a Movie or Series returned by Jellyfin /Items.
+// MediaItem models a Movie, Series, or Season returned by Jellyfin /Items.
 type MediaItem struct {
-	Id             string            `json:"Id"`
-	Name           string            `json:"Name"`
-	OriginalTitle  string            `json:"OriginalTitle,omitempty"`
-	Type           string            `json:"Type"`
-	ProductionYear int               `json:"ProductionYear"`
-	DateCreated    string            `json:"DateCreated,omitempty"`
-	Path           string            `json:"Path"`
-	ProviderIds    map[string]string `json:"ProviderIds"`
-	RemoteTrailers []RemoteTrailer   `json:"RemoteTrailers"`
-	MediaStreams   []MediaStream     `json:"MediaStreams,omitempty"`
-	MediaSources   []MediaSource     `json:"MediaSources,omitempty"`
+	Id                string            `json:"Id"`
+	Name              string            `json:"Name"`
+	OriginalTitle     string            `json:"OriginalTitle,omitempty"`
+	Type              string            `json:"Type"`
+	ProductionYear    int               `json:"ProductionYear"`
+	DateCreated       string            `json:"DateCreated,omitempty"`
+	Path              string            `json:"Path"`
+	SeriesId          string            `json:"SeriesId,omitempty"`
+	SeriesName        string            `json:"SeriesName,omitempty"`
+	IndexNumber       *int              `json:"IndexNumber,omitempty"`
+	LocationType      string            `json:"LocationType,omitempty"`
+	ProviderIds       map[string]string `json:"ProviderIds"`
+	SeriesProviderIds map[string]string `json:"-"`
+	RemoteTrailers    []RemoteTrailer   `json:"RemoteTrailers"`
+	MediaStreams      []MediaStream     `json:"MediaStreams,omitempty"`
+	MediaSources      []MediaSource     `json:"MediaSources,omitempty"`
+}
+
+// DisplayName returns a human-readable title, qualifying seasons with their parent series name when available.
+func (m MediaItem) DisplayName() string {
+	series := strings.TrimSpace(m.SeriesName)
+	if !strings.EqualFold(strings.TrimSpace(m.Type), "Season") || series == "" {
+		return m.Name
+	}
+	name := strings.TrimSpace(m.Name)
+	if name == "" {
+		return series
+	}
+	if strings.Contains(strings.ToLower(name), strings.ToLower(series)) {
+		return name
+	}
+	return series + " - " + name
+}
+
+// ApplyParentSeries fills missing parent series metadata on a Season item.
+func (m *MediaItem) ApplyParentSeries(name, originalTitle string, providerIDs map[string]string) {
+	if len(m.SeriesProviderIds) == 0 && len(providerIDs) > 0 {
+		m.SeriesProviderIds = providerIDs
+	}
+	if strings.TrimSpace(m.SeriesName) == "" {
+		m.SeriesName = name
+	}
+	if strings.TrimSpace(m.OriginalTitle) == "" {
+		m.OriginalTitle = originalTitle
+	}
+}
+
+// TMDBID returns the item's effective TMDb ID (using SeriesProviderIds for Seasons).
+func (m MediaItem) TMDBID() string {
+	providers := m.ProviderIds
+	if strings.EqualFold(strings.TrimSpace(m.Type), "Season") {
+		providers = m.SeriesProviderIds
+	}
+	for k, v := range providers {
+		if trimmed := strings.TrimSpace(v); trimmed != "" && strings.EqualFold(strings.TrimSpace(k), "tmdb") {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // PrimaryAudioLanguage returns the normalized BCP-47 language of the default (or first known) audio stream.
@@ -132,28 +180,30 @@ type itemsResponse struct {
 
 // Client interacts with the Jellyfin HTTP API using MediaBrowser header auth.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	clientName string
-	deviceName string
-	deviceID   string
-	version    string
-	httpClient *http.Client
-	redactor   *config.Redactor
-	pageSize   int
+	baseURL        string
+	apiKey         string
+	clientName     string
+	deviceName     string
+	deviceID       string
+	version        string
+	httpClient     *http.Client
+	redactor       *config.Redactor
+	pageSize       int
+	includeSeasons bool
 }
 
 // Options configures a Jellyfin API client.
 type Options struct {
-	BaseURL    string
-	APIKey     string
-	ClientName string
-	DeviceName string
-	DeviceID   string
-	Version    string
-	HTTPClient *http.Client
-	Redactor   *config.Redactor
-	PageSize   int
+	BaseURL        string
+	APIKey         string
+	ClientName     string
+	DeviceName     string
+	DeviceID       string
+	Version        string
+	HTTPClient     *http.Client
+	Redactor       *config.Redactor
+	PageSize       int
+	IncludeSeasons bool
 }
 
 // NewClient creates a configured Jellyfin API client.
@@ -171,15 +221,16 @@ func NewClient(opts Options) *Client {
 		redactor = config.NewRedactor(opts.APIKey)
 	}
 	return &Client{
-		baseURL:    strings.TrimRight(opts.BaseURL, "/"),
-		apiKey:     opts.APIKey,
-		clientName: sanitizeHeaderField(defaultIfEmpty(opts.ClientName, "Reeleel")),
-		deviceName: sanitizeHeaderField(defaultIfEmpty(opts.DeviceName, "Reeleel")),
-		deviceID:   sanitizeHeaderField(defaultIfEmpty(opts.DeviceID, "reeleel-service")),
-		version:    sanitizeHeaderField(defaultIfEmpty(opts.Version, "dev")),
-		httpClient: hc,
-		redactor:   redactor,
-		pageSize:   pageSize,
+		baseURL:        strings.TrimRight(opts.BaseURL, "/"),
+		apiKey:         opts.APIKey,
+		clientName:     sanitizeHeaderField(defaultIfEmpty(opts.ClientName, "Reeleel")),
+		deviceName:     sanitizeHeaderField(defaultIfEmpty(opts.DeviceName, "Reeleel")),
+		deviceID:       sanitizeHeaderField(defaultIfEmpty(opts.DeviceID, "reeleel-service")),
+		version:        sanitizeHeaderField(defaultIfEmpty(opts.Version, "dev")),
+		httpClient:     hc,
+		redactor:       redactor,
+		pageSize:       pageSize,
+		includeSeasons: opts.IncludeSeasons,
 	}
 }
 
@@ -192,15 +243,19 @@ func (c *Client) GetSystemInfo(ctx context.Context) (*SystemInfo, error) {
 	return &info, nil
 }
 
-// ListMediaItems fetches all Movie and Series items across paginated Jellyfin queries.
+// ListMediaItems fetches all Movie, Series, and optionally Season items across paginated Jellyfin queries.
 func (c *Client) ListMediaItems(ctx context.Context) ([]MediaItem, error) {
 	var all []MediaItem
 	startIndex := 0
+	itemTypes := "Movie,Series"
+	if c.includeSeasons {
+		itemTypes = "Movie,Series,Season"
+	}
 
 	for {
 		q := url.Values{}
 		q.Set("Recursive", "true")
-		q.Set("IncludeItemTypes", "Movie,Series")
+		q.Set("IncludeItemTypes", itemTypes)
 		q.Set("Fields", "Path,ProviderIds,RemoteTrailers,ProductionYear,DateCreated,OriginalTitle")
 		q.Set("SortBy", "DateCreated,SortName")
 		q.Set("SortOrder", "Descending")

@@ -123,6 +123,7 @@ main() {
   local env_max_height="${MAX_HEIGHT:-}"
   local env_trailer_langs="${TRAILER_LANGUAGES:-}"
   local env_trailer_strict="${TRAILER_LANGUAGE_STRICT:-}"
+  local env_season_trailers="${SEASON_TRAILERS:-}"
   local env_tmdb_key="${TMDB_API_KEY:-}"
   local env_docker_net="${DOCKER_NETWORK:-}"
   local env_listen_port="${LISTEN_PORT:-}"
@@ -140,7 +141,7 @@ main() {
   fi
 
   local old_jellyfin_url="" old_jellyfin_key="" old_host_media="" old_media_path=""
-  local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_langs="" old_trailer_strict="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
+  local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_jellyfin_url="$(read_existing_env_var "$existing_env" "JELLYFIN_URL" || true)"
@@ -152,6 +153,7 @@ main() {
     old_max_height="$(read_existing_env_var "$existing_env" "MAX_HEIGHT" || true)"
     old_trailer_langs="$(read_existing_env_var "$existing_env" "TRAILER_LANGUAGES" || true)"
     old_trailer_strict="$(read_existing_env_var "$existing_env" "TRAILER_LANGUAGE_STRICT" || true)"
+    old_season_trailers="$(read_existing_env_var "$existing_env" "SEASON_TRAILERS" || true)"
     old_tmdb="$(read_existing_env_var "$existing_env" "TMDB_API_KEY" || true)"
     old_net="$(read_existing_env_var "$existing_env" "DOCKER_NETWORK" || true)"
     old_port="$(read_existing_env_var "$existing_env" "LISTEN_PORT" || true)"
@@ -185,6 +187,7 @@ main() {
   local max_height="${env_max_height:-${old_max_height:-1080}}"
   local trailer_languages="${env_trailer_langs:-${old_trailer_langs:-en}}"
   local trailer_language_strict="${env_trailer_strict:-${old_trailer_strict:-false}}"
+  local season_trailers="${env_season_trailers:-${old_season_trailers:-false}}"
   local tmdb_api_key="${env_tmdb_key:-${old_tmdb:-}}"
   local docker_network="${env_docker_net:-${old_net:-}}"
   local listen_port="${env_listen_port:-${old_port:-7890}}"
@@ -226,6 +229,10 @@ main() {
     true|false) ;;
     *) die "TRAILER_LANGUAGE_STRICT must be 'true' or 'false'." ;;
   esac
+  case "$season_trailers" in
+    true|false) ;;
+    *) die "SEASON_TRAILERS must be 'true' or 'false'." ;;
+  esac
   if [[ ! -d "$host_media_path" ]]; then
     log_warn "Host media path '${host_media_path}' does not currently exist; verify your media mount before starting downloads."
   fi
@@ -263,6 +270,7 @@ DOWNLOAD_DELAY=2m
 TRAILER_DIR_NAME=trailers
 TRAILER_LANGUAGES=${trailer_languages}
 TRAILER_LANGUAGE_STRICT=${trailer_language_strict}
+SEASON_TRAILERS=${season_trailers}
 LOG_LEVEL=info
 TZ=${tz_val}
 DOCKER_NETWORK=${docker_network}

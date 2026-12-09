@@ -69,6 +69,12 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if !reflect.DeepEqual(cfg.Summary().TrailerLanguages, []string{"en"}) || cfg.Summary().TrailerLanguageStrict {
 		t.Fatalf("expected summary trailer_languages=[en] strict=false, got %+v", cfg.Summary())
 	}
+	if cfg.SeasonTrailers || cfg.Summary().SeasonTrailers {
+		t.Fatalf("expected default SEASON_TRAILERS=false, got cfg=%v summary=%v", cfg.SeasonTrailers, cfg.Summary().SeasonTrailers)
+	}
+	if cfgSeasons, err := LoadFromEnv(baseEnv(map[string]string{"SEASON_TRAILERS": "true"}), "test"); err != nil || !cfgSeasons.SeasonTrailers || !cfgSeasons.Summary().SeasonTrailers {
+		t.Fatalf("expected SEASON_TRAILERS=true to parse, got cfg=%+v err=%v", cfgSeasons, err)
+	}
 	if cfg.TZ != "UTC" {
 		t.Fatalf("expected TZ=UTC, got %q", cfg.TZ)
 	}
@@ -161,6 +167,7 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"invalid tz", map[string]string{"TZ": "Mars/Olympus"}},
 		{"empty element in trailer languages", map[string]string{"TRAILER_LANGUAGES": "en,,de"}},
 		{"invalid trailer language strict", map[string]string{"TRAILER_LANGUAGE_STRICT": "maybe"}},
+		{"invalid season trailers", map[string]string{"SEASON_TRAILERS": "maybe"}},
 	}
 
 	for _, tc := range cases {

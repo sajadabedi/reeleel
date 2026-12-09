@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -209,11 +210,19 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	var err error
 	fullScan := len(opts.ItemIDs) == 0
 	baselineOnly := false
+	seasonBaselineOnly := false
 	if opts.OnlyNew && fullScan {
 		if _, metaErr := s.db.GetScanMetadata(ctx, "baseline_completed"); errors.Is(metaErr, database.ErrNotFound) {
 			baselineOnly = true
 		} else if metaErr != nil {
 			return nil, fmt.Errorf("read baseline state: %w", metaErr)
+		}
+		if s.cfg.SeasonTrailers {
+			if _, metaErr := s.db.GetScanMetadata(ctx, "season_baseline_completed"); errors.Is(metaErr, database.ErrNotFound) {
+				seasonBaselineOnly = true
+			} else if metaErr != nil {
+				return nil, fmt.Errorf("read season baseline state: %w", metaErr)
+			}
 		}
 	}
 
@@ -239,6 +248,21 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		return nil, fmt.Errorf("scan failed: %s", redacted)
 	}
 
+	seriesByID := make(map[string]jellyfin.MediaItem)
+	eligibleItems := make([]jellyfin.MediaItem, 0, len(jfItems))
+	for _, it := range jfItems {
+		if strings.EqualFold(strings.TrimSpace(it.Type), "Series") {
+			seriesByID[it.Id] = it
+		}
+		if strings.EqualFold(strings.TrimSpace(it.Type), "Season") && (fullScan || source == "webhook") {
+			if !s.cfg.SeasonTrailers || strings.EqualFold(strings.TrimSpace(it.LocationType), "Virtual") || it.IndexNumber == nil || *it.IndexNumber <= 0 {
+				continue
+			}
+		}
+		eligibleItems = append(eligibleItems, it)
+	}
+	jfItems = eligibleItems
+
 	summary := &ScanSummary{
 		Source:              source,
 		DryRun:              opts.DryRun,
@@ -257,11 +281,13 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			return nil, ctx.Err()
 		}
 		presentIDs[item.Id] = struct{}{}
+		item = s.enrichSeasonItem(ctx, item, seriesByID)
+		itemBaselineOnly := baselineOnly || (seasonBaselineOnly && strings.EqualFold(strings.TrimSpace(item.Type), "Season"))
 
 		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
 		if pathErr != nil {
 			summary.SkippedInvalidPath++
-			s.logger.Debug("skipping item with invalid/inaccessible path", "item_id", item.Id, "item", item.Name, "err", pathErr.Error())
+			s.logger.Debug("skipping item with invalid/inaccessible path", "item_id", item.Id, "item", item.DisplayName(), "err", pathErr.Error())
 			continue
 		}
 
@@ -274,7 +300,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 
 		hasLocal := len(localTrailers) > 0
 		wasKnown := true
-		if opts.OnlyNew && !baselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal {
+		if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal {
 			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
 				wasKnown = false
 			} else if getErr != nil {
@@ -297,6 +323,9 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			DateCreated:     jellyfin.NormalizeTimestamp(item.DateCreated),
 			Path:            item.Path,
 			MediaDir:        mediaDir,
+			SeriesID:        item.SeriesId,
+			SeriesName:      item.SeriesName,
+			SeasonNumber:    item.IndexNumber,
 			ProviderIds:     item.ProviderIds,
 			HasLocalTrailer: hasLocal,
 			LocalTrailers:   localTrailers,
@@ -323,7 +352,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		if !summary.QueueMissing || s.queuer == nil {
 			continue
 		}
-		if opts.OnlyNew && (baselineOnly || wasKnown) {
+		if opts.OnlyNew && (itemBaselineOnly || wasKnown) {
 			summary.SkippedNotNew++
 			continue
 		}
@@ -349,7 +378,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		strict := s.cfg.TrailerLanguageStrict
 		_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
 			ItemID:          item.Id,
-			ItemName:        item.Name,
+			ItemName:        item.DisplayName(),
 			ItemType:        item.Type,
 			ItemDateCreated: rec.DateCreated,
 			Priority:        priority,
@@ -379,8 +408,14 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		} else {
 			summary.PrunedRemovedItems = pruned
 		}
-		if metaErr := s.db.SetScanMetadata(ctx, "baseline_completed", time.Now().UTC().Format(time.RFC3339Nano)); metaErr != nil {
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		if metaErr := s.db.SetScanMetadata(ctx, "baseline_completed", nowStr); metaErr != nil {
 			s.logger.Warn("failed recording scan baseline", "err", s.redactor.Error(metaErr))
+		}
+		if s.cfg.SeasonTrailers {
+			if metaErr := s.db.SetScanMetadata(ctx, "season_baseline_completed", nowStr); metaErr != nil {
+				s.logger.Warn("failed recording season scan baseline", "err", s.redactor.Error(metaErr))
+			}
 		}
 	}
 
@@ -471,16 +506,38 @@ func (s *Scanner) loadPersistedStatus(ctx context.Context) {
 	}
 }
 
+func (s *Scanner) enrichSeasonItem(ctx context.Context, item jellyfin.MediaItem, seriesByID map[string]jellyfin.MediaItem) jellyfin.MediaItem {
+	if !strings.EqualFold(strings.TrimSpace(item.Type), "Season") || strings.TrimSpace(item.SeriesId) == "" {
+		return item
+	}
+	if parent, ok := seriesByID[item.SeriesId]; ok {
+		item.ApplyParentSeries(parent.Name, parent.OriginalTitle, parent.ProviderIds)
+		return item
+	}
+	if dbSeries, err := s.db.GetItem(ctx, item.SeriesId); err == nil && dbSeries != nil {
+		item.ApplyParentSeries(dbSeries.Name, dbSeries.OriginalTitle, dbSeries.ProviderIds)
+		if item.TMDBID() != "" && strings.TrimSpace(item.SeriesName) != "" {
+			return item
+		}
+	}
+	if s.jf != nil {
+		if remoteSeries, err := s.jf.GetItem(ctx, item.SeriesId); err == nil && remoteSeries != nil {
+			seriesByID[item.SeriesId] = *remoteSeries
+			item.ApplyParentSeries(remoteSeries.Name, remoteSeries.OriginalTitle, remoteSeries.ProviderIds)
+		}
+	}
+	return item
+}
+
 func hasPotentialCandidate(item jellyfin.MediaItem, tmdbEnabled bool) bool {
 	if len(item.RemoteTrailers) > 0 {
 		return true
 	}
-	if tmdbEnabled {
-		for k, v := range item.ProviderIds {
-			if v != "" && (k == "Tmdb" || k == "tmdb" || k == "TMDB") {
-				return true
-			}
-		}
+	if !tmdbEnabled || item.TMDBID() == "" {
+		return false
 	}
-	return false
+	if strings.EqualFold(strings.TrimSpace(item.Type), "Season") {
+		return item.IndexNumber != nil && *item.IndexNumber > 0
+	}
+	return true
 }

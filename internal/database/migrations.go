@@ -106,6 +106,16 @@ ALTER TABLE jobs ADD COLUMN strict_language INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE downloaded_trailers ADD COLUMN language TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 4,
+		name:    "season_metadata",
+		sql: `
+ALTER TABLE items ADD COLUMN series_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN series_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN season_number INTEGER;
+CREATE INDEX IF NOT EXISTS idx_items_series_id ON items(series_id);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {
