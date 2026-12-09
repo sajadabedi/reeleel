@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/language"
 )
 
 // CommandRunner executes external CLI binaries with isolated stdout/stderr capture.
@@ -17,18 +18,19 @@ type CommandRunner interface {
 
 // ProbeMetadata holds normalized yt-dlp metadata for a candidate URL.
 type ProbeMetadata struct {
-	ID           string  `json:"id"`
-	Title        string  `json:"title"`
-	Channel      string  `json:"channel"`
-	Uploader     string  `json:"uploader"`
-	Duration     float64 `json:"duration"`
-	Thumbnail    string  `json:"thumbnail"`
-	Availability string  `json:"availability"`
-	Language     string  `json:"language"`
-	IsLive       bool    `json:"is_live"`
-	LiveStatus   string  `json:"live_status"`
-	Extractor    string  `json:"extractor"`
-	MaxHeight    int     `json:"max_height"`
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Channel        string   `json:"channel"`
+	Uploader       string   `json:"uploader"`
+	Duration       float64  `json:"duration"`
+	Thumbnail      string   `json:"thumbnail"`
+	Availability   string   `json:"availability"`
+	Language       string   `json:"language"`
+	AudioLanguages []string `json:"audio_languages,omitempty"`
+	IsLive         bool     `json:"is_live"`
+	LiveStatus     string   `json:"live_status"`
+	Extractor      string   `json:"extractor"`
+	MaxHeight      int      `json:"max_height"`
 }
 
 type ytdlpJSON struct {
@@ -46,8 +48,11 @@ type ytdlpJSON struct {
 	ExtractorKey string  `json:"extractor_key"`
 	Height       int     `json:"height"`
 	Formats      []struct {
-		Height int    `json:"height"`
-		VCodec string `json:"vcodec"`
+		Height     int    `json:"height"`
+		VCodec     string `json:"vcodec"`
+		ACodec     string `json:"acodec"`
+		Language   string `json:"language"`
+		FormatNote string `json:"format_note"`
 	} `json:"formats"`
 }
 
@@ -141,18 +146,54 @@ func (p *Prober) Probe(ctx context.Context, rawURL string) (ProbeMetadata, error
 		extractor = strings.TrimSpace(raw.ExtractorKey)
 	}
 
+	var audioLangs []string
+	seenAudio := make(map[string]struct{})
+	originalAudioLang := ""
+	for _, f := range raw.Formats {
+		acodec := strings.TrimSpace(f.ACodec)
+		vcodec := strings.TrimSpace(f.VCodec)
+		if strings.EqualFold(acodec, "none") || strings.EqualFold(vcodec, "images") {
+			continue
+		}
+		if acodec == "" && vcodec != "" && !strings.EqualFold(vcodec, "none") {
+			continue
+		}
+		norm := language.NormalizeTag(f.Language)
+		if norm == "" {
+			continue
+		}
+		key := strings.ToLower(norm)
+		if _, exists := seenAudio[key]; !exists {
+			seenAudio[key] = struct{}{}
+			audioLangs = append(audioLangs, norm)
+		}
+		if originalAudioLang == "" && strings.Contains(strings.ToLower(f.FormatNote), "original") {
+			originalAudioLang = norm
+		}
+	}
+
+	lang := language.NormalizeTag(raw.Language)
+	if lang == "" {
+		if originalAudioLang != "" {
+			lang = originalAudioLang
+		} else if len(audioLangs) == 1 {
+			lang = audioLangs[0]
+		}
+	}
+
 	return ProbeMetadata{
-		ID:           strings.TrimSpace(raw.ID),
-		Title:        strings.TrimSpace(raw.Title),
-		Channel:      channel,
-		Uploader:     strings.TrimSpace(raw.Uploader),
-		Duration:     raw.Duration,
-		Thumbnail:    strings.TrimSpace(raw.Thumbnail),
-		Availability: strings.TrimSpace(raw.Availability),
-		Language:     strings.TrimSpace(raw.Language),
-		IsLive:       raw.IsLive,
-		LiveStatus:   strings.TrimSpace(raw.LiveStatus),
-		Extractor:    extractor,
-		MaxHeight:    maxHeight,
+		ID:             strings.TrimSpace(raw.ID),
+		Title:          strings.TrimSpace(raw.Title),
+		Channel:        channel,
+		Uploader:       strings.TrimSpace(raw.Uploader),
+		Duration:       raw.Duration,
+		Thumbnail:      strings.TrimSpace(raw.Thumbnail),
+		Availability:   strings.TrimSpace(raw.Availability),
+		Language:       lang,
+		AudioLanguages: audioLangs,
+		IsLive:         raw.IsLive,
+		LiveStatus:     strings.TrimSpace(raw.LiveStatus),
+		Extractor:      extractor,
+		MaxHeight:      maxHeight,
 	}, nil
 }

@@ -1,12 +1,16 @@
 package candidates
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/language"
 )
 
 const maxCandidatesToProbe = 8
@@ -14,23 +18,127 @@ const maxCandidatesToProbe = 8
 // ErrNoSuitableCandidate indicates discovery found no non-rejected trailer candidate.
 var ErrNoSuitableCandidate = errors.New("no suitable trailer candidate found")
 
-// Discoverer gathers, probes, and scores trailer candidates for a Jellyfin item.
-type Discoverer struct {
-	prober *Prober
-	tmdb   *TMDBClient
+// SeriesLanguageResolver looks up a series's primary audio language from Jellyfin episodes.
+type SeriesLanguageResolver interface {
+	GetSeriesAudioLanguage(ctx context.Context, seriesID string) (string, error)
 }
 
-// NewDiscoverer creates a Discoverer using prober and optional tmdb client.
+// DiscovererOptions configures a Discoverer.
+type DiscovererOptions struct {
+	Prober           *Prober
+	TMDB             *TMDBClient
+	SeriesLanguage   SeriesLanguageResolver
+	DefaultLanguages []string
+	DefaultStrict    bool
+}
+
+// DiscoverOptions overrides per-request language discovery settings.
+type DiscoverOptions struct {
+	Languages      []string
+	StrictLanguage *bool
+}
+
+// DiscoveryResult bundles ranked candidates and the resolved language parameters used.
+type DiscoveryResult struct {
+	Candidates        []Candidate
+	OriginalLanguage  string
+	ResolvedLanguages []string
+	StrictLanguage    bool
+}
+
+// Discoverer gathers, probes, and scores trailer candidates for a Jellyfin item.
+type Discoverer struct {
+	prober           *Prober
+	tmdb             *TMDBClient
+	seriesLang       SeriesLanguageResolver
+	defaultLanguages []string
+	defaultStrict    bool
+}
+
+// NewDiscoverer creates a Discoverer using prober and optional tmdb client with default English preference.
 func NewDiscoverer(prober *Prober, tmdb *TMDBClient) *Discoverer {
+	return NewDiscovererWithOptions(DiscovererOptions{
+		Prober: prober,
+		TMDB:   tmdb,
+	})
+}
+
+// NewDiscovererWithOptions creates a Discoverer configured with default language preferences and resolvers.
+func NewDiscovererWithOptions(opts DiscovererOptions) *Discoverer {
+	defaults := append([]string(nil), opts.DefaultLanguages...)
+	if len(defaults) == 0 {
+		defaults = language.DefaultLanguages()
+	} else if normalized, err := language.NormalizeConfigList(defaults); err == nil && len(normalized) > 0 {
+		defaults = normalized
+	}
 	return &Discoverer{
-		prober: prober,
-		tmdb:   tmdb,
+		prober:           opts.Prober,
+		tmdb:             opts.TMDB,
+		seriesLang:       opts.SeriesLanguage,
+		defaultLanguages: defaults,
+		defaultStrict:    opts.DefaultStrict,
 	}
 }
 
-// Discover collects candidates from Jellyfin RemoteTrailers (and TMDb fallback if empty),
-// probes metadata via yt-dlp, and ranks them deterministically.
+// ResolveLanguages resolves the target language list for item, expanding "original" if configured.
+func (d *Discoverer) ResolveLanguages(ctx context.Context, item jellyfin.MediaItem, configured []string) (resolved []string, originalLang string, originalTitle string) {
+	originalTitle = strings.TrimSpace(item.OriginalTitle)
+	prefs := configured
+	if len(prefs) == 0 {
+		prefs = d.defaultLanguages
+	}
+
+	if language.ContainsOriginal(prefs) {
+		if d.tmdb != nil {
+			if tmdbID := findProviderID(item.ProviderIds, "tmdb"); tmdbID != "" {
+				if details, err := d.tmdb.FetchDetails(ctx, item.Type, tmdbID); err == nil {
+					if details.OriginalLanguage != "" {
+						originalLang = details.OriginalLanguage
+					}
+					if originalTitle == "" {
+						originalTitle = cmp.Or(strings.TrimSpace(details.OriginalTitle), strings.TrimSpace(details.OriginalName))
+					}
+				}
+			}
+		}
+		if originalLang == "" {
+			originalLang = item.PrimaryAudioLanguage()
+		}
+		if originalLang == "" && strings.EqualFold(strings.TrimSpace(item.Type), "Series") && d.seriesLang != nil {
+			if sLang, err := d.seriesLang.GetSeriesAudioLanguage(ctx, item.Id); err == nil {
+				originalLang = sLang
+			}
+		}
+	}
+
+	resolved = language.ResolvePreferences(prefs, originalLang)
+	return resolved, originalLang, originalTitle
+}
+
+// Discover collects candidates using the Discoverer's default language configuration and ranks them deterministically.
 func (d *Discoverer) Discover(ctx context.Context, item jellyfin.MediaItem) ([]Candidate, error) {
+	res, err := d.DiscoverWithOptions(ctx, item, DiscoverOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return res.Candidates, nil
+}
+
+// DiscoverWithOptions collects candidates from Jellyfin RemoteTrailers and localized TMDb videos,
+// probes top metadata via yt-dlp, and ranks them deterministically for the effective language preferences.
+func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.MediaItem, opts DiscoverOptions) (DiscoveryResult, error) {
+	configured := opts.Languages
+	if len(configured) == 0 {
+		configured = d.defaultLanguages
+	}
+	strict := d.defaultStrict
+	if opts.StrictLanguage != nil {
+		strict = *opts.StrictLanguage
+	}
+
+	resolvedLangs, originalLang, originalTitle := d.ResolveLanguages(ctx, item, configured)
+	unresolvedOriginal := language.ContainsOriginal(configured) && len(resolvedLangs) == 0
+
 	byKey := make(map[string]int)
 	var list []Candidate
 
@@ -75,31 +183,37 @@ func (d *Discoverer) Discover(ctx context.Context, item jellyfin.MediaItem) ([]C
 			RemoteName: strings.TrimSpace(rt.Name),
 		})
 	}
+	hadJellyfin := len(list) > 0
 
-	if len(list) == 0 && d.tmdb != nil {
+	if d.tmdb != nil {
 		if tmdbID := findProviderID(item.ProviderIds, "tmdb"); tmdbID != "" {
-			videos, err := d.tmdb.FetchYouTubeVideos(ctx, item.Type, tmdbID)
+			videos, err := d.tmdb.FetchYouTubeVideos(ctx, item.Type, tmdbID, resolvedLangs, !strict)
 			if err != nil {
-				return nil, fmt.Errorf("tmdb fallback for %s: %w", item.Id, err)
-			}
-			for _, v := range videos {
-				normURL, vid, normErr := NormalizeCandidateInput(v.Key)
-				if normErr != nil {
-					continue
+				if !hadJellyfin {
+					return DiscoveryResult{}, fmt.Errorf("tmdb fallback for %s: %w", item.Id, err)
 				}
-				addOrMerge(Candidate{
-					URL:          normURL,
-					VideoID:      vid,
-					Sources:      []string{"tmdb"},
-					RemoteName:   strings.TrimSpace(v.Name),
-					TMDBType:     strings.TrimSpace(v.Type),
-					TMDBOfficial: v.Official,
-					TMDBLanguage: strings.TrimSpace(v.ISO639_1),
-					TMDBSize:     v.Size,
-				})
+			} else {
+				for _, v := range videos {
+					normURL, vid, normErr := NormalizeCandidateInput(v.Key)
+					if normErr != nil {
+						continue
+					}
+					addOrMerge(Candidate{
+						URL:          normURL,
+						VideoID:      vid,
+						Sources:      []string{"tmdb"},
+						RemoteName:   strings.TrimSpace(v.Name),
+						TMDBType:     strings.TrimSpace(v.Type),
+						TMDBOfficial: v.Official,
+						TMDBLanguage: language.CombineISO(v.ISO639_1, v.ISO3166_1),
+						TMDBSize:     v.Size,
+					})
+				}
 			}
 		}
 	}
+
+	prioritizeForProbe(list, resolvedLangs)
 
 	limit := len(list)
 	if limit > maxCandidatesToProbe {
@@ -127,6 +241,7 @@ func (d *Discoverer) Discover(ctx context.Context, item jellyfin.MediaItem) ([]C
 		list[i].Thumbnail = meta.Thumbnail
 		list[i].Availability = meta.Availability
 		list[i].Language = meta.Language
+		list[i].AudioLanguages = meta.AudioLanguages
 		list[i].IsLive = meta.IsLive
 		list[i].LiveStatus = meta.LiveStatus
 		list[i].Extractor = meta.Extractor
@@ -140,12 +255,21 @@ func (d *Discoverer) Discover(ctx context.Context, item jellyfin.MediaItem) ([]C
 	}
 
 	mctx := MediaContext{
-		ID:             item.Id,
-		Name:           item.Name,
-		Type:           item.Type,
-		ProductionYear: item.ProductionYear,
+		ID:                 item.Id,
+		Name:               item.Name,
+		OriginalTitle:      originalTitle,
+		Type:               item.Type,
+		ProductionYear:     item.ProductionYear,
+		PreferredLanguages: resolvedLangs,
+		StrictLanguage:     strict,
+		UnresolvedOriginal: unresolvedOriginal,
 	}
-	return RankCandidates(mctx, list), nil
+	return DiscoveryResult{
+		Candidates:        RankCandidates(mctx, list),
+		OriginalLanguage:  originalLang,
+		ResolvedLanguages: resolvedLangs,
+		StrictLanguage:    strict,
+	}, nil
 }
 
 // SelectBest picks the single selected candidate from ranked results.
@@ -183,4 +307,58 @@ func mergeUnique(existing []string, extras ...string) []string {
 		}
 	}
 	return out
+}
+
+func prioritizeForProbe(list []Candidate, preferred []string) {
+	if len(list) <= 1 {
+		return
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		ba, pa, la := preProbeRank(a, preferred)
+		bb, pb, lb := preProbeRank(b, preferred)
+		if ba != bb {
+			return ba < bb
+		}
+		if pa != pb {
+			return pa < pb
+		}
+		if la != lb {
+			return la > lb
+		}
+		ta := strings.EqualFold(strings.TrimSpace(a.TMDBType), "Trailer")
+		tb := strings.EqualFold(strings.TrimSpace(b.TMDBType), "Trailer")
+		if ta != tb {
+			return ta
+		}
+		if a.TMDBOfficial != b.TMDBOfficial {
+			return a.TMDBOfficial
+		}
+		return a.TMDBSize > b.TMDBSize
+	})
+}
+
+func preProbeRank(c Candidate, preferred []string) (bucket int, prefIdx int, matchLevel language.MatchLevel) {
+	switch strings.ToLower(strings.TrimSpace(c.TMDBType)) {
+	case "clip", "featurette", "behind the scenes", "bloopers":
+		return 5, len(preferred), language.MatchNone
+	}
+
+	idx, _, _, lvl := language.BestMatch(preferred, c.TMDBLanguage)
+	if idx == 0 {
+		return 0, idx, lvl
+	}
+	if slices.Contains(c.Sources, "jellyfin") {
+		if idx < 0 {
+			idx = len(preferred)
+		}
+		return 1, idx, lvl
+	}
+	if idx > 0 {
+		return 2, idx, lvl
+	}
+	if c.TMDBLanguage == "" {
+		return 3, len(preferred), language.MatchNone
+	}
+	return 4, len(preferred), language.MatchNone
 }

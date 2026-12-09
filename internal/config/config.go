@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sajadabedi/reeleel/internal/language"
 )
 
 // Config holds validated runtime configuration for Reeleel.
@@ -20,57 +22,61 @@ type Config struct {
 	JellyfinDeviceName string
 	JellyfinDeviceID   string
 
-	MediaPath        string
-	ConfigPath       string
-	ListenAddr       string
-	ServiceAPIToken  string
-	TMDBAPIKey       string
-	WebhookSecret    string
-	AutoDownloadMode string
-	ScanInterval     time.Duration
-	StartupScanDelay time.Duration
-	Concurrency      int
-	MaxHeight        int
-	DownloadDelay    time.Duration
-	TrailerDirName   string
-	TrailerFilename  string
-	CookiesFile      string
-	CommandTimeout   time.Duration
-	ProbeTimeout     time.Duration
-	LogLevel         slog.Level
-	LogLevelRaw      string
-	TZ               string
-	YTDLPBin         string
-	FFProbeBin       string
-	FFmpegBin        string
-	Version          string
+	MediaPath             string
+	ConfigPath            string
+	ListenAddr            string
+	ServiceAPIToken       string
+	TMDBAPIKey            string
+	WebhookSecret         string
+	AutoDownloadMode      string
+	ScanInterval          time.Duration
+	StartupScanDelay      time.Duration
+	Concurrency           int
+	MaxHeight             int
+	DownloadDelay         time.Duration
+	TrailerDirName        string
+	TrailerFilename       string
+	TrailerLanguages      []string
+	TrailerLanguageStrict bool
+	CookiesFile           string
+	CommandTimeout        time.Duration
+	ProbeTimeout          time.Duration
+	LogLevel              slog.Level
+	LogLevelRaw           string
+	TZ                    string
+	YTDLPBin              string
+	FFProbeBin            string
+	FFmpegBin             string
+	Version               string
 }
 
 // RedactedSummary returns a safe map of configuration values with secrets masked.
 type RedactedSummary struct {
-	JellyfinURL        string `json:"jellyfin_url"`
-	JellyfinAPIKeySet  bool   `json:"jellyfin_api_key_set"`
-	MediaPath          string `json:"media_path"`
-	ConfigPath         string `json:"config_path"`
-	ListenAddr         string `json:"listen_addr"`
-	ServiceAuthEnabled bool   `json:"service_auth_enabled"`
-	TMDBConfigured     bool   `json:"tmdb_configured"`
-	WebhookSecretSet   bool   `json:"webhook_secret_set"`
-	AutoDownload       bool   `json:"auto_download"`
-	AutoDownloadMode   string `json:"auto_download_mode"`
-	ScanInterval       string `json:"scan_interval"`
-	StartupScanDelay   string `json:"startup_scan_delay"`
-	Concurrency        int    `json:"concurrency"`
-	MaxHeight          int    `json:"max_height"`
-	DownloadDelay      string `json:"download_delay"`
-	TrailerDirName     string `json:"trailer_dir_name"`
-	TrailerFilename    string `json:"trailer_filename"`
-	CookiesFile        string `json:"cookies_file"`
-	CookiesPresent     bool   `json:"cookies_present"`
-	CommandTimeout     string `json:"command_timeout"`
-	ProbeTimeout       string `json:"probe_timeout"`
-	LogLevel           string `json:"log_level"`
-	TZ                 string `json:"tz"`
+	JellyfinURL           string   `json:"jellyfin_url"`
+	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set"`
+	MediaPath             string   `json:"media_path"`
+	ConfigPath            string   `json:"config_path"`
+	ListenAddr            string   `json:"listen_addr"`
+	ServiceAuthEnabled    bool     `json:"service_auth_enabled"`
+	TMDBConfigured        bool     `json:"tmdb_configured"`
+	WebhookSecretSet      bool     `json:"webhook_secret_set"`
+	AutoDownload          bool     `json:"auto_download"`
+	AutoDownloadMode      string   `json:"auto_download_mode"`
+	ScanInterval          string   `json:"scan_interval"`
+	StartupScanDelay      string   `json:"startup_scan_delay"`
+	Concurrency           int      `json:"concurrency"`
+	MaxHeight             int      `json:"max_height"`
+	DownloadDelay         string   `json:"download_delay"`
+	TrailerDirName        string   `json:"trailer_dir_name"`
+	TrailerFilename       string   `json:"trailer_filename"`
+	TrailerLanguages      []string `json:"trailer_languages"`
+	TrailerLanguageStrict bool     `json:"trailer_language_strict"`
+	CookiesFile           string   `json:"cookies_file"`
+	CookiesPresent        bool     `json:"cookies_present"`
+	CommandTimeout        string   `json:"command_timeout"`
+	ProbeTimeout          string   `json:"probe_timeout"`
+	LogLevel              string   `json:"log_level"`
+	TZ                    string   `json:"tz"`
 }
 
 // Summary produces a non-secret configuration summary suitable for API responses and startup logs.
@@ -81,30 +87,36 @@ func (c Config) Summary() RedactedSummary {
 			cookiesPresent = true
 		}
 	}
+	langs := append([]string(nil), c.TrailerLanguages...)
+	if len(langs) == 0 {
+		langs = language.DefaultLanguages()
+	}
 	return RedactedSummary{
-		JellyfinURL:        c.JellyfinURL,
-		JellyfinAPIKeySet:  c.JellyfinAPIKey != "",
-		MediaPath:          c.MediaPath,
-		ConfigPath:         c.ConfigPath,
-		ListenAddr:         c.ListenAddr,
-		ServiceAuthEnabled: c.ServiceAPIToken != "",
-		TMDBConfigured:     c.TMDBAPIKey != "",
-		WebhookSecretSet:   c.WebhookSecret != "",
-		AutoDownload:       c.AutoDownloadMode == "new" || c.AutoDownloadMode == "all",
-		AutoDownloadMode:   c.AutoDownloadMode,
-		ScanInterval:       c.ScanInterval.String(),
-		StartupScanDelay:   c.StartupScanDelay.String(),
-		Concurrency:        c.Concurrency,
-		MaxHeight:          c.MaxHeight,
-		DownloadDelay:      c.DownloadDelay.String(),
-		TrailerDirName:     c.TrailerDirName,
-		TrailerFilename:    c.TrailerFilename,
-		CookiesFile:        c.CookiesFile,
-		CookiesPresent:     cookiesPresent,
-		CommandTimeout:     c.CommandTimeout.String(),
-		ProbeTimeout:       c.ProbeTimeout.String(),
-		LogLevel:           c.LogLevelRaw,
-		TZ:                 c.TZ,
+		JellyfinURL:           c.JellyfinURL,
+		JellyfinAPIKeySet:     c.JellyfinAPIKey != "",
+		MediaPath:             c.MediaPath,
+		ConfigPath:            c.ConfigPath,
+		ListenAddr:            c.ListenAddr,
+		ServiceAuthEnabled:    c.ServiceAPIToken != "",
+		TMDBConfigured:        c.TMDBAPIKey != "",
+		WebhookSecretSet:      c.WebhookSecret != "",
+		AutoDownload:          c.AutoDownloadMode == "new" || c.AutoDownloadMode == "all",
+		AutoDownloadMode:      c.AutoDownloadMode,
+		ScanInterval:          c.ScanInterval.String(),
+		StartupScanDelay:      c.StartupScanDelay.String(),
+		Concurrency:           c.Concurrency,
+		MaxHeight:             c.MaxHeight,
+		DownloadDelay:         c.DownloadDelay.String(),
+		TrailerDirName:        c.TrailerDirName,
+		TrailerFilename:       c.TrailerFilename,
+		TrailerLanguages:      langs,
+		TrailerLanguageStrict: c.TrailerLanguageStrict,
+		CookiesFile:           c.CookiesFile,
+		CookiesPresent:        cookiesPresent,
+		CommandTimeout:        c.CommandTimeout.String(),
+		ProbeTimeout:          c.ProbeTimeout.String(),
+		LogLevel:              c.LogLevelRaw,
+		TZ:                    c.TZ,
 	}
 }
 
@@ -196,6 +208,16 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	if cfg.LogLevel, err = parseLogLevel(cfg.LogLevelRaw); err != nil {
 		return Config{}, err
 	}
+	if rawLangs := strings.TrimSpace(getenv("TRAILER_LANGUAGES")); rawLangs != "" {
+		cfg.TrailerLanguages = strings.Split(rawLangs, ",")
+	}
+	if rawStrict := strings.TrimSpace(getenv("TRAILER_LANGUAGE_STRICT")); rawStrict != "" {
+		strict, strictErr := parseBool(rawStrict, "TRAILER_LANGUAGE_STRICT")
+		if strictErr != nil {
+			return Config{}, strictErr
+		}
+		cfg.TrailerLanguageStrict = strict
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -264,6 +286,15 @@ func (c *Config) Validate() error {
 	}
 	if err := validateSafeName(c.TrailerFilename, "TRAILER_FILENAME"); err != nil {
 		return err
+	}
+	if len(c.TrailerLanguages) == 0 {
+		c.TrailerLanguages = language.DefaultLanguages()
+	} else {
+		normalizedLangs, err := language.NormalizeConfigList(c.TrailerLanguages)
+		if err != nil {
+			return fmt.Errorf("TRAILER_LANGUAGES: %w", err)
+		}
+		c.TrailerLanguages = normalizedLangs
 	}
 	if c.CookiesFile != "" && !filepath.IsAbs(c.CookiesFile) {
 		return fmt.Errorf("COOKIES_FILE must be an absolute path, got %q", c.CookiesFile)

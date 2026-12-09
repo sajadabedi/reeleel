@@ -137,3 +137,200 @@ func TestScoreTeaserFallbackAndTitleWithRejectedWord(t *testing.T) {
 		}
 	})
 }
+
+func TestLanguagePreferencesAndAudioTracks(t *testing.T) {
+	t.Run("prefers primary language native trailer over fallback official studio trailer", func(t *testing.T) {
+		item := MediaContext{
+			ID:                 "mv-lang-1",
+			Name:               "Dune",
+			Type:               "Movie",
+			PreferredLanguages: []string{"de", "en"},
+		}
+		englishOfficial := Candidate{
+			URL:          "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			VideoID:      "8g18jFHCLXk",
+			TMDBOfficial: true,
+			TMDBType:     "Trailer",
+			Title:        "Dune Official Trailer",
+			Channel:      "Warner Bros. Pictures",
+			Duration:     180,
+			Language:     "en",
+			MaxHeight:    1080,
+		}
+		germanTrailer := Candidate{
+			URL:       "https://www.youtube.com/watch?v=DE123456789",
+			VideoID:   "DE123456789",
+			TMDBType:  "Trailer",
+			Title:     "Dune Offizieller Trailer",
+			Duration:  175,
+			Language:  "de",
+			MaxHeight: 1080,
+		}
+		ranked := RankCandidates(item, []Candidate{englishOfficial, germanTrailer})
+		if ranked[0].VideoID != "DE123456789" || ranked[0].MatchedLanguage != "de" || ranked[0].MatchedLanguageSource != LanguageSourceNative {
+			t.Fatalf("expected German trailer to win, got %+v", ranked[0])
+		}
+	})
+
+	t.Run("multi-language audio track beats English-only and loses to native German", func(t *testing.T) {
+		item := MediaContext{
+			ID:                 "mv-lang-2",
+			Name:               "Dune",
+			Type:               "Movie",
+			PreferredLanguages: []string{"de", "en"},
+		}
+		englishOnly := Candidate{
+			URL:            "https://www.youtube.com/watch?v=EN123456789",
+			VideoID:        "EN123456789",
+			TMDBOfficial:   true,
+			TMDBType:       "Trailer",
+			Title:          "Dune Official Trailer",
+			Duration:       180,
+			Language:       "en",
+			AudioLanguages: []string{"en"},
+			MaxHeight:      1080,
+		}
+		multiAudio := Candidate{
+			URL:            "https://www.youtube.com/watch?v=MA123456789",
+			VideoID:        "MA123456789",
+			TMDBOfficial:   true,
+			TMDBType:       "Trailer",
+			Title:          "Dune Official Trailer",
+			Duration:       180,
+			Language:       "en",
+			AudioLanguages: []string{"en", "de-DE"},
+			MaxHeight:      1080,
+		}
+		nativeGerman := Candidate{
+			URL:          "https://www.youtube.com/watch?v=DE999999999",
+			VideoID:      "DE999999999",
+			TMDBOfficial: true,
+			TMDBType:     "Trailer",
+			Title:        "Dune Offizieller Deutscher Trailer",
+			Duration:     180,
+			Language:     "de",
+			MaxHeight:    1080,
+		}
+
+		ranked := RankCandidates(item, []Candidate{englishOnly, multiAudio})
+		if ranked[0].VideoID != "MA123456789" || ranked[0].MatchedLanguageSource != LanguageSourceAudioTrack || ranked[0].SelectedAudioLanguage != "de-DE" {
+			t.Fatalf("expected multi-audio candidate to beat English-only, got %+v", ranked[0])
+		}
+
+		rankedWithNative := RankCandidates(item, []Candidate{multiAudio, nativeGerman})
+		if rankedWithNative[0].VideoID != "DE999999999" || rankedWithNative[0].MatchedLanguageSource != LanguageSourceNative {
+			t.Fatalf("expected native German trailer to beat dubbed audio track, got %+v", rankedWithNative[0])
+		}
+	})
+
+	t.Run("regional preference pt-BR orders pt-BR > pt > pt-PT > en", func(t *testing.T) {
+		item := MediaContext{
+			ID:                 "mv-lang-3",
+			Name:               "Dune",
+			Type:               "Movie",
+			PreferredLanguages: []string{"pt-BR", "en"},
+		}
+		ptBR := Candidate{VideoID: "PTBR1234567", URL: "https://www.youtube.com/watch?v=PTBR1234567", Title: "Dune Trailer Oficial", Language: "pt-BR", Duration: 150}
+		ptBase := Candidate{VideoID: "PT001234567", URL: "https://www.youtube.com/watch?v=PT001234567", Title: "Dune Trailer Oficial", Language: "pt", Duration: 150}
+		ptPT := Candidate{VideoID: "PTPT1234567", URL: "https://www.youtube.com/watch?v=PTPT1234567", Title: "Dune Trailer Oficial", Language: "pt-PT", Duration: 150}
+		en := Candidate{VideoID: "EN001234567", URL: "https://www.youtube.com/watch?v=EN001234567", Title: "Dune Official Trailer", Language: "en", Duration: 150}
+
+		ranked := RankCandidates(item, []Candidate{en, ptPT, ptBase, ptBR})
+		gotOrder := []string{ranked[0].VideoID, ranked[1].VideoID, ranked[2].VideoID, ranked[3].VideoID}
+		wantOrder := []string{"PTBR1234567", "PT001234567", "PTPT1234567", "EN001234567"}
+		for i := range wantOrder {
+			if gotOrder[i] != wantOrder[i] {
+				t.Fatalf("order[%d] = %s, want %s (full: %v)", i, gotOrder[i], wantOrder[i], gotOrder)
+			}
+		}
+	})
+
+	t.Run("strict mode rejections and audio track acceptance", func(t *testing.T) {
+		item := MediaContext{
+			ID:                 "mv-strict",
+			Name:               "Dune",
+			Type:               "Movie",
+			PreferredLanguages: []string{"de"},
+			StrictLanguage:     true,
+		}
+		mismatch := ScoreCandidate(item, Candidate{VideoID: "EN111111111", Title: "Dune Official Trailer", Language: "en", Duration: 150})
+		if !mismatch.Rejected || mismatch.Reasons[0].Code != "language_mismatch" {
+			t.Fatalf("expected language_mismatch rejection, got %+v", mismatch)
+		}
+
+		unknown := ScoreCandidate(item, Candidate{VideoID: "UN111111111", Title: "Dune Official Trailer", Duration: 150})
+		if !unknown.Rejected || unknown.Reasons[0].Code != "language_unknown" {
+			t.Fatalf("expected language_unknown rejection, got %+v", unknown)
+		}
+
+		dubbed := ScoreCandidate(item, Candidate{VideoID: "DB111111111", Title: "Dune Official Trailer", Language: "en", AudioLanguages: []string{"en", "de"}, Duration: 150})
+		if dubbed.Rejected || dubbed.MatchedLanguageSource != LanguageSourceAudioTrack || dubbed.SelectedAudioLanguage != "de" {
+			t.Fatalf("expected multi-audio match accepted in strict mode, got %+v", dubbed)
+		}
+
+		unresolvedItem := MediaContext{ID: "mv-unres", Name: "Unknown", StrictLanguage: true, UnresolvedOriginal: true}
+		unres := ScoreCandidate(unresolvedItem, Candidate{VideoID: "JA111111111", Title: "Trailer", Language: "ja", Duration: 150})
+		if !unres.Rejected || unres.Reasons[0].Code != "language_unresolved" {
+			t.Fatalf("expected language_unresolved rejection, got %+v", unres)
+		}
+	})
+
+	t.Run("unicode localized trailer titles and original title matching", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			item     MediaContext
+			cand     Candidate
+			wantCode string
+		}{
+			{
+				name:     "japanese title and original title",
+				item:     MediaContext{ID: "jp1", Name: "Spirited Away", OriginalTitle: "千と千尋の神隠し", PreferredLanguages: []string{"ja"}},
+				cand:     Candidate{VideoID: "JP123456789", Title: "千と千尋の神隠し 公式予告編", Language: "ja", Duration: 120},
+				wantCode: "title_official_trailer",
+			},
+			{
+				name:     "spanish accented trailer",
+				item:     MediaContext{ID: "es1", Name: "Dune", PreferredLanguages: []string{"es"}},
+				cand:     Candidate{VideoID: "ES123456789", Title: "Dune - Tráiler Oficial", Language: "es", Duration: 120},
+				wantCode: "title_official_trailer",
+			},
+			{
+				name:     "french bande annonce",
+				item:     MediaContext{ID: "fr1", Name: "Dune", PreferredLanguages: []string{"fr"}},
+				cand:     Candidate{VideoID: "FR123456789", Title: "Dune Bande-annonce officielle", Language: "fr", Duration: 120},
+				wantCode: "title_official_trailer",
+			},
+			{
+				name:     "persian official trailer",
+				item:     MediaContext{ID: "fa1", Name: "A Separation", OriginalTitle: "جدایی نادر از سیمین", PreferredLanguages: []string{"fa"}},
+				cand:     Candidate{VideoID: "FA123456789", Title: "جدایی نادر از سیمین تریلر رسمی", Language: "fa", Duration: 120},
+				wantCode: "title_official_trailer",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := ScoreCandidate(tc.item, tc.cand)
+				if res.Rejected {
+					t.Fatalf("unexpected rejection: %+v", res)
+				}
+				foundTitleReason := false
+				foundItemReason := false
+				for _, r := range res.Reasons {
+					if r.Code == tc.wantCode {
+						foundTitleReason = true
+					}
+					if r.Code == "title_matches_item" {
+						foundItemReason = true
+					}
+				}
+				if !foundTitleReason {
+					t.Fatalf("expected %s in reasons, got %+v", tc.wantCode, res.Reasons)
+				}
+				if !foundItemReason {
+					t.Fatalf("expected title_matches_item in reasons, got %+v", res.Reasons)
+				}
+			})
+		}
+	})
+}

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -62,8 +63,52 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.CookiesFile != "/config/cookies.txt" {
 		t.Fatalf("expected COOKIES_FILE=/config/cookies.txt, got %q", cfg.CookiesFile)
 	}
+	if !reflect.DeepEqual(cfg.TrailerLanguages, []string{"en"}) || cfg.TrailerLanguageStrict {
+		t.Fatalf("expected default TRAILER_LANGUAGES=[en] strict=false, got langs=%v strict=%v", cfg.TrailerLanguages, cfg.TrailerLanguageStrict)
+	}
+	if !reflect.DeepEqual(cfg.Summary().TrailerLanguages, []string{"en"}) || cfg.Summary().TrailerLanguageStrict {
+		t.Fatalf("expected summary trailer_languages=[en] strict=false, got %+v", cfg.Summary())
+	}
 	if cfg.TZ != "UTC" {
 		t.Fatalf("expected TZ=UTC, got %q", cfg.TZ)
+	}
+}
+
+func TestTrailerLanguageConfig(t *testing.T) {
+	cases := []struct {
+		name       string
+		env        map[string]string
+		wantLangs  []string
+		wantStrict bool
+	}{
+		{
+			name:       "german fallback english",
+			env:        map[string]string{"TRAILER_LANGUAGES": "de,en"},
+			wantLangs:  []string{"de", "en"},
+			wantStrict: false,
+		},
+		{
+			name:       "original with region and 3-letter normalization",
+			env:        map[string]string{"TRAILER_LANGUAGES": "original, pt_br, jpn, eng, de, en", "TRAILER_LANGUAGE_STRICT": "true"},
+			wantLangs:  []string{"original", "pt-BR", "ja", "en", "de"},
+			wantStrict: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(tc.env), "test")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(cfg.TrailerLanguages, tc.wantLangs) || cfg.TrailerLanguageStrict != tc.wantStrict {
+				t.Fatalf("got langs=%v strict=%v, want langs=%v strict=%v", cfg.TrailerLanguages, cfg.TrailerLanguageStrict, tc.wantLangs, tc.wantStrict)
+			}
+			sum := cfg.Summary()
+			if !reflect.DeepEqual(sum.TrailerLanguages, tc.wantLangs) || sum.TrailerLanguageStrict != tc.wantStrict {
+				t.Fatalf("summary got langs=%v strict=%v", sum.TrailerLanguages, sum.TrailerLanguageStrict)
+			}
+		})
 	}
 }
 
@@ -114,6 +159,8 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"slash in trailer filename", map[string]string{"TRAILER_FILENAME": "sub/trailer.mp4"}},
 		{"invalid log level", map[string]string{"LOG_LEVEL": "verbose"}},
 		{"invalid tz", map[string]string{"TZ": "Mars/Olympus"}},
+		{"empty element in trailer languages", map[string]string{"TRAILER_LANGUAGES": "en,,de"}},
+		{"invalid trailer language strict", map[string]string{"TRAILER_LANGUAGE_STRICT": "maybe"}},
 	}
 
 	for _, tc := range cases {

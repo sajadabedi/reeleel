@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/sajadabedi/reeleel/internal/config"
@@ -67,16 +68,18 @@ func TestScannerDeduplicatesReconcilesDriftAndHandlesOutage(t *testing.T) {
 	}
 
 	cfg := config.Config{
-		JellyfinURL:     "http://localhost:8096",
-		JellyfinAPIKey:  "jf-key",
-		MediaPath:       mediaRoot,
-		ConfigPath:      configDir,
-		ListenAddr:      ":7890",
-		Concurrency:     1,
-		MaxHeight:       1080,
-		TrailerDirName:  "trailers",
-		TrailerFilename: "Official Trailer.mp4",
-		TZ:              "UTC",
+		JellyfinURL:           "http://localhost:8096",
+		JellyfinAPIKey:        "jf-key",
+		MediaPath:             mediaRoot,
+		ConfigPath:            configDir,
+		ListenAddr:            ":7890",
+		Concurrency:           1,
+		MaxHeight:             1080,
+		TrailerDirName:        "trailers",
+		TrailerFilename:       "Official Trailer.mp4",
+		TrailerLanguages:      []string{"de", "en"},
+		TrailerLanguageStrict: true,
+		TZ:                    "UTC",
 	}
 
 	ctx := context.Background()
@@ -139,6 +142,9 @@ func TestScannerDeduplicatesReconcilesDriftAndHandlesOutage(t *testing.T) {
 	}
 	if q.queued[0].Priority != jobs.PriorityBackfill || q.queued[0].ItemDateCreated != "2026-12-06T12:00:00.000000000Z" {
 		t.Fatalf("expected PriorityBackfill and normalized ItemDateCreated, got %+v", q.queued[0])
+	}
+	if !reflect.DeepEqual(q.queued[0].Languages, []string{"de", "en"}) || q.queued[0].StrictLanguage == nil || !*q.queued[0].StrictLanguage {
+		t.Fatalf("expected scanner to pass configured language settings, got %+v", q.queued[0])
 	}
 
 	// Webhook single-item scan queues missing item with PriorityHigh.

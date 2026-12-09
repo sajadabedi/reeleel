@@ -138,6 +138,16 @@ paths:
       summary: Discover, probe, and score trailer candidates for an item
       parameters:
         - $ref: "#/components/parameters/ItemId"
+        - name: languages
+          in: query
+          description: Comma-separated preferred BCP-47 language codes or "original" overriding TRAILER_LANGUAGES
+          schema:
+            type: string
+        - name: strict_language
+          in: query
+          description: Override TRAILER_LANGUAGE_STRICT for candidate scoring
+          schema:
+            type: boolean
       responses:
         "200":
           description: Scored candidates ordered best-first
@@ -145,6 +155,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CandidatesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -453,12 +465,22 @@ components:
         max_height:
           type: integer
           enum: [720, 1080]
+        languages:
+          type: array
+          items:
+            type: string
+          description: Preferred BCP-47 language codes or "original" overriding TRAILER_LANGUAGES
+        strict_language:
+          type: boolean
+          description: Override TRAILER_LANGUAGE_STRICT for this job
     ItemRecord:
       type: object
       properties:
         jellyfin_id:
           type: string
         name:
+          type: string
+        original_title:
           type: string
         type:
           type: string
@@ -501,6 +523,19 @@ components:
           type: string
         duration:
           type: number
+        language:
+          type: string
+        audio_languages:
+          type: array
+          items:
+            type: string
+        matched_language:
+          type: string
+        matched_language_source:
+          type: string
+          enum: [native, audio_track]
+        selected_audio_language:
+          type: string
         max_height:
           type: integer
         score:
@@ -529,6 +564,14 @@ components:
           type: string
         item_name:
           type: string
+        original_language:
+          type: string
+        resolved_languages:
+          type: array
+          items:
+            type: string
+        strict_language:
+          type: boolean
         candidates:
           type: array
           items:
@@ -561,6 +604,12 @@ components:
           type: boolean
         max_height:
           type: integer
+        languages:
+          type: array
+          items:
+            type: string
+        strict_language:
+          type: boolean
         attempt_count:
           type: integer
         max_attempts:

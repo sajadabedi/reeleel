@@ -17,6 +17,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/language"
 	"github.com/sajadabedi/reeleel/internal/library"
 	"github.com/sajadabedi/reeleel/internal/scanner"
 )
@@ -265,6 +266,27 @@ func (s *Server) handleGetItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 	itemID := r.PathValue("itemId")
+	q := r.URL.Query()
+
+	var langs []string
+	if rawLangs := strings.TrimSpace(q.Get("languages")); rawLangs != "" {
+		parsed, err := language.ParseList(rawLangs)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", err.Error())
+			return
+		}
+		langs = parsed
+	}
+	var strictPtr *bool
+	if rawStrict := strings.TrimSpace(q.Get("strict_language")); rawStrict != "" {
+		b, err := strconv.ParseBool(rawStrict)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_query", "strict_language must be true or false")
+			return
+		}
+		strictPtr = &b
+	}
+
 	jfItem, err := s.loadJellyfinItem(r.Context(), itemID)
 	if err != nil {
 		if errors.Is(err, jellyfin.ErrNotFound) || errors.Is(err, database.ErrNotFound) {
@@ -275,28 +297,40 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ranked, err := s.discoverer.Discover(r.Context(), *jfItem)
+	res, err := s.discoverer.DiscoverWithOptions(r.Context(), *jfItem, candidates.DiscoverOptions{
+		Languages:      langs,
+		StrictLanguage: strictPtr,
+	})
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "candidate_discovery_failed", s.redactor.Error(err))
 		return
 	}
+	ranked := res.Candidates
 	if ranked == nil {
 		ranked = []candidates.Candidate{}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"item_id":    jfItem.Id,
-		"item_name":  jfItem.Name,
-		"candidates": ranked,
-		"count":      len(ranked),
-	})
+	payload := map[string]any{
+		"item_id":            jfItem.Id,
+		"item_name":          jfItem.Name,
+		"resolved_languages": res.ResolvedLanguages,
+		"strict_language":    res.StrictLanguage,
+		"candidates":         ranked,
+		"count":              len(ranked),
+	}
+	if res.OriginalLanguage != "" {
+		payload["original_language"] = res.OriginalLanguage
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type downloadRequest struct {
-	CandidateURL string `json:"candidate_url"`
-	VideoID      string `json:"video_id"`
-	Force        bool   `json:"force"`
-	MaxHeight    int    `json:"max_height"`
+	CandidateURL   string   `json:"candidate_url"`
+	VideoID        string   `json:"video_id"`
+	Force          bool     `json:"force"`
+	MaxHeight      int      `json:"max_height"`
+	Languages      []string `json:"languages,omitempty"`
+	StrictLanguage *bool    `json:"strict_language,omitempty"`
 }
 
 func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +373,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	dbRec := database.ItemRecord{
 		JellyfinID:      jfItem.Id,
 		Name:            jfItem.Name,
+		OriginalTitle:   jfItem.OriginalTitle,
 		Type:            jfItem.Type,
 		ProductionYear:  jfItem.ProductionYear,
 		DateCreated:     dateCreated,
@@ -364,6 +399,8 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		VideoID:         req.VideoID,
 		Force:           req.Force,
 		MaxHeight:       req.MaxHeight,
+		Languages:       req.Languages,
+		StrictLanguage:  req.StrictLanguage,
 		Source:          "manual",
 	})
 	if err != nil {
@@ -373,6 +410,10 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, candidates.ErrInvalidCandidateURL) {
 			writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", err.Error())
+			return
+		}
+		if errors.Is(err, language.ErrInvalidLanguage) {
+			writeError(w, r, http.StatusBadRequest, "invalid_language", err.Error())
 			return
 		}
 		writeError(w, r, http.StatusInternalServerError, "enqueue_failed", s.redactor.Error(err))
@@ -514,6 +555,7 @@ func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin
 	jfItem := &jellyfin.MediaItem{
 		Id:             rec.JellyfinID,
 		Name:           rec.Name,
+		OriginalTitle:  rec.OriginalTitle,
 		Type:           rec.Type,
 		ProductionYear: rec.ProductionYear,
 		DateCreated:    rec.DateCreated,

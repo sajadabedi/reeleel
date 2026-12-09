@@ -191,6 +191,154 @@ func TestManagerExecutesJobSkipsExistingAndHandlesDeletedMedia(t *testing.T) {
 	}
 }
 
+func TestManagerLanguageSelectionAndStrictFailure(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	dubDir := filepath.Join(mediaRoot, "Movies", "Multi (2024)")
+	missDir := filepath.Join(mediaRoot, "Movies", "EnglishOnly (2024)")
+	for _, d := range []string{dubDir, missDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Config{
+		JellyfinURL:           "http://localhost:8096",
+		JellyfinAPIKey:        "key",
+		MediaPath:             mediaRoot,
+		ConfigPath:            configDir,
+		ListenAddr:            ":7890",
+		Concurrency:           1,
+		MaxHeight:             1080,
+		DownloadDelay:         0,
+		TrailerDirName:        "trailers",
+		TrailerFilename:       "Official Trailer.mp4",
+		TrailerLanguages:      []string{"de"},
+		TrailerLanguageStrict: true,
+		CommandTimeout:        time.Minute,
+		ProbeTimeout:          10 * time.Second,
+		TZ:                    "UTC",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"mv-multi": {
+				Id:   "mv-multi",
+				Name: "Multi",
+				Type: "Movie",
+				Path: filepath.Join(dubDir, "Multi (2024).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=MULTIAUDIO1"},
+				},
+			},
+			"mv-en": {
+				Id:   "mv-en",
+				Name: "EnglishOnly",
+				Type: "Movie",
+				Path: filepath.Join(missDir, "EnglishOnly (2024).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=ENGLISHONLY"},
+				},
+			},
+		},
+	}
+
+	var downloadFormatArg string
+	var mu sync.Mutex
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				isProbe := false
+				var outTpl string
+				var formatArg string
+				for i, a := range args {
+					if a == "--dump-single-json" {
+						isProbe = true
+					}
+					if a == "-f" && i+1 < len(args) {
+						formatArg = args[i+1]
+					}
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				target := args[len(args)-1]
+				if isProbe {
+					if strings.Contains(target, "MULTIAUDIO1") {
+						return []byte(`{"id":"MULTIAUDIO1","title":"Multi Official Trailer","duration":120,"formats":[{"height":1080,"vcodec":"avc1","acodec":"none"},{"acodec":"mp4a","language":"en","format_note":"original"},{"acodec":"mp4a","language":"de-DE","format_note":"German"}]}`), nil, nil
+					}
+					return []byte(`{"id":"ENGLISHONLY","title":"EnglishOnly Official Trailer","duration":120,"language":"en","height":1080}`), nil, nil
+				}
+				mu.Lock()
+				downloadFormatArg = formatArg
+				mu.Unlock()
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"120.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac","tags":{"language":"deu"}}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
+		Prober:           candidates.NewProber(runner, "yt-dlp", "", red),
+		DefaultLanguages: cfg.TrailerLanguages,
+		DefaultStrict:    cfg.TrailerLanguageStrict,
+	})
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := NewManager(ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  20 * time.Millisecond,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	jMulti, err := mgr.Enqueue(ctx, EnqueueRequest{ItemID: "mv-multi", ItemName: "Multi", ItemType: "Movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForJobState(t, db, jMulti.ID, database.JobStateCompleted)
+
+	mu.Lock()
+	gotFmt := downloadFormatArg
+	mu.Unlock()
+	if !strings.Contains(gotFmt, "ba[language=de-DE]") || strings.Contains(gotFmt, "/ba)") {
+		t.Fatalf("expected strict German audio selector for multi-audio download, got %q", gotFmt)
+	}
+	dlRec, err := db.GetDownloadedTrailer(ctx, "mv-multi")
+	if err != nil || dlRec.Language != "de-DE" {
+		t.Fatalf("expected downloaded trailer language de-DE, got %+v err=%v", dlRec, err)
+	}
+
+	jFail, err := mgr.Enqueue(ctx, EnqueueRequest{ItemID: "mv-en", ItemName: "EnglishOnly", ItemType: "Movie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jFailFinal := waitForJobState(t, db, jFail.ID, database.JobStateFailed)
+	if jFailFinal.LastErrorClass != string(downloader.ErrorClassPermanent) {
+		t.Fatalf("expected permanent failure on strict language mismatch, got %q (%s)", jFailFinal.LastErrorClass, jFailFinal.LastError)
+	}
+}
+
 func waitForJobState(t *testing.T, db *database.DB, jobID string, want database.JobState) *database.JobRecord {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/language"
 	"github.com/sajadabedi/reeleel/internal/library"
 )
 
@@ -44,6 +46,8 @@ type EnqueueRequest struct {
 	VideoID         string
 	Force           bool
 	MaxHeight       int
+	Languages       []string
+	StrictLanguage  *bool
 	Source          string
 }
 
@@ -233,6 +237,23 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 	}
 	itemDateCreated := jellyfin.NormalizeTimestamp(req.ItemDateCreated)
 
+	var langs []string
+	if len(req.Languages) > 0 {
+		var langErr error
+		langs, langErr = language.NormalizeConfigList(req.Languages)
+		if langErr != nil {
+			return database.JobRecord{}, langErr
+		}
+	} else if len(m.cfg.TrailerLanguages) > 0 {
+		langs = append([]string(nil), m.cfg.TrailerLanguages...)
+	} else {
+		langs = language.DefaultLanguages()
+	}
+	strict := m.cfg.TrailerLanguageStrict
+	if req.StrictLanguage != nil {
+		strict = *req.StrictLanguage
+	}
+
 	rec := database.JobRecord{
 		ID:              newJobID(),
 		JellyfinItemID:  req.ItemID,
@@ -245,6 +266,8 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 		State:           database.JobStateQueued,
 		Force:           req.Force,
 		MaxHeight:       maxHeight,
+		Languages:       langs,
+		StrictLanguage:  strict,
 		MaxAttempts:     m.retry.TransientMaxAttempts,
 		NextAttemptAt:   m.nowFn(),
 		Source:          req.Source,
@@ -364,19 +387,32 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		return
 	}
 
+	jobLangs := job.Languages
+	jobStrict := job.StrictLanguage
+	if len(jobLangs) == 0 {
+		jobLangs = m.cfg.TrailerLanguages
+		jobStrict = m.cfg.TrailerLanguageStrict
+	}
+
 	candidateURL := job.CandidateURL
 	videoID := job.YouTubeVideoID
+	var audioLangs []string
+	var strictAudio bool
+	var downloadedLang string
 	if candidateURL == "" {
 		if m.discoverer == nil {
 			m.handleJobFailure(parentCtx, job, candidates.ErrNoSuitableCandidate, "")
 			return
 		}
-		ranked, discErr := m.discoverer.Discover(jobCtx, jfItem)
+		discRes, discErr := m.discoverer.DiscoverWithOptions(jobCtx, jfItem, candidates.DiscoverOptions{
+			Languages:      jobLangs,
+			StrictLanguage: &jobStrict,
+		})
 		if discErr != nil {
 			m.handleJobFailure(parentCtx, job, discErr, "")
 			return
 		}
-		best, selErr := candidates.SelectBest(ranked)
+		best, selErr := candidates.SelectBest(discRes.Candidates)
 		if selErr != nil {
 			m.handleJobFailure(parentCtx, job, selErr, "")
 			return
@@ -387,6 +423,16 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 			if extracted, ok := candidates.ExtractYouTubeID(candidateURL); ok {
 				videoID = extracted
 			}
+		}
+		audioLangs = append([]string{best.SelectedAudioLanguage, best.MatchedLanguage}, discRes.ResolvedLanguages...)
+		strictAudio = jobStrict && best.MatchedLanguageSource == candidates.LanguageSourceAudioTrack
+		downloadedLang = cmp.Or(best.MatchedLanguage, best.Language, best.TMDBLanguage)
+	} else {
+		if m.discoverer != nil {
+			resolved, _, _ := m.discoverer.ResolveLanguages(jobCtx, jfItem, jobLangs)
+			audioLangs = resolved
+		} else {
+			audioLangs = language.ResolvePreferences(jobLangs, jfItem.PrimaryAudioLanguage())
 		}
 	}
 
@@ -403,17 +449,19 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 	}
 
 	dlReq := downloader.DownloadRequest{
-		JobID:           job.ID,
-		CandidateURL:    candidateURL,
-		MediaRoot:       m.cfg.MediaPath,
-		MediaDir:        mediaDir,
-		TrailerDirName:  m.cfg.TrailerDirName,
-		TrailerFilename: m.cfg.TrailerFilename,
-		MaxHeight:       job.MaxHeight,
-		Force:           job.Force,
-		CookiesFile:     m.cfg.CookiesFile,
-		CommandTimeout:  m.cfg.CommandTimeout,
-		ProbeTimeout:    m.cfg.ProbeTimeout,
+		JobID:               job.ID,
+		CandidateURL:        candidateURL,
+		MediaRoot:           m.cfg.MediaPath,
+		MediaDir:            mediaDir,
+		TrailerDirName:      m.cfg.TrailerDirName,
+		TrailerFilename:     m.cfg.TrailerFilename,
+		MaxHeight:           job.MaxHeight,
+		AudioLanguages:      audioLangs,
+		StrictAudioLanguage: strictAudio,
+		Force:               job.Force,
+		CookiesFile:         m.cfg.CookiesFile,
+		CommandTimeout:      m.cfg.CommandTimeout,
+		ProbeTimeout:        m.cfg.ProbeTimeout,
 	}
 
 	staged, err := m.downloader.Stage(jobCtx, dlReq)
@@ -465,6 +513,7 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		YouTubeVideoID:  videoID,
 		CandidateURL:    candidateURL,
 		FinalMediaPath:  res.FinalPath,
+		Language:        cmp.Or(downloadedLang, res.AudioLanguage),
 		Width:           res.Width,
 		Height:          res.Height,
 		DurationSeconds: res.DurationSeconds,
@@ -505,6 +554,7 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 				rec = database.ItemRecord{
 					JellyfinID:     remoteItem.Id,
 					Name:           remoteItem.Name,
+					OriginalTitle:  remoteItem.OriginalTitle,
 					Type:           remoteItem.Type,
 					ProductionYear: remoteItem.ProductionYear,
 					Path:           remoteItem.Path,
@@ -512,8 +562,10 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 				}
 			} else {
 				rec.Name = remoteItem.Name
+				rec.OriginalTitle = remoteItem.OriginalTitle
 				rec.Path = remoteItem.Path
 				rec.ProviderIds = remoteItem.ProviderIds
+				rec.RemoteTrailers = nil
 			}
 			for _, rt := range remoteItem.RemoteTrailers {
 				rec.RemoteTrailers = append(rec.RemoteTrailers, database.RemoteTrailerRecord{Name: rt.Name, Url: rt.Url})
@@ -627,6 +679,7 @@ func itemRecordToJellyfin(rec database.ItemRecord) jellyfin.MediaItem {
 	out := jellyfin.MediaItem{
 		Id:             rec.JellyfinID,
 		Name:           rec.Name,
+		OriginalTitle:  rec.OriginalTitle,
 		Type:           rec.Type,
 		ProductionYear: rec.ProductionYear,
 		DateCreated:    rec.DateCreated,

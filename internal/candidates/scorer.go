@@ -1,18 +1,33 @@
 package candidates
 
 import (
+	"fmt"
 	"math"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/sajadabedi/reeleel/internal/language"
+)
+
+const (
+	// LanguageSourceNative indicates the trailer itself is in the matched language.
+	LanguageSourceNative = "native"
+	// LanguageSourceAudioTrack indicates a multi-language video contains an audio track in the matched language.
+	LanguageSourceAudioTrack = "audio_track"
 )
 
 // MediaContext identifies the Jellyfin item being matched against trailer candidates.
 type MediaContext struct {
-	ID             string
-	Name           string
-	Type           string
-	ProductionYear int
+	ID                 string
+	Name               string
+	OriginalTitle      string
+	Type               string
+	ProductionYear     int
+	PreferredLanguages []string
+	StrictLanguage     bool
+	UnresolvedOriginal bool
 }
 
 // ScoreReason explains one positive, negative, or rejection rule applied to a candidate.
@@ -24,43 +39,50 @@ type ScoreReason struct {
 
 // ScoreResult is the deterministic output of ScoreCandidate.
 type ScoreResult struct {
-	Score        int           `json:"score"`
-	Rejected     bool          `json:"rejected"`
-	RejectReason string        `json:"reject_reason,omitempty"`
-	Reasons      []ScoreReason `json:"reasons"`
+	Score                 int           `json:"score"`
+	Rejected              bool          `json:"rejected"`
+	RejectReason          string        `json:"reject_reason,omitempty"`
+	Reasons               []ScoreReason `json:"reasons"`
+	MatchedLanguage       string        `json:"matched_language,omitempty"`
+	MatchedLanguageSource string        `json:"matched_language_source,omitempty"`
+	SelectedAudioLanguage string        `json:"selected_audio_language,omitempty"`
 }
 
 // Candidate combines discovery source metadata and yt-dlp probe metadata.
 type Candidate struct {
-	URL            string        `json:"url"`
-	VideoID        string        `json:"video_id,omitempty"`
-	Sources        []string      `json:"sources"`
-	RemoteName     string        `json:"remote_name,omitempty"`
-	TMDBType       string        `json:"tmdb_type,omitempty"`
-	TMDBOfficial   bool          `json:"tmdb_official,omitempty"`
-	TMDBLanguage   string        `json:"tmdb_language,omitempty"`
-	TMDBSize       int           `json:"tmdb_size,omitempty"`
-	Title          string        `json:"title,omitempty"`
-	Channel        string        `json:"channel,omitempty"`
-	Uploader       string        `json:"uploader,omitempty"`
-	Duration       float64       `json:"duration,omitempty"`
-	Thumbnail      string        `json:"thumbnail,omitempty"`
-	Availability   string        `json:"availability,omitempty"`
-	Language       string        `json:"language,omitempty"`
-	IsLive         bool          `json:"is_live,omitempty"`
-	LiveStatus     string        `json:"live_status,omitempty"`
-	Extractor      string        `json:"extractor,omitempty"`
-	MaxHeight      int           `json:"max_height,omitempty"`
-	ProbeError     string        `json:"probe_error,omitempty"`
-	Score          int           `json:"score"`
-	Rejected       bool          `json:"rejected"`
-	RejectReason   string        `json:"reject_reason,omitempty"`
-	Reasons        []ScoreReason `json:"reasons,omitempty"`
-	Selected       bool          `json:"selected"`
+	URL                   string        `json:"url"`
+	VideoID               string        `json:"video_id,omitempty"`
+	Sources               []string      `json:"sources"`
+	RemoteName            string        `json:"remote_name,omitempty"`
+	TMDBType              string        `json:"tmdb_type,omitempty"`
+	TMDBOfficial          bool          `json:"tmdb_official,omitempty"`
+	TMDBLanguage          string        `json:"tmdb_language,omitempty"`
+	TMDBSize              int           `json:"tmdb_size,omitempty"`
+	Title                 string        `json:"title,omitempty"`
+	Channel               string        `json:"channel,omitempty"`
+	Uploader              string        `json:"uploader,omitempty"`
+	Duration              float64       `json:"duration,omitempty"`
+	Thumbnail             string        `json:"thumbnail,omitempty"`
+	Availability          string        `json:"availability,omitempty"`
+	Language              string        `json:"language,omitempty"`
+	AudioLanguages        []string      `json:"audio_languages,omitempty"`
+	MatchedLanguage       string        `json:"matched_language,omitempty"`
+	MatchedLanguageSource string        `json:"matched_language_source,omitempty"`
+	SelectedAudioLanguage string        `json:"selected_audio_language,omitempty"`
+	IsLive                bool          `json:"is_live,omitempty"`
+	LiveStatus            string        `json:"live_status,omitempty"`
+	Extractor             string        `json:"extractor,omitempty"`
+	MaxHeight             int           `json:"max_height,omitempty"`
+	ProbeError            string        `json:"probe_error,omitempty"`
+	Score                 int           `json:"score"`
+	Rejected              bool          `json:"rejected"`
+	RejectReason          string        `json:"reject_reason,omitempty"`
+	Reasons               []ScoreReason `json:"reasons,omitempty"`
+	Selected              bool          `json:"selected"`
 }
 
 var (
-	nonAlnumRegex = regexp.MustCompile(`[^a-z0-9]+`)
+	nonAlnumRegex = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 	spaceRegex    = regexp.MustCompile(`\s+`)
 
 	hardRejectTitleTerms = []struct {
@@ -131,6 +153,60 @@ var (
 		"blender",
 		"blender foundation",
 	}
+
+	officialTrailerPhrases = []string{
+		"official trailer",
+		"official hd trailer",
+		"official theatrical trailer",
+		"official final trailer",
+		"offizieller trailer",
+		"offizieller deutscher trailer",
+		"offizieller hd trailer",
+		"deutscher trailer",
+		"bande annonce officielle",
+		"trailer officiel",
+		"tráiler oficial",
+		"trailer oficial",
+		"trailer ufficiale",
+		"officiële trailer",
+		"officiele trailer",
+		"oficjalny zwiastun",
+		"официальный трейлер",
+		"公式予告",
+		"本予告",
+		"공식 예고편",
+		"메인 예고편",
+		"官方預告",
+		"官方预告",
+		"正式預告",
+		"正式预告",
+		"تریلر رسمی",
+		"تیزر رسمی",
+		"الإعلان الرسمي",
+		"اعلان رسمي",
+		"resmi fragman",
+	}
+
+	localizedTrailerWords = []string{
+		"tráiler",
+		"bande annonce",
+		"zwiastun",
+		"fragman",
+		"voorstukje",
+	}
+
+	localizedTrailerSubstrings = []string{
+		"трейлер",
+		"予告",
+		"예고편",
+		"預告",
+		"预告",
+		"تریلر",
+		"إعلان",
+	}
+
+	nativeTierScores = []int{140, 55, 25, 10}
+	audioTierScores  = []int{105, 40, 15, 6}
 )
 
 // ScoreCandidate computes a deterministic, explainable score and rejection status for c.
@@ -182,15 +258,34 @@ func ScoreCandidate(item MediaContext, c Candidate) ScoreResult {
 	}
 	normTitle := normalizeText(rawTitle)
 	normItemName := normalizeText(item.Name)
-	titleWithoutItem := stripItemTitle(normTitle, normItemName)
+	normOriginalTitle := normalizeText(item.OriginalTitle)
+	titleWithoutItem := stripItemTitles(normTitle, normItemName, normOriginalTitle)
 
 	for _, rule := range hardRejectTitleTerms {
 		if rule.regex.MatchString(titleWithoutItem) {
 			return reject(rule.code, "title matched rejected term ("+rule.code+")")
 		}
 	}
-	if clipRegex.MatchString(titleWithoutItem) && !trailerRegex.MatchString(titleWithoutItem) {
+	if clipRegex.MatchString(titleWithoutItem) && !hasTrailerTitle(titleWithoutItem) {
 		return reject("reject_clip", "title indicates a standalone clip rather than a trailer")
+	}
+
+	prefs := item.PreferredLanguages
+	if len(prefs) == 0 && !item.StrictLanguage && !item.UnresolvedOriginal {
+		prefs = language.DefaultLanguages()
+	}
+	if item.StrictLanguage && len(prefs) == 0 {
+		return reject("language_unresolved", "strict language mode enabled, but target language could not be determined for this item")
+	}
+
+	nativeIdx, nativePref, nativeCand, nativeLevel := language.BestMatch(prefs, c.Language, c.TMDBLanguage)
+	audioIdx, audioPref, audioCand, audioLevel := language.BestMatch(prefs, c.AudioLanguages...)
+
+	if item.StrictLanguage && nativeIdx < 0 && audioIdx < 0 {
+		if knownLangs := collectKnownLanguages(c); len(knownLangs) > 0 {
+			return reject("language_mismatch", fmt.Sprintf("candidate language (%s) does not match required languages (%s)", strings.Join(knownLangs, ","), strings.Join(prefs, ",")))
+		}
+		return reject("language_unknown", fmt.Sprintf("candidate language is unknown in strict mode (required: %s)", strings.Join(prefs, ",")))
 	}
 
 	score := 0
@@ -208,32 +303,52 @@ func ScoreCandidate(item MediaContext, c Candidate) ScoreResult {
 		add("tmdb_type_teaser", -20, "TMDb type is Teaser")
 	}
 
-	lang := strings.ToLower(strings.TrimSpace(c.Language))
-	if lang == "" {
-		lang = strings.ToLower(strings.TrimSpace(c.TMDBLanguage))
-	}
-	if lang != "" {
-		if lang == "en" || strings.HasPrefix(lang, "en-") || strings.HasPrefix(lang, "en_") {
-			add("language_english", 20, "English language ("+lang+")")
-		} else if lang != "und" && lang != "zxx" {
-			add("language_non_english", -15, "non-English language ("+lang+")")
+	var matchedLang, matchedSource, selectedAudioLang string
+	if len(prefs) > 0 {
+		useNative := nativeIdx >= 0 && (audioIdx < 0 || nativeIdx <= audioIdx)
+		useAudio := audioIdx >= 0 && !useNative
+
+		if useNative {
+			delta := nativeTierScores[min(nativeIdx, len(nativeTierScores)-1)] + regionScoreAdjustment(nativePref, nativeLevel)
+			code := "language_preferred"
+			if nativeIdx > 0 {
+				code = "language_fallback"
+			}
+			add(code, delta, fmt.Sprintf("matches preferred language %s (%s)", nativePref, nativeCand))
+			matchedLang = language.NormalizeTag(nativeCand)
+			matchedSource = LanguageSourceNative
+			if audioIdx == nativeIdx && audioCand != "" {
+				selectedAudioLang = language.NormalizeTag(audioCand)
+			} else {
+				selectedAudioLang = language.NormalizeTag(nativePref)
+			}
+		} else if useAudio {
+			delta := audioTierScores[min(audioIdx, len(audioTierScores)-1)] + regionScoreAdjustment(audioPref, audioLevel)
+			code := "audio_language_preferred"
+			if audioIdx > 0 {
+				code = "audio_language_fallback"
+			}
+			add(code, delta, fmt.Sprintf("has audio track matching preferred language %s (%s)", audioPref, audioCand))
+			matchedLang = language.NormalizeTag(audioCand)
+			matchedSource = LanguageSourceAudioTrack
+			selectedAudioLang = matchedLang
+		} else if knownLangs := collectKnownLanguages(c); len(knownLangs) > 0 {
+			add("language_unmatched", -30, fmt.Sprintf("language (%s) does not match preferred languages (%s)", strings.Join(knownLangs, ","), strings.Join(prefs, ",")))
 		}
 	}
 
-	if strings.Contains(normTitle, "official trailer") ||
-		strings.Contains(normTitle, "official hd trailer") ||
-		strings.Contains(normTitle, "official theatrical trailer") ||
-		strings.Contains(normTitle, "official final trailer") {
+	if hasOfficialTrailerTitle(normTitle) {
 		add("title_official_trailer", 35, "title contains official trailer")
-	} else if trailerRegex.MatchString(normTitle) {
+	} else if hasTrailerTitle(normTitle) {
 		add("title_trailer", 15, "title contains trailer")
 	}
 
-	if normItemName != "" && strings.Contains(normTitle, normItemName) {
+	if (normItemName != "" && strings.Contains(normTitle, normItemName)) ||
+		(normOriginalTitle != "" && strings.Contains(normTitle, normOriginalTitle)) {
 		add("title_matches_item", 15, "title contains item name")
 	}
 
-	if teaserRegex.MatchString(titleWithoutItem) && !strings.Contains(titleWithoutItem, "official trailer") {
+	if teaserRegex.MatchString(titleWithoutItem) && !hasOfficialTrailerTitle(titleWithoutItem) {
 		add("teaser_penalty", -20, "title indicates teaser rather than primary trailer")
 	}
 	if tvSpotRegex.MatchString(titleWithoutItem) {
@@ -279,9 +394,12 @@ func ScoreCandidate(item MediaContext, c Candidate) ScoreResult {
 	}
 
 	return ScoreResult{
-		Score:    score,
-		Rejected: false,
-		Reasons:  reasons,
+		Score:                 score,
+		Rejected:              false,
+		Reasons:               reasons,
+		MatchedLanguage:       matchedLang,
+		MatchedLanguageSource: matchedSource,
+		SelectedAudioLanguage: selectedAudioLang,
 	}
 }
 
@@ -294,6 +412,9 @@ func RankCandidates(item MediaContext, list []Candidate) []Candidate {
 		c.Rejected = res.Rejected
 		c.RejectReason = res.RejectReason
 		c.Reasons = res.Reasons
+		c.MatchedLanguage = res.MatchedLanguage
+		c.MatchedLanguageSource = res.MatchedLanguageSource
+		c.SelectedAudioLanguage = res.SelectedAudioLanguage
 		c.Selected = false
 		out[i] = c
 	}
@@ -335,12 +456,79 @@ func normalizeText(s string) string {
 	return strings.TrimSpace(spaceRegex.ReplaceAllString(replaced, " "))
 }
 
-func stripItemTitle(normTitle, normItemName string) string {
-	if normItemName == "" || len(normItemName) < 3 {
-		return normTitle
+func stripItemTitles(normTitle string, itemTitles ...string) string {
+	stripped := normTitle
+	for _, t := range itemTitles {
+		if utf8.RuneCountInString(t) < 3 {
+			continue
+		}
+		stripped = strings.ReplaceAll(stripped, t, " ")
 	}
-	stripped := strings.ReplaceAll(normTitle, normItemName, " ")
 	return strings.TrimSpace(spaceRegex.ReplaceAllString(stripped, " "))
+}
+
+func hasOfficialTrailerTitle(normTitle string) bool {
+	for _, phrase := range officialTrailerPhrases {
+		if strings.Contains(normTitle, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTrailerTitle(normTitle string) bool {
+	if trailerRegex.MatchString(normTitle) {
+		return true
+	}
+	padded := " " + normTitle + " "
+	for _, word := range localizedTrailerWords {
+		if strings.Contains(padded, " "+word+" ") {
+			return true
+		}
+	}
+	for _, sub := range localizedTrailerSubstrings {
+		if strings.Contains(normTitle, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func regionScoreAdjustment(pref string, level language.MatchLevel) int {
+	if language.Region(pref) == "" {
+		return 0
+	}
+	switch level {
+	case language.MatchExact:
+		return 10
+	case language.MatchDifferentRegion:
+		return -10
+	default:
+		return 0
+	}
+}
+
+func collectKnownLanguages(c Candidate) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		formatted := language.NormalizeTag(raw)
+		if formatted == "" {
+			return
+		}
+		key := strings.ToLower(formatted)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, formatted)
+	}
+	add(c.Language)
+	add(c.TMDBLanguage)
+	for _, al := range c.AudioLanguages {
+		add(al)
+	}
+	return out
 }
 
 func isKnownStudioChannel(channel string) bool {

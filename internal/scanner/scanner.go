@@ -291,6 +291,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		rec := database.ItemRecord{
 			JellyfinID:      item.Id,
 			Name:            item.Name,
+			OriginalTitle:   item.OriginalTitle,
 			Type:            item.Type,
 			ProductionYear:  item.ProductionYear,
 			DateCreated:     jellyfin.NormalizeTimestamp(item.DateCreated),
@@ -345,6 +346,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			priority = jobs.PriorityHigh
 		}
 
+		strict := s.cfg.TrailerLanguageStrict
 		_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
 			ItemID:          item.Id,
 			ItemName:        item.Name,
@@ -352,6 +354,8 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			ItemDateCreated: rec.DateCreated,
 			Priority:        priority,
 			MaxHeight:       s.cfg.MaxHeight,
+			Languages:       s.cfg.TrailerLanguages,
+			StrictLanguage:  &strict,
 			Source:          source,
 		})
 		if qErr != nil {

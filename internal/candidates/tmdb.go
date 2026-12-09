@@ -11,18 +11,27 @@ import (
 	"time"
 
 	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/language"
 )
 
 // TMDBVideo represents a video result returned by the TMDb videos API.
 type TMDBVideo struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Key      string `json:"key"`
-	Site     string `json:"site"`
-	Type     string `json:"type"`
-	Official bool   `json:"official"`
-	ISO639_1 string `json:"iso_639_1"`
-	Size     int    `json:"size"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+	Site      string `json:"site"`
+	Type      string `json:"type"`
+	Official  bool   `json:"official"`
+	ISO639_1  string `json:"iso_639_1"`
+	ISO3166_1 string `json:"iso_3166_1"`
+	Size      int    `json:"size"`
+}
+
+// TMDBDetails captures core language and title metadata for a movie or series in TMDb.
+type TMDBDetails struct {
+	OriginalLanguage string `json:"original_language"`
+	OriginalTitle    string `json:"original_title"`
+	OriginalName     string `json:"original_name"`
 }
 
 type tmdbVideosResponse struct {
@@ -60,8 +69,28 @@ func NewTMDBClient(apiKey string, baseURL string, httpClient *http.Client, redac
 	}
 }
 
-// FetchYouTubeVideos queries TMDb for a Movie or Series and returns YouTube video candidates.
-func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID string) ([]TMDBVideo, error) {
+// FetchDetails retrieves core details (such as original_language) for a Movie or Series.
+func (c *TMDBClient) FetchDetails(ctx context.Context, itemType, tmdbID string) (TMDBDetails, error) {
+	if c == nil || c.apiKey == "" {
+		return TMDBDetails{}, nil
+	}
+	tmdbID = strings.TrimSpace(tmdbID)
+	if tmdbID == "" {
+		return TMDBDetails{}, nil
+	}
+
+	path := fmt.Sprintf("/%s/%s", tmdbMediaKind(itemType), url.PathEscape(tmdbID))
+	var details TMDBDetails
+	if err := c.doGet(ctx, path, nil, &details); err != nil {
+		return TMDBDetails{}, err
+	}
+	details.OriginalLanguage = language.NormalizeTag(details.OriginalLanguage)
+	return details, nil
+}
+
+// FetchYouTubeVideos queries TMDb for a Movie or Series and returns YouTube video candidates
+// matching the requested languages (plus English/untagged fallbacks when includeFallback is true).
+func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID string, languages []string, includeFallback bool) ([]TMDBVideo, error) {
 	if c == nil || c.apiKey == "" {
 		return nil, nil
 	}
@@ -70,43 +99,48 @@ func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID st
 		return nil, nil
 	}
 
-	mediaKind := "movie"
-	if strings.EqualFold(strings.TrimSpace(itemType), "Series") {
-		mediaKind = "tv"
+	q := url.Values{}
+	primaryParam := ""
+	includeSet := make(map[string]struct{})
+	var includeList []string
+	addInclude := func(code string) {
+		if code == "" {
+			return
+		}
+		if _, ok := includeSet[code]; ok {
+			return
+		}
+		includeSet[code] = struct{}{}
+		includeList = append(includeList, code)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s/%s/videos", c.baseURL, mediaKind, url.PathEscape(tmdbID))
-	useBearer := strings.Count(c.apiKey, ".") >= 2
-	if !useBearer {
-		endpoint += "?api_key=" + url.QueryEscape(c.apiKey)
+	for _, rawLang := range languages {
+		bcp := language.NormalizeTag(rawLang)
+		if bcp == "" {
+			continue
+		}
+		if primaryParam == "" {
+			primaryParam = bcp
+		}
+		addInclude(language.Primary(bcp))
+	}
+	if primaryParam != "" {
+		q.Set("language", primaryParam)
+	}
+	if len(includeList) > 0 {
+		if includeFallback {
+			addInclude("en")
+		}
+		addInclude("null")
+		q.Set("include_video_language", strings.Join(includeList, ","))
+	} else if includeFallback {
+		q.Set("include_video_language", "en,null")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build tmdb request: %s", c.redactor.Error(err))
-	}
-	req.Header.Set("Accept", "application/json")
-	if useBearer {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("tmdb request: %s", c.redactor.Error(err))
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read tmdb response: %s", c.redactor.Error(err))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("tmdb API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(c.redactor.String(string(body))))
-	}
-
+	path := fmt.Sprintf("/%s/%s/videos", tmdbMediaKind(itemType), url.PathEscape(tmdbID))
 	var parsed tmdbVideosResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode tmdb response: %s", c.redactor.Error(err))
+	if err := c.doGet(ctx, path, q, &parsed); err != nil {
+		return nil, err
 	}
 
 	out := make([]TMDBVideo, 0, len(parsed.Results))
@@ -120,4 +154,54 @@ func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID st
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func (c *TMDBClient) doGet(ctx context.Context, path string, query url.Values, out any) error {
+	if query == nil {
+		query = url.Values{}
+	}
+	useBearer := strings.Count(c.apiKey, ".") >= 2
+	if !useBearer {
+		query.Set("api_key", c.apiKey)
+	}
+
+	endpoint := c.baseURL + path
+	if encoded := query.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("build tmdb request: %s", c.redactor.Error(err))
+	}
+	req.Header.Set("Accept", "application/json")
+	if useBearer {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("tmdb request: %s", c.redactor.Error(err))
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return fmt.Errorf("read tmdb response: %s", c.redactor.Error(err))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("tmdb API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(c.redactor.String(string(body))))
+	}
+
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode tmdb response: %s", c.redactor.Error(err))
+	}
+	return nil
+}
+
+func tmdbMediaKind(itemType string) string {
+	if strings.EqualFold(strings.TrimSpace(itemType), "Series") {
+		return "tv"
+	}
+	return "movie"
 }

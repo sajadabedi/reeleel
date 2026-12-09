@@ -96,6 +96,16 @@ CREATE INDEX IF NOT EXISTS idx_jobs_priority_queue
 	ON jobs(state, priority DESC, item_date_created DESC, next_attempt_at ASC, created_at ASC);
 `,
 	},
+	{
+		version: 3,
+		name:    "trailer_languages",
+		sql: `
+ALTER TABLE items ADD COLUMN original_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN languages_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE jobs ADD COLUMN strict_language INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE downloaded_trailers ADD COLUMN language TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {
