@@ -50,7 +50,7 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my Jellyfin serve
 ### Option 2: One-line installer
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.3.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.4.0/scripts/install.sh | bash
 ```
 
 Checks your system, prompts for your Jellyfin URL, API key, and media folder, and starts Reeleel in the background with safe defaults.
@@ -62,7 +62,7 @@ Create a `docker-compose.yml` with your Jellyfin details and media folder:
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.3.0
+    image: ghcr.io/sajadabedi/reeleel:v0.4.0
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"
