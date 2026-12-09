@@ -33,7 +33,6 @@ Written in Go with embedded SQLite, it uses **very little RAM and CPU**—no sep
 
 - **Low memory footprint:** Runs as a single lightweight Go service with embedded SQLite (capped at `384 MB` RAM, and tiny at idle since download tools only run on demand).
 - **Easy on CPU:** Stream-copies trailers into `.mp4` without transcoding and sleeps between 30-minute scans (or reacts instantly via optional Jellyfin webhook).
-- **Nothing extra to manage:** No separate database server, no Radarr/Sonarr required, and sensible defaults out of the box.
 - **Safe by default:** Baselines your existing library first without mass-downloading old items, skips existing trailers, and leaves your media files untouched.
 - **Jellyfin-native:** Saves trailers into `trailers/Official Trailer.mp4` beside your media and refreshes the item in Jellyfin right away.
 
