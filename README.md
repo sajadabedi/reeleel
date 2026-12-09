@@ -82,6 +82,8 @@ Then run `docker compose up -d`. For Emby, replace `JELLYFIN_URL` and `JELLYFIN_
 > [!TIP]
 > Make sure the container path on the right side of your media volume (`/data` above) matches the folder path your media server sees inside its own container.
 
+Running on Unraid? See the [Unraid notes](docs/REFERENCE.md#unraid) and ready-to-use [Docker template](unraid/reeleel.xml).
+
 ---
 
 ## Getting an API key
