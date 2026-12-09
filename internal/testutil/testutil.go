@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -70,9 +71,19 @@ func NewMockJellyfin(apiKey string, items []jellyfin.MediaItem) *MockJellyfin {
 				})
 				return
 			}
+			filtered := snapshot
+			if rawTypes := strings.TrimSpace(r.URL.Query().Get("IncludeItemTypes")); rawTypes != "" {
+				allowed := strings.Split(strings.ToLower(rawTypes), ",")
+				filtered = nil
+				for _, it := range snapshot {
+					if slices.Contains(allowed, strings.ToLower(strings.TrimSpace(it.Type))) {
+						filtered = append(filtered, it)
+					}
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"Items":            snapshot,
-				"TotalRecordCount": len(snapshot),
+				"Items":            filtered,
+				"TotalRecordCount": len(filtered),
 				"StartIndex":       0,
 			})
 		case strings.HasPrefix(r.URL.Path, "/Items/") && strings.HasSuffix(r.URL.Path, "/Refresh"):

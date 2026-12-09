@@ -130,6 +130,8 @@ Your Content Folder/
     Official Trailer.mp4
 ```
 
+To also download trailers per TV season (`Season 01/trailers/Official Trailer.mp4`, supported natively in Jellyfin Web), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
+
 ---
 
 ## YouTube rate limits & cookies

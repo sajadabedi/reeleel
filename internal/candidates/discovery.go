@@ -90,7 +90,7 @@ func (d *Discoverer) ResolveLanguages(ctx context.Context, item jellyfin.MediaIt
 
 	if language.ContainsOriginal(prefs) {
 		if d.tmdb != nil {
-			if tmdbID := findProviderID(item.ProviderIds, "tmdb"); tmdbID != "" {
+			if tmdbID := item.TMDBID(); tmdbID != "" {
 				if details, err := d.tmdb.FetchDetails(ctx, item.Type, tmdbID); err == nil {
 					if details.OriginalLanguage != "" {
 						originalLang = details.OriginalLanguage
@@ -104,9 +104,15 @@ func (d *Discoverer) ResolveLanguages(ctx context.Context, item jellyfin.MediaIt
 		if originalLang == "" {
 			originalLang = item.PrimaryAudioLanguage()
 		}
-		if originalLang == "" && strings.EqualFold(strings.TrimSpace(item.Type), "Series") && d.seriesLang != nil {
+		itemType := strings.ToLower(strings.TrimSpace(item.Type))
+		if originalLang == "" && d.seriesLang != nil && (itemType == "series" || itemType == "season") {
 			if sLang, err := d.seriesLang.GetSeriesAudioLanguage(ctx, item.Id); err == nil {
 				originalLang = sLang
+			}
+			if originalLang == "" && itemType == "season" && strings.TrimSpace(item.SeriesId) != "" {
+				if sLang, err := d.seriesLang.GetSeriesAudioLanguage(ctx, item.SeriesId); err == nil {
+					originalLang = sLang
+				}
 			}
 		}
 	}
@@ -185,30 +191,47 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 	}
 	hadJellyfin := len(list) > 0
 
-	if d.tmdb != nil {
-		if tmdbID := findProviderID(item.ProviderIds, "tmdb"); tmdbID != "" {
-			videos, err := d.tmdb.FetchYouTubeVideos(ctx, item.Type, tmdbID, resolvedLangs, !strict)
-			if err != nil {
-				if !hadJellyfin {
-					return DiscoveryResult{}, fmt.Errorf("tmdb fallback for %s: %w", item.Id, err)
-				}
-			} else {
-				for _, v := range videos {
-					normURL, vid, normErr := NormalizeCandidateInput(v.Key)
-					if normErr != nil {
-						continue
+	if tmdbID := item.TMDBID(); d.tmdb != nil && tmdbID != "" {
+		var videos []TMDBVideo
+		var err error
+		if strings.EqualFold(strings.TrimSpace(item.Type), "Season") {
+			if item.IndexNumber != nil && *item.IndexNumber > 0 {
+				seasonNum := *item.IndexNumber
+				videos, err = d.tmdb.FetchSeasonYouTubeVideos(ctx, tmdbID, seasonNum, resolvedLangs, !strict)
+				if err == nil && len(videos) == 0 {
+					if seriesVideos, seriesErr := d.tmdb.FetchYouTubeVideos(ctx, "Series", tmdbID, resolvedLangs, !strict); seriesErr == nil {
+						for _, v := range seriesVideos {
+							if mentioned := extractMentionedSeasons(stripSeriesFromRawTitle(v.Name, item.SeriesName, originalTitle)); len(mentioned) == 1 && mentioned[0] == seasonNum {
+								videos = append(videos, v)
+							}
+						}
 					}
-					addOrMerge(Candidate{
-						URL:          normURL,
-						VideoID:      vid,
-						Sources:      []string{"tmdb"},
-						RemoteName:   strings.TrimSpace(v.Name),
-						TMDBType:     strings.TrimSpace(v.Type),
-						TMDBOfficial: v.Official,
-						TMDBLanguage: language.CombineISO(v.ISO639_1, v.ISO3166_1),
-						TMDBSize:     v.Size,
-					})
 				}
+			}
+		} else {
+			videos, err = d.tmdb.FetchYouTubeVideos(ctx, item.Type, tmdbID, resolvedLangs, !strict)
+		}
+
+		if err != nil {
+			if !hadJellyfin {
+				return DiscoveryResult{}, fmt.Errorf("tmdb fallback for %s: %w", item.Id, err)
+			}
+		} else {
+			for _, v := range videos {
+				normURL, vid, normErr := NormalizeCandidateInput(v.Key)
+				if normErr != nil {
+					continue
+				}
+				addOrMerge(Candidate{
+					URL:          normURL,
+					VideoID:      vid,
+					Sources:      []string{"tmdb"},
+					RemoteName:   strings.TrimSpace(v.Name),
+					TMDBType:     strings.TrimSpace(v.Type),
+					TMDBOfficial: v.Official,
+					TMDBLanguage: language.CombineISO(v.ISO639_1, v.ISO3166_1),
+					TMDBSize:     v.Size,
+				})
 			}
 		}
 	}
@@ -258,6 +281,8 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		ID:                 item.Id,
 		Name:               item.Name,
 		OriginalTitle:      originalTitle,
+		SeriesName:         item.SeriesName,
+		SeasonNumber:       item.IndexNumber,
 		Type:               item.Type,
 		ProductionYear:     item.ProductionYear,
 		PreferredLanguages: resolvedLangs,
@@ -280,15 +305,6 @@ func SelectBest(ranked []Candidate) (Candidate, error) {
 		}
 	}
 	return Candidate{}, ErrNoSuitableCandidate
-}
-
-func findProviderID(providers map[string]string, target string) string {
-	for k, v := range providers {
-		if strings.EqualFold(strings.TrimSpace(k), target) {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 func mergeUnique(existing []string, extras ...string) []string {

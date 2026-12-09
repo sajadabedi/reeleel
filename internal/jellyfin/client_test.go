@@ -191,3 +191,46 @@ func TestClientAuthPaginationRefreshAndRedaction(t *testing.T) {
 		t.Fatalf("error leaked secret: %v", err)
 	}
 }
+
+func TestClientIncludeSeasonsAndDisplayName(t *testing.T) {
+	var seenTypes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		incTypes := r.URL.Query().Get("IncludeItemTypes")
+		seenTypes = append(seenTypes, incTypes)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Items": []map[string]any{{
+				"Id": "season-1", "Name": "Season 1", "Type": "Season",
+				"SeriesId": "series-1", "SeriesName": "Severance", "IndexNumber": 1,
+				"Path": "/data/Shows/Severance/Season 01", "LocationType": "FileSystem",
+			}},
+			"TotalRecordCount": 1,
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := NewClient(Options{BaseURL: srv.URL, APIKey: "k"}).ListMediaItems(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	items, err := NewClient(Options{BaseURL: srv.URL, APIKey: "k", IncludeSeasons: true}).ListMediaItems(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seenTypes) != 2 || seenTypes[0] != "Movie,Series" || seenTypes[1] != "Movie,Series,Season" {
+		t.Fatalf("unexpected IncludeItemTypes queries: %v", seenTypes)
+	}
+	s := items[0]
+	if s.IndexNumber == nil || *s.IndexNumber != 1 || s.SeriesId != "series-1" || s.LocationType != "FileSystem" {
+		t.Fatalf("unexpected season fields: %+v", s)
+	}
+	if s.DisplayName() != "Severance - Season 1" {
+		t.Fatalf("DisplayName() = %q", s.DisplayName())
+	}
+	if (MediaItem{Type: "Season", SeriesName: "Severance", Name: "Severance: Season 2"}).DisplayName() != "Severance: Season 2" {
+		t.Fatal("expected DisplayName to avoid duplicating series name")
+	}
+	s.ProviderIds = map[string]string{"Tmdb": "999"}
+	s.SeriesProviderIds = map[string]string{"Tmdb": "95396"}
+	if s.TMDBID() != "95396" {
+		t.Fatalf("expected Season TMDBID to prefer SeriesProviderIds, got %q", s.TMDBID())
+	}
+}

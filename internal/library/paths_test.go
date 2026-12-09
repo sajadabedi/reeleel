@@ -14,13 +14,18 @@ func TestResolveMediaDir(t *testing.T) {
 	movieDir := filepath.Join(mediaRoot, "Movies", "Inception (2010)")
 	movieFile := filepath.Join(movieDir, "Inception (2010).mkv")
 	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	seasonDir := filepath.Join(seriesDir, "Season 01")
+	episodeFile := filepath.Join(seasonDir, "Severance - S01E01.mkv")
 
-	for _, dir := range []string{movieDir, seriesDir, outsideDir} {
+	for _, dir := range []string{movieDir, seasonDir, outsideDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := os.WriteFile(movieFile, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(episodeFile, []byte("episode"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	escapedLink := filepath.Join(mediaRoot, "Movies", "EscapedLink")
@@ -63,6 +68,20 @@ func TestResolveMediaDir(t *testing.T) {
 		want := filepath.Join(resolvedRoot, "Shows", "Severance (2022)")
 		if got != want {
 			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("season path resolves directly and rejects file path", func(t *testing.T) {
+		got, err := ResolveMediaDir(mediaRoot, "Season", seasonDir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join(resolvedRoot, "Shows", "Severance (2022)", "Season 01")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if _, err := ResolveMediaDir(mediaRoot, "Season", episodeFile); !errors.Is(err, ErrMediaDirMissing) {
+			t.Fatalf("expected ErrMediaDirMissing for file path, got %v", err)
 		}
 	})
 

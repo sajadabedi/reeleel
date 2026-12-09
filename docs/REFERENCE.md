@@ -82,6 +82,7 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 | `TRAILER_FILENAME` | `Official Trailer.mp4` | Final trailer filename |
 | `TRAILER_LANGUAGES` | `en` | Ordered comma-separated preferred BCP-47 language tags and/or `original` (e.g., `de,en`, `pt-BR,en`, `original,en`) |
 | `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
+| `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/Official Trailer.mp4`); requires `TMDB_API_KEY` for automatic discovery |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
 | `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
@@ -114,6 +115,17 @@ Reeleel chooses one best trailer per item according to `TRAILER_LANGUAGES` (defa
 - **Per-request API overrides**:
   - `GET /api/v1/items/{itemId}/candidates?languages=de,en&strict_language=true`
   - `POST /api/v1/items/{itemId}/download` with `{"languages":["de","en"],"strict_language":true}`
+
+---
+
+## Per-Season Trailers
+
+Set `SEASON_TRAILERS=true` alongside `TMDB_API_KEY` to download and organize trailers per TV season:
+
+- **Storage & Jellyfin Web support**: Each season trailer is saved inside the season's folder at `<SeriesDir>/Season XX/trailers/Official Trailer.mp4`, which Jellyfin indexes natively so the **Trailer** button appears on each Season page in Jellyfin Web.
+- **TMDb discovery**: Jellyfin's TMDb plugin does not populate `RemoteTrailers` on `Season` items, so Reeleel inherits the parent series's TMDb ID and queries `/tv/{series_id}/season/{season_number}/videos` (falling back to season-named videos on `/tv/{series_id}/videos` when season-level videos are absent).
+- **Requirements & exclusions**: Only seasons backed by a real folder on disk (`LocationType != Virtual`) with a positive season number are auto-scanned; virtual seasons and `Season 0` (`Specials`) are skipped automatically.
+- **Safe `AUTO_DOWNLOAD_MODE=new` rollout**: Enabling `SEASON_TRAILERS=true` on an existing `new`-mode library records a separate `season_baseline_completed` checkpoint on the first scan so old seasons are inventoried without flooding YouTube. Use `reeleel scan --all` (or `AUTO_DOWNLOAD_MODE=all`) to backfill missing seasons.
 
 ---
 

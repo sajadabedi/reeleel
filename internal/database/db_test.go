@@ -189,3 +189,67 @@ func TestClaimNextReadyJobPrioritizesLatestAndHighPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestSeasonItemsPersistenceFilteringAndStats(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "seasons.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	intPtr := func(v int) *int { return &v }
+
+	items := []ItemRecord{
+		{JellyfinID: "series-1", Name: "Severance", Type: "Series", Path: "/data/Shows/Severance", MediaDir: "/data/Shows/Severance", HasLocalTrailer: true},
+		{JellyfinID: "season-0", Name: "Specials", Type: "Season", Path: "/data/Shows/Severance/Season 00", MediaDir: "/data/Shows/Severance/Season 00", SeriesID: "series-1", SeriesName: "Severance", SeasonNumber: intPtr(0)},
+		{JellyfinID: "season-1", Name: "Season 1", Type: "Season", Path: "/data/Shows/Severance/Season 01", MediaDir: "/data/Shows/Severance/Season 01", SeriesID: "series-1", SeriesName: "Severance", SeasonNumber: intPtr(1)},
+		{JellyfinID: "season-2", Name: "Season 2", Type: "Season", Path: "/data/Shows/Severance/Season 02", MediaDir: "/data/Shows/Severance/Season 02", SeriesID: "series-1", SeriesName: "Severance", HasLocalTrailer: true},
+	}
+
+	for _, it := range items {
+		if err := db.UpsertItem(ctx, it); err != nil {
+			t.Fatalf("UpsertItem(%s) failed: %v", it.JellyfinID, err)
+		}
+	}
+
+	gotS0, err := db.GetItem(ctx, "season-0")
+	if err != nil {
+		t.Fatalf("GetItem(season-0) failed: %v", err)
+	}
+	if gotS0.SeasonNumber == nil || *gotS0.SeasonNumber != 0 || gotS0.SeriesID != "series-1" || gotS0.SeriesName != "Severance" {
+		t.Fatalf("unexpected season-0 record: %+v", gotS0)
+	}
+
+	gotS2, err := db.GetItem(ctx, "season-2")
+	if err != nil {
+		t.Fatalf("GetItem(season-2) failed: %v", err)
+	}
+	if gotS2.SeasonNumber != nil {
+		t.Fatalf("expected nil SeasonNumber for season-2, got %d", *gotS2.SeasonNumber)
+	}
+
+	seasonList, err := db.ListItems(ctx, ItemFilter{Type: "Season"})
+	if err != nil {
+		t.Fatalf("ListItems(type=Season) failed: %v", err)
+	}
+	if len(seasonList) != 3 {
+		t.Fatalf("expected 3 Season items, got %d", len(seasonList))
+	}
+
+	bySeriesQuery, err := db.ListItems(ctx, ItemFilter{Query: "severance"})
+	if err != nil {
+		t.Fatalf("ListItems(q=severance) failed: %v", err)
+	}
+	if len(bySeriesQuery) != 4 {
+		t.Fatalf("expected Series + 3 Seasons matching series_name query, got %d", len(bySeriesQuery))
+	}
+
+	stats, err := db.GetItemStats(ctx)
+	if err != nil {
+		t.Fatalf("GetItemStats failed: %v", err)
+	}
+	if stats.Total != 4 || stats.Series != 1 || stats.Seasons != 3 || stats.WithTrailer != 2 || stats.Missing != 2 {
+		t.Fatalf("unexpected ItemStats: %+v", stats)
+	}
+}

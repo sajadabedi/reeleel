@@ -75,7 +75,7 @@ paths:
           $ref: "#/components/responses/BadGateway"
   /api/v1/items:
     get:
-      summary: List inventoried Jellyfin movies and series
+      summary: List inventoried Jellyfin movies, series, and seasons
       parameters:
         - name: missing
           in: query
@@ -85,7 +85,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [Movie, Series]
+            enum: [Movie, Series, Season]
         - name: q
           in: query
           schema:
@@ -493,6 +493,12 @@ components:
           type: string
         media_dir:
           type: string
+        series_id:
+          type: string
+        series_name:
+          type: string
+        season_number:
+          type: integer
         has_local_trailer:
           type: boolean
         local_trailers:
@@ -564,6 +570,10 @@ components:
           type: string
         item_name:
           type: string
+        series_name:
+          type: string
+        season_number:
+          type: integer
         original_language:
           type: string
         resolved_languages:

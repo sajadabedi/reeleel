@@ -150,6 +150,8 @@ func normalizeItemType(itemType string) (string, error) {
 		return "Movie", nil
 	case "series":
 		return "Series", nil
+	case "season":
+		return "Season", nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedItemType, itemType)
 	}

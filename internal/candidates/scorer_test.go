@@ -1,6 +1,9 @@
 package candidates
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestScoreAndRankCandidates(t *testing.T) {
 	item := MediaContext{ID: "mv1", Name: "Dune", Type: "Movie", ProductionYear: 2021}
@@ -331,6 +334,98 @@ func TestLanguagePreferencesAndAudioTracks(t *testing.T) {
 					t.Fatalf("expected title_matches_item in reasons, got %+v", res.Reasons)
 				}
 			})
+		}
+	})
+}
+
+func TestSeasonScoringAndExtraction(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	t.Run("extractMentionedSeasons formats and episode-code exclusion", func(t *testing.T) {
+		cases := []struct {
+			title string
+			want  []int
+		}{
+			{"Severance Season 2 Official Trailer", []int{2}},
+			{"Dark Staffel 3 Offizieller Trailer", []int{3}},
+			{"Мажор Сезон 3 Трейлер", []int{3}},
+			{"Severance - S02 Official Trailer", []int{2}},
+			{"Severance 2nd Season Trailer", []int{2}},
+			{"進撃の巨人 第2期 予告", []int{2}},
+			{"오징어 게임 시즌2 공식 예고편", []int{2}},
+			{"Severance S02E01 Sneak Peek", nil},
+			{"Severance Season 1 & Season 2 Recap", []int{1, 2}},
+			{"Severance Official Trailer", nil},
+		}
+		for _, tc := range cases {
+			got := extractMentionedSeasons(tc.title)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("extractMentionedSeasons(%q) = %v, want %v", tc.title, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("season scoring rewards matching season and penalizes wrong season", func(t *testing.T) {
+		item := MediaContext{
+			ID:           "season-2",
+			Name:         "Season 2",
+			SeriesName:   "Severance",
+			SeasonNumber: intPtr(2),
+			Type:         "Season",
+		}
+
+		s2 := Candidate{
+			VideoID:      "S2_OFFICIAL1",
+			URL:          "https://www.youtube.com/watch?v=S2_OFFICIAL1",
+			Title:        "Severance — Season 2 Official Trailer | Apple TV+",
+			TMDBOfficial: true,
+			TMDBType:     "Trailer",
+			Channel:      "Apple TV",
+			Duration:     140,
+			Language:     "en",
+			MaxHeight:    1080,
+		}
+		s1 := Candidate{
+			VideoID:      "S1_OFFICIAL1",
+			URL:          "https://www.youtube.com/watch?v=S1_OFFICIAL1",
+			Title:        "Severance — Season 1 Official Trailer | Apple TV+",
+			TMDBOfficial: true,
+			TMDBType:     "Trailer",
+			Channel:      "Apple TV",
+			Duration:     140,
+			Language:     "en",
+			MaxHeight:    1080,
+		}
+		generic := Candidate{
+			VideoID:      "SERIES_TRAIL",
+			URL:          "https://www.youtube.com/watch?v=SERIES_TRAIL",
+			Title:        "Severance Official Trailer",
+			TMDBOfficial: true,
+			TMDBType:     "Trailer",
+			Channel:      "Apple TV",
+			Duration:     140,
+			Language:     "en",
+			MaxHeight:    1080,
+		}
+
+		ranked := RankCandidates(item, []Candidate{s1, generic, s2})
+		if ranked[0].VideoID != "S2_OFFICIAL1" || ranked[1].VideoID != "SERIES_TRAIL" || ranked[2].VideoID != "S1_OFFICIAL1" {
+			t.Fatalf("unexpected season ranking order: %s > %s > %s", ranked[0].VideoID, ranked[1].VideoID, ranked[2].VideoID)
+		}
+
+		hasReason := func(c Candidate, code string) bool {
+			for _, r := range c.Reasons {
+				if r.Code == code {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasReason(ranked[0], "title_matches_item") || !hasReason(ranked[0], "title_matches_season") {
+			t.Fatalf("expected title_matches_item and title_matches_season on S2 winner, got %+v", ranked[0].Reasons)
+		}
+		if !hasReason(ranked[2], "wrong_season_penalty") {
+			t.Fatalf("expected wrong_season_penalty on S1 candidate, got %+v", ranked[2].Reasons)
 		}
 	})
 }

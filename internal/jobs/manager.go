@@ -558,12 +558,18 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 					Type:           remoteItem.Type,
 					ProductionYear: remoteItem.ProductionYear,
 					Path:           remoteItem.Path,
+					SeriesID:       remoteItem.SeriesId,
+					SeriesName:     remoteItem.SeriesName,
+					SeasonNumber:   remoteItem.IndexNumber,
 					ProviderIds:    remoteItem.ProviderIds,
 				}
 			} else {
 				rec.Name = remoteItem.Name
 				rec.OriginalTitle = remoteItem.OriginalTitle
 				rec.Path = remoteItem.Path
+				rec.SeriesID = remoteItem.SeriesId
+				rec.SeriesName = remoteItem.SeriesName
+				rec.SeasonNumber = remoteItem.IndexNumber
 				rec.ProviderIds = remoteItem.ProviderIds
 				rec.RemoteTrailers = nil
 			}
@@ -575,6 +581,19 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 		}
 	} else if !haveDB {
 		return database.ItemRecord{}, jellyfin.MediaItem{}, "", database.ErrNotFound
+	}
+
+	if strings.EqualFold(strings.TrimSpace(jfItem.Type), "Season") && strings.TrimSpace(jfItem.SeriesId) != "" {
+		if m.jf != nil {
+			if parent, jfErr := m.jf.GetItem(ctx, jfItem.SeriesId); jfErr == nil && parent != nil {
+				jfItem.ApplyParentSeries(parent.Name, parent.OriginalTitle, parent.ProviderIds)
+			}
+		}
+		if len(jfItem.SeriesProviderIds) == 0 || strings.TrimSpace(jfItem.SeriesName) == "" {
+			if dbParent, dbErr := m.db.GetItem(ctx, jfItem.SeriesId); dbErr == nil && dbParent != nil {
+				jfItem.ApplyParentSeries(dbParent.Name, dbParent.OriginalTitle, dbParent.ProviderIds)
+			}
+		}
 	}
 
 	mediaDir, err := library.ResolveMediaDir(m.cfg.MediaPath, rec.Type, rec.Path)
@@ -684,6 +703,9 @@ func itemRecordToJellyfin(rec database.ItemRecord) jellyfin.MediaItem {
 		ProductionYear: rec.ProductionYear,
 		DateCreated:    rec.DateCreated,
 		Path:           rec.Path,
+		SeriesId:       rec.SeriesID,
+		SeriesName:     rec.SeriesName,
+		IndexNumber:    rec.SeasonNumber,
 		ProviderIds:    rec.ProviderIds,
 	}
 	for _, rt := range rec.RemoteTrailers {

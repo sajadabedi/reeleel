@@ -3,6 +3,7 @@ package candidates
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,15 @@ import (
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/language"
 )
+
+type tmdbHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *tmdbHTTPError) Error() string {
+	return fmt.Sprintf("tmdb API returned HTTP %d: %s", e.StatusCode, e.Message)
+}
 
 // TMDBVideo represents a video result returned by the TMDb videos API.
 type TMDBVideo struct {
@@ -91,14 +101,39 @@ func (c *TMDBClient) FetchDetails(ctx context.Context, itemType, tmdbID string) 
 // FetchYouTubeVideos queries TMDb for a Movie or Series and returns YouTube video candidates
 // matching the requested languages (plus English/untagged fallbacks when includeFallback is true).
 func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID string, languages []string, includeFallback bool) ([]TMDBVideo, error) {
-	if c == nil || c.apiKey == "" {
-		return nil, nil
-	}
 	tmdbID = strings.TrimSpace(tmdbID)
 	if tmdbID == "" {
 		return nil, nil
 	}
 
+	path := fmt.Sprintf("/%s/%s/videos", tmdbMediaKind(itemType), url.PathEscape(tmdbID))
+	return c.fetchYouTubeVideosAtPath(ctx, path, languages, includeFallback)
+}
+
+// FetchSeasonYouTubeVideos queries TMDb for a specific TV season's YouTube videos,
+// treating HTTP 404 (no season-level videos on TMDb) as an empty slice.
+func (c *TMDBClient) FetchSeasonYouTubeVideos(ctx context.Context, seriesTMDBID string, seasonNumber int, languages []string, includeFallback bool) ([]TMDBVideo, error) {
+	seriesTMDBID = strings.TrimSpace(seriesTMDBID)
+	if seriesTMDBID == "" || seasonNumber < 0 {
+		return nil, nil
+	}
+
+	path := fmt.Sprintf("/tv/%s/season/%d/videos", url.PathEscape(seriesTMDBID), seasonNumber)
+	videos, err := c.fetchYouTubeVideosAtPath(ctx, path, languages, includeFallback)
+	if err != nil {
+		var httpErr *tmdbHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return videos, nil
+}
+
+func (c *TMDBClient) fetchYouTubeVideosAtPath(ctx context.Context, path string, languages []string, includeFallback bool) ([]TMDBVideo, error) {
+	if c == nil || c.apiKey == "" {
+		return nil, nil
+	}
 	q := url.Values{}
 	primaryParam := ""
 	includeSet := make(map[string]struct{})
@@ -137,7 +172,6 @@ func (c *TMDBClient) FetchYouTubeVideos(ctx context.Context, itemType, tmdbID st
 		q.Set("include_video_language", "en,null")
 	}
 
-	path := fmt.Sprintf("/%s/%s/videos", tmdbMediaKind(itemType), url.PathEscape(tmdbID))
 	var parsed tmdbVideosResponse
 	if err := c.doGet(ctx, path, q, &parsed); err != nil {
 		return nil, err
@@ -190,7 +224,10 @@ func (c *TMDBClient) doGet(ctx context.Context, path string, query url.Values, o
 		return fmt.Errorf("read tmdb response: %s", c.redactor.Error(err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("tmdb API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(c.redactor.String(string(body))))
+		return &tmdbHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    strings.TrimSpace(c.redactor.String(string(body))),
+		}
 	}
 
 	if err := json.Unmarshal(body, out); err != nil {
@@ -200,7 +237,8 @@ func (c *TMDBClient) doGet(ctx context.Context, path string, query url.Values, o
 }
 
 func tmdbMediaKind(itemType string) string {
-	if strings.EqualFold(strings.TrimSpace(itemType), "Series") {
+	t := strings.ToLower(strings.TrimSpace(itemType))
+	if t == "series" || t == "season" {
 		return "tv"
 	}
 	return "movie"

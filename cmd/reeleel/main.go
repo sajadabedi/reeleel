@@ -182,13 +182,14 @@ func runServer() error {
 	}()
 
 	jfClient := jellyfin.NewClient(jellyfin.Options{
-		BaseURL:    cfg.JellyfinURL,
-		APIKey:     cfg.JellyfinAPIKey,
-		ClientName: cfg.JellyfinClientName,
-		DeviceName: cfg.JellyfinDeviceName,
-		DeviceID:   cfg.JellyfinDeviceID,
-		Version:    cfg.Version,
-		Redactor:   redactor,
+		BaseURL:        cfg.JellyfinURL,
+		APIKey:         cfg.JellyfinAPIKey,
+		ClientName:     cfg.JellyfinClientName,
+		DeviceName:     cfg.JellyfinDeviceName,
+		DeviceID:       cfg.JellyfinDeviceID,
+		Version:        cfg.Version,
+		Redactor:       redactor,
+		IncludeSeasons: cfg.SeasonTrailers,
 	})
 
 	runner := downloader.ExecRunner{}
@@ -242,7 +243,11 @@ func runServer() error {
 			"concurrency", cfg.Concurrency,
 			"trailer_languages", cfg.TrailerLanguages,
 			"trailer_language_strict", cfg.TrailerLanguageStrict,
+			"season_trailers", cfg.SeasonTrailers,
 		)
+		if cfg.SeasonTrailers && cfg.TMDBAPIKey == "" {
+			logger.Warn("SEASON_TRAILERS is enabled without TMDB_API_KEY; Jellyfin usually does not provide RemoteTrailers for seasons so automatic season discovery requires TMDB_API_KEY")
+		}
 		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 			return

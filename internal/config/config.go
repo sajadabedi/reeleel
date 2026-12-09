@@ -38,6 +38,7 @@ type Config struct {
 	TrailerFilename       string
 	TrailerLanguages      []string
 	TrailerLanguageStrict bool
+	SeasonTrailers        bool
 	CookiesFile           string
 	CommandTimeout        time.Duration
 	ProbeTimeout          time.Duration
@@ -71,6 +72,7 @@ type RedactedSummary struct {
 	TrailerFilename       string   `json:"trailer_filename"`
 	TrailerLanguages      []string `json:"trailer_languages"`
 	TrailerLanguageStrict bool     `json:"trailer_language_strict"`
+	SeasonTrailers        bool     `json:"season_trailers"`
 	CookiesFile           string   `json:"cookies_file"`
 	CookiesPresent        bool     `json:"cookies_present"`
 	CommandTimeout        string   `json:"command_timeout"`
@@ -111,6 +113,7 @@ func (c Config) Summary() RedactedSummary {
 		TrailerFilename:       c.TrailerFilename,
 		TrailerLanguages:      langs,
 		TrailerLanguageStrict: c.TrailerLanguageStrict,
+		SeasonTrailers:        c.SeasonTrailers,
 		CookiesFile:           c.CookiesFile,
 		CookiesPresent:        cookiesPresent,
 		CommandTimeout:        c.CommandTimeout.String(),
@@ -217,6 +220,13 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 			return Config{}, strictErr
 		}
 		cfg.TrailerLanguageStrict = strict
+	}
+	if rawSeasons := strings.TrimSpace(getenv("SEASON_TRAILERS")); rawSeasons != "" {
+		seasonTrailers, seasonErr := parseBool(rawSeasons, "SEASON_TRAILERS")
+		if seasonErr != nil {
+			return Config{}, seasonErr
+		}
+		cfg.SeasonTrailers = seasonTrailers
 	}
 
 	if err := cfg.Validate(); err != nil {

@@ -329,3 +329,169 @@ func TestDiscoverLocalizedAndOriginalLanguages(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverSeasonTrailersAndFallback(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	var seenPaths []string
+
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/3/tv/95396":
+			_ = json.NewEncoder(w).Encode(TMDBDetails{
+				OriginalLanguage: "en",
+				OriginalName:     "Severance",
+			})
+		case "/3/tv/95396/season/1/videos":
+			_ = json.NewEncoder(w).Encode(tmdbVideosResponse{
+				Results: []TMDBVideo{
+					{Name: "Season 1 Official Trailer", Key: "S1TR0000001", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "en", Size: 1080},
+				},
+			})
+		case "/3/tv/95396/season/2/videos":
+			// Simulate TMDb returning 404 or empty for season 2 videos so series-level fallback kicks in.
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"status_message":"not found"}`))
+		case "/3/tv/95396/videos":
+			_ = json.NewEncoder(w).Encode(tmdbVideosResponse{
+				Results: []TMDBVideo{
+					{Name: "Severance Official Trailer", Key: "GEN00000001", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "en", Size: 1080},
+					{Name: "Severance — Season 1 Official Trailer", Key: "S1DUP000001", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "en", Size: 1080},
+					{Name: "Severance — Season 2 Official Trailer", Key: "S2FALLBACK1", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "en", Size: 1080},
+				},
+			})
+		case "/3/tv/77777":
+			_ = json.NewEncoder(w).Encode(TMDBDetails{
+				OriginalLanguage: "ja",
+				OriginalName:     "進撃の巨人",
+			})
+		case "/3/tv/77777/season/2/videos":
+			_ = json.NewEncoder(w).Encode(tmdbVideosResponse{
+				Results: []TMDBVideo{
+					{Name: "進撃の巨人 第2期 公式予告", Key: "JP_S2_00001", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "ja", Size: 1080},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tmdbSrv.Close()
+
+	runner := fakeProbeRunner{
+		responses: map[string]struct {
+			stdout string
+			stderr string
+			err    error
+		}{
+			"https://www.youtube.com/watch?v=S1TR0000001": {
+				stdout: `{"id":"S1TR0000001","title":"Severance — Season 1 Official Trailer","channel":"Apple TV","duration":145,"language":"en","height":1080}`,
+			},
+			"https://www.youtube.com/watch?v=S2FALLBACK1": {
+				stdout: `{"id":"S2FALLBACK1","title":"Severance — Season 2 Official Trailer","channel":"Apple TV","duration":150,"language":"en","height":1080}`,
+			},
+			"https://www.youtube.com/watch?v=JP_S2_00001": {
+				stdout: `{"id":"JP_S2_00001","title":"進撃の巨人 第2期 公式予告","channel":"PONY CANYON","duration":130,"language":"ja","height":1080}`,
+			},
+		},
+	}
+
+	prober := NewProber(runner, "yt-dlp", "", config.NewRedactor())
+	tmdb := NewTMDBClient("test-key", tmdbSrv.URL+"/3", nil, config.NewRedactor("test-key"))
+
+	t.Run("discovers season trailer via season endpoint ignoring season ProviderIds", func(t *testing.T) {
+		seenPaths = nil
+		disc := NewDiscovererWithOptions(DiscovererOptions{
+			Prober: prober,
+			TMDB:   tmdb,
+		})
+
+		season1 := jellyfin.MediaItem{
+			Id:                "season-sev-1",
+			Name:              "Season 1",
+			Type:              "Season",
+			SeriesId:          "series-sev",
+			SeriesName:        "Severance",
+			IndexNumber:       intPtr(1),
+			SeriesProviderIds: map[string]string{"Tmdb": "95396"},
+			// Ensure season's own ProviderIds (if ever present) are never used instead of SeriesProviderIds.
+			ProviderIds: map[string]string{"Tmdb": "9999999"},
+		}
+		res, err := disc.DiscoverWithOptions(context.Background(), season1, DiscoverOptions{})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions(season 1) failed: %v", err)
+		}
+		best, err := SelectBest(res.Candidates)
+		if err != nil || best.VideoID != "S1TR0000001" {
+			t.Fatalf("expected S1TR0000001, got best=%+v err=%v", best, err)
+		}
+		if len(seenPaths) != 1 || seenPaths[0] != "/3/tv/95396/season/1/videos" {
+			t.Fatalf("expected query to /3/tv/95396/season/1/videos, got %v", seenPaths)
+		}
+	})
+
+	t.Run("handles TMDb 404 on season videos by falling back to season-filtered series videos", func(t *testing.T) {
+		seenPaths = nil
+		disc := NewDiscovererWithOptions(DiscovererOptions{
+			Prober: prober,
+			TMDB:   tmdb,
+		})
+
+		season2 := jellyfin.MediaItem{
+			Id:                "season-sev-2",
+			Name:              "Season 2",
+			Type:              "Season",
+			SeriesId:          "series-sev",
+			SeriesName:        "Severance",
+			IndexNumber:       intPtr(2),
+			SeriesProviderIds: map[string]string{"Tmdb": "95396"},
+		}
+		res, err := disc.DiscoverWithOptions(context.Background(), season2, DiscoverOptions{})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions(season 2) failed: %v", err)
+		}
+		if len(res.Candidates) != 1 || res.Candidates[0].VideoID != "S2FALLBACK1" || !res.Candidates[0].Selected {
+			t.Fatalf("expected only S2FALLBACK1 after strict filtering, got %+v", res.Candidates)
+		}
+		if !reflect.DeepEqual(seenPaths, []string{"/3/tv/95396/season/2/videos", "/3/tv/95396/videos"}) {
+			t.Fatalf("unexpected TMDb paths queried: %v", seenPaths)
+		}
+	})
+
+	t.Run("resolves original language for seasons via TMDb and episode fallback", func(t *testing.T) {
+		discTMDB := NewDiscovererWithOptions(DiscovererOptions{
+			Prober:           prober,
+			TMDB:             tmdb,
+			DefaultLanguages: []string{"original", "en"},
+		})
+		res, err := discTMDB.DiscoverWithOptions(context.Background(), jellyfin.MediaItem{
+			Id:                "aot-s2",
+			Name:              "Season 2",
+			Type:              "Season",
+			SeriesId:          "aot-series",
+			SeriesName:        "Attack on Titan",
+			IndexNumber:       intPtr(2),
+			SeriesProviderIds: map[string]string{"Tmdb": "77777"},
+		}, DiscoverOptions{})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions(aot-s2) failed: %v", err)
+		}
+		if res.OriginalLanguage != "ja" || !reflect.DeepEqual(res.ResolvedLanguages, []string{"ja", "en"}) {
+			t.Fatalf("unexpected resolved languages for season: orig=%q resolved=%v", res.OriginalLanguage, res.ResolvedLanguages)
+		}
+
+		discNoTMDB := NewDiscovererWithOptions(DiscovererOptions{
+			Prober:           prober,
+			SeriesLanguage:   stubSeriesLangResolver{langs: map[string]string{"series-ko": "ko"}},
+			DefaultLanguages: []string{"original", "en"},
+		})
+		resolved, origLang, _ := discNoTMDB.ResolveLanguages(context.Background(), jellyfin.MediaItem{
+			Id:          "season-ko-1",
+			Type:        "Season",
+			SeriesId:    "series-ko",
+			IndexNumber: intPtr(1),
+		}, nil)
+		if origLang != "ko" || !reflect.DeepEqual(resolved, []string{"ko", "en"}) {
+			t.Fatalf("expected ko fallback from parent series, got orig=%q resolved=%v", origLang, resolved)
+		}
+	})
+}
