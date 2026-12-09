@@ -234,3 +234,106 @@ func TestClientIncludeSeasonsAndDisplayName(t *testing.T) {
 		t.Fatalf("expected Season TMDBID to prefer SeriesProviderIds, got %q", s.TMDBID())
 	}
 }
+
+func TestEmbyClientURLNormalizationAndRequests(t *testing.T) {
+	urlCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "http://emby", want: "http://emby/emby"},
+		{raw: "https://emby/", want: "https://emby/emby"},
+		{raw: "http://emby:8096/Emby/", want: "http://emby:8096/Emby"},
+		{raw: "http://emby:8096/myemby", want: "http://emby:8096/myemby/emby"},
+		{raw: "http://emby:8096/media/emby/", want: "http://emby:8096/media/emby"},
+	}
+	for _, tc := range urlCases {
+		client := NewClient(Options{BaseURL: tc.raw, APIKey: "k", Emby: true})
+		if client.baseURL != tc.want {
+			t.Errorf("BaseURL %q normalized to %q, want %q", tc.raw, client.baseURL, tc.want)
+		}
+	}
+
+	const apiKey = "emby-test-token"
+	var seenRefresh bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Emby-Token") != apiKey || r.Header.Get("Authorization") != "" || r.URL.Query().Has("api_key") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized token=" + apiKey))
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/media/emby/System/Info":
+			_, _ = w.Write([]byte(`{"ServerName":"Emby","Version":"4.10.3","Id":"emby-1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/media/emby/Items" && r.URL.Query().Get("ParentId") == "series-1":
+			_ = json.NewEncoder(w).Encode(itemsResponse{
+				Items: []MediaItem{{
+					Id:   "ep-1",
+					Type: "Episode",
+					MediaSources: []MediaSource{{
+						MediaStreams: []MediaStream{{Type: "Audio", Language: "jpn", IsDefault: true}},
+					}},
+				}},
+				TotalRecordCount: 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/media/emby/Items" && r.URL.Query().Get("Ids") == "item-1":
+			_ = json.NewEncoder(w).Encode(itemsResponse{
+				Items:            []MediaItem{{Id: "item-1", Name: "Dune", Type: "Movie", Path: "/data/Movies/Dune (2021)/Dune (2021).mkv"}},
+				TotalRecordCount: 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/media/emby/Items":
+			_ = json.NewEncoder(w).Encode(itemsResponse{
+				Items:            []MediaItem{{Id: "item-1", Name: "Dune", Type: "Movie", Path: "/data/Movies/Dune (2021)/Dune (2021).mkv"}},
+				TotalRecordCount: 1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/media/emby/Items/item-1/Refresh":
+			seenRefresh = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	for _, basePath := range []string{"/media", "/media/emby/"} {
+		seenRefresh = false
+		client := NewClient(Options{
+			BaseURL:  srv.URL + basePath,
+			APIKey:   apiKey,
+			Emby:     true,
+			Redactor: config.NewRedactor(apiKey),
+		})
+		if _, err := client.GetSystemInfo(ctx); err != nil {
+			t.Errorf("base path %q GetSystemInfo: %v", basePath, err)
+		}
+		if items, err := client.ListMediaItems(ctx); err != nil || len(items) != 1 {
+			t.Errorf("base path %q ListMediaItems: items=%d err=%v", basePath, len(items), err)
+		}
+		if item, err := client.GetItem(ctx, "item-1"); err != nil || item.Name != "Dune" {
+			t.Errorf("base path %q GetItem: item=%+v err=%v", basePath, item, err)
+		}
+		if lang, err := client.GetSeriesAudioLanguage(ctx, "series-1"); err != nil || lang != "ja" {
+			t.Errorf("base path %q GetSeriesAudioLanguage: lang=%q err=%v", basePath, lang, err)
+		}
+		if err := client.RefreshItem(ctx, "item-1"); err != nil || !seenRefresh {
+			t.Errorf("base path %q RefreshItem: seen=%v err=%v", basePath, seenRefresh, err)
+		}
+	}
+
+	badClient := NewClient(Options{
+		BaseURL:  srv.URL + "/media",
+		APIKey:   "wrong-token",
+		Emby:     true,
+		Redactor: config.NewRedactor(apiKey),
+	})
+	_, err := badClient.GetSystemInfo(ctx)
+	if err == nil {
+		t.Fatal("expected error with invalid Emby token")
+	}
+	if !strings.HasPrefix(err.Error(), "emby ") || strings.Contains(err.Error(), "jellyfin") {
+		t.Fatalf("expected emby error prefix without jellyfin, got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("Emby error leaked secret: %q", err.Error())
+	}
+}

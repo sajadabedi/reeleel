@@ -21,6 +21,8 @@ type Config struct {
 	JellyfinClientName string
 	JellyfinDeviceName string
 	JellyfinDeviceID   string
+	EmbyURL            string
+	EmbyAPIKey         string
 
 	MediaPath             string
 	ConfigPath            string
@@ -53,8 +55,10 @@ type Config struct {
 
 // RedactedSummary returns a safe map of configuration values with secrets masked.
 type RedactedSummary struct {
-	JellyfinURL           string   `json:"jellyfin_url"`
-	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set"`
+	JellyfinURL           string   `json:"jellyfin_url,omitempty"`
+	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set,omitempty"`
+	EmbyURL               string   `json:"emby_url,omitempty"`
+	EmbyAPIKeySet         bool     `json:"emby_api_key_set,omitempty"`
 	MediaPath             string   `json:"media_path"`
 	ConfigPath            string   `json:"config_path"`
 	ListenAddr            string   `json:"listen_addr"`
@@ -96,6 +100,8 @@ func (c Config) Summary() RedactedSummary {
 	return RedactedSummary{
 		JellyfinURL:           c.JellyfinURL,
 		JellyfinAPIKeySet:     c.JellyfinAPIKey != "",
+		EmbyURL:               c.EmbyURL,
+		EmbyAPIKeySet:         c.EmbyAPIKey != "",
 		MediaPath:             c.MediaPath,
 		ConfigPath:            c.ConfigPath,
 		ListenAddr:            c.ListenAddr,
@@ -125,7 +131,18 @@ func (c Config) Summary() RedactedSummary {
 
 // DBPath returns the SQLite database path inside ConfigPath.
 func (c Config) DBPath() string {
+	if c.EmbyURL != "" {
+		return filepath.Join(c.ConfigPath, "trailers-emby.db")
+	}
 	return filepath.Join(c.ConfigPath, "trailers.db")
+}
+
+// ServerType returns the configured media server name used in status responses.
+func (c Config) ServerType() string {
+	if c.EmbyURL != "" {
+		return "emby"
+	}
+	return "jellyfin"
 }
 
 // Load reads configuration from the process environment using os.Getenv and validates all settings.
@@ -148,6 +165,8 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		JellyfinClientName: get("JELLYFIN_CLIENT_NAME", "Reeleel"),
 		JellyfinDeviceName: get("JELLYFIN_DEVICE_NAME", "Reeleel"),
 		JellyfinDeviceID:   get("JELLYFIN_DEVICE_ID", "reeleel-service"),
+		EmbyURL:            strings.TrimSpace(getenv("EMBY_URL")),
+		EmbyAPIKey:         strings.TrimSpace(getenv("EMBY_API_KEY")),
 		MediaPath:          get("MEDIA_PATH", "/data"),
 		ConfigPath:         get("CONFIG_PATH", "/config"),
 		ListenAddr:         get("LISTEN_ADDR", ":7890"),
@@ -237,22 +256,29 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 
 // Validate validates and normalizes all configuration fields.
 func (c *Config) Validate() error {
-	if c.JellyfinURL == "" {
-		return fmt.Errorf("JELLYFIN_URL is required")
+	serverURL, apiKey, prefix := &c.JellyfinURL, c.JellyfinAPIKey, "JELLYFIN"
+	if c.EmbyURL != "" || c.EmbyAPIKey != "" {
+		if c.JellyfinURL != "" || c.JellyfinAPIKey != "" {
+			return fmt.Errorf("configure either EMBY_URL and EMBY_API_KEY or JELLYFIN_URL and JELLYFIN_API_KEY")
+		}
+		serverURL, apiKey, prefix = &c.EmbyURL, c.EmbyAPIKey, "EMBY"
 	}
-	u, err := url.Parse(c.JellyfinURL)
+	if *serverURL == "" {
+		return fmt.Errorf("%s_URL is required", prefix)
+	}
+	u, err := url.Parse(*serverURL)
 	if err != nil {
-		return fmt.Errorf("JELLYFIN_URL is invalid: %w", err)
+		return fmt.Errorf("%s_URL is invalid: %w", prefix, err)
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("JELLYFIN_URL must be an http or https URL with a host")
+		return fmt.Errorf("%s_URL must be an http or https URL with a host", prefix)
 	}
 	u.RawQuery = ""
 	u.Fragment = ""
-	c.JellyfinURL = strings.TrimRight(u.String(), "/")
+	*serverURL = strings.TrimRight(u.String(), "/")
 
-	if c.JellyfinAPIKey == "" {
-		return fmt.Errorf("JELLYFIN_API_KEY is required")
+	if apiKey == "" {
+		return fmt.Errorf("%s_API_KEY is required", prefix)
 	}
 
 	if !filepath.IsAbs(c.MediaPath) {
@@ -335,7 +361,7 @@ func (c Config) ValidatePaths() error {
 
 // NewRedactor constructs a Redactor configured with all active secrets.
 func (c Config) NewRedactor() *Redactor {
-	return NewRedactor(c.JellyfinAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
+	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
 }
 
 func validateSafeName(val, envName string) error {

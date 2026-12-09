@@ -244,7 +244,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	if err != nil {
 		redacted := s.redactor.Error(err)
 		s.recordError(ctx, redacted)
-		s.logger.Warn("scan failed querying jellyfin", "source", source, "err", redacted)
+		s.logger.Warn("media server scan failed", "server", s.cfg.ServerType(), "source", source, "err", redacted)
 		return nil, fmt.Errorf("scan failed: %s", redacted)
 	}
 

@@ -5,6 +5,7 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.4.0/scripts/install.sh | bash
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
+#   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
 DEFAULT_IMAGE_TAG="v0.4.0"
@@ -114,8 +115,6 @@ main() {
   local existing_env="${install_dir}/.env"
 
   # Preserve caller environment variables before checking existing .env defaults.
-  local env_jellyfin_url="${JELLYFIN_URL:-}"
-  local env_jellyfin_key="${JELLYFIN_API_KEY:-}"
   local env_host_media="${HOST_MEDIA_PATH:-}"
   local env_media_path="${MEDIA_PATH:-}"
   local env_auto_mode="${AUTO_DOWNLOAD_MODE:-}"
@@ -140,12 +139,33 @@ main() {
     existing_env="${install_dir}/.env"
   fi
 
-  local old_jellyfin_url="" old_jellyfin_key="" old_host_media="" old_media_path=""
+  local server_type="jellyfin"
+  if [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" && -n "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then
+    die "Configure one media server: Jellyfin or Emby."
+  elif [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" ]]; then
+    server_type="emby"
+  elif [[ -z "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then
+    if [[ -n "$(read_existing_env_var "$existing_env" "EMBY_URL" || true)" ]]; then
+      server_type="emby"
+    fi
+    if has_tty; then
+      server_type="$(prompt_value "Media server (jellyfin/emby)" "$server_type")"
+    fi
+  fi
+  server_type="$(printf '%s' "$server_type" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  local server_label url_var key_var
+  case "$server_type" in
+    jellyfin) server_label="Jellyfin"; url_var="JELLYFIN_URL"; key_var="JELLYFIN_API_KEY" ;;
+    emby) server_label="Emby"; url_var="EMBY_URL"; key_var="EMBY_API_KEY" ;;
+    *) die "Media server must be jellyfin or emby." ;;
+  esac
+  local env_server_url="${!url_var:-}"
+  local env_server_key="${!key_var:-}"
+
+  local old_host_media="" old_media_path=""
   local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
-    old_jellyfin_url="$(read_existing_env_var "$existing_env" "JELLYFIN_URL" || true)"
-    old_jellyfin_key="$(read_existing_env_var "$existing_env" "JELLYFIN_API_KEY" || true)"
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
     old_media_path="$(read_existing_env_var "$existing_env" "MEDIA_PATH" || true)"
     old_auto_mode="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD_MODE" || true)"
@@ -161,8 +181,8 @@ main() {
     old_token="$(read_existing_env_var "$existing_env" "SERVICE_API_TOKEN" || true)"
   fi
 
-  local jellyfin_url="${env_jellyfin_url:-${old_jellyfin_url:-}}"
-  local jellyfin_key="${env_jellyfin_key:-${old_jellyfin_key:-}}"
+  local server_url="${env_server_url:-$(read_existing_env_var "$existing_env" "$url_var" || true)}"
+  local server_key="${env_server_key:-$(read_existing_env_var "$existing_env" "$key_var" || true)}"
   local host_media_path="${env_host_media:-${old_host_media:-/mnt/media}}"
   local media_path="${env_media_path:-${old_media_path:-/data}}"
   local auto_download_mode="$env_auto_mode"
@@ -200,26 +220,24 @@ main() {
   local service_token="${env_service_token:-${old_token:-}}"
 
   if has_tty; then
-    [[ -n "$env_jellyfin_url" ]] || jellyfin_url="$(prompt_value "Jellyfin URL (e.g. http://jellyfin:8096 or http://192.168.1.10:8096)" "$jellyfin_url")"
-    if [[ -z "$env_jellyfin_key" ]]; then
+    [[ -n "$env_server_url" ]] || server_url="$(prompt_value "$server_label URL (e.g. http://${server_type}:8096)" "$server_url")"
+    if [[ -z "$env_server_key" ]]; then
       local key_present="false"
-      [[ -n "$jellyfin_key" ]] && key_present="true"
+      [[ -n "$server_key" ]] && key_present="true"
       local entered_key
-      entered_key="$(prompt_secret "Jellyfin API Key" "$key_present")"
-      if [[ -n "$entered_key" ]]; then
-        jellyfin_key="$entered_key"
-      fi
+      entered_key="$(prompt_secret "$server_label API Key" "$key_present")"
+      server_key="${entered_key:-$server_key}"
     fi
     [[ -n "$env_host_media" ]] || host_media_path="$(prompt_value "Host media path" "$host_media_path")"
-    [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path (must match Jellyfin's view)" "$media_path")"
+    [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path (must match $server_label's view)" "$media_path")"
     [[ -n "$env_auto_mode" || -n "$env_auto_download" ]] || auto_download_mode="$(prompt_value "Automatic trailer mode (new/all/off)" "$auto_download_mode")"
     [[ -n "$env_max_height" ]] || max_height="$(prompt_value "Maximum trailer height (720 or 1080)" "$max_height")"
-    [[ -n "$env_docker_net" ]] || docker_network="$(prompt_value "External Docker network name if Jellyfin uses container DNS (optional)" "$docker_network")"
+    [[ -n "$env_docker_net" ]] || docker_network="$(prompt_value "External Docker network name if $server_label uses container DNS (optional)" "$docker_network")"
   fi
 
-  [[ -n "$jellyfin_url" ]] || die "JELLYFIN_URL is required."
-  [[ -n "$jellyfin_key" ]] || die "JELLYFIN_API_KEY is required."
-  [[ "$jellyfin_url" =~ ^https?:// ]] || die "JELLYFIN_URL must begin with http:// or https://."
+  [[ -n "$server_url" ]] || die "$url_var is required."
+  [[ -n "$server_key" ]] || die "$key_var is required."
+  [[ "$server_url" =~ ^https?:// ]] || die "$url_var must begin with http:// or https://."
   [[ "$max_height" == "720" || "$max_height" == "1080" ]] || die "MAX_HEIGHT must be 720 or 1080."
   case "$auto_download_mode" in
     new|all|off) ;;
@@ -252,8 +270,8 @@ main() {
     umask 077
     cat >"$env_tmp" <<EOF
 # Reeleel configuration (managed by scripts/install.sh)
-JELLYFIN_URL=${jellyfin_url}
-JELLYFIN_API_KEY=${jellyfin_key}
+${url_var}=${server_url}
+${key_var}=${server_key}
 HOST_MEDIA_PATH=${host_media_path}
 MEDIA_PATH=${media_path}
 PUID=${puid}
@@ -345,9 +363,9 @@ EOF
   ready_out="$(mktemp)"
   ready_code="$(curl -sS -o "$ready_out" -w '%{http_code}' "${base_url}/readyz" || echo "000")"
   if [[ "$ready_code" == "200" ]]; then
-    log_info "Readiness check passed: Jellyfin, media path, database, and binaries are ready."
+    log_info "Readiness check passed: $server_label, media path, database, and binaries are ready."
   else
-    log_warn "Readiness check returned HTTP ${ready_code} (Jellyfin may be unreachable or on another Docker network)."
+    log_warn "Readiness check returned HTTP ${ready_code} ($server_label may be unreachable or on another Docker network)."
     log_warn "Details: $(cat "$ready_out")"
   fi
   rm -f "$ready_out"

@@ -81,9 +81,9 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.jf.GetSystemInfo(ctx); err != nil {
 		ready = false
-		checks["jellyfin"] = "error: " + s.redactor.Error(err)
+		checks[s.cfg.ServerType()] = "error: " + s.redactor.Error(err)
 	} else {
-		checks["jellyfin"] = "ok"
+		checks[s.cfg.ServerType()] = "ok"
 	}
 
 	status := http.StatusOK
@@ -122,15 +122,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":        s.cfg.Version,
-		"started_at":     s.startedAt.UTC(),
-		"uptime_seconds": time.Since(s.startedAt).Seconds(),
-		"jellyfin":       jfStatus,
-		"config":         s.cfg.Summary(),
-		"inventory":      invStats,
-		"jobs":           jobCounts,
-		"worker":         s.jobs.Status(),
-		"scanner":        s.scanner.Status(),
+		"version":          s.cfg.Version,
+		"started_at":       s.startedAt.UTC(),
+		"uptime_seconds":   time.Since(s.startedAt).Seconds(),
+		s.cfg.ServerType(): jfStatus,
+		"config":           s.cfg.Summary(),
+		"inventory":        invStats,
+		"jobs":             jobCounts,
+		"worker":           s.jobs.Status(),
+		"scanner":          s.scanner.Status(),
 	})
 }
 
@@ -293,7 +293,7 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "item_not_found", "item not found")
 			return
 		}
-		writeError(w, r, http.StatusBadGateway, "jellyfin_error", s.redactor.Error(err))
+		writeError(w, r, http.StatusBadGateway, s.cfg.ServerType()+"_error", s.redactor.Error(err))
 		return
 	}
 
@@ -358,7 +358,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "item_not_found", "item not found")
 			return
 		}
-		writeError(w, r, http.StatusBadGateway, "jellyfin_error", s.redactor.Error(err))
+		writeError(w, r, http.StatusBadGateway, s.cfg.ServerType()+"_error", s.redactor.Error(err))
 		return
 	}
 

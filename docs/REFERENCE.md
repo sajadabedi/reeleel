@@ -8,7 +8,7 @@ This document covers architecture, configuration variables, operational modes, H
 
 ```mermaid
 flowchart LR
-    JF["Jellyfin API\n(MediaBrowser Token Auth)"] <-->|"1. Scan Jellyfin Content\n5. POST /Items/{id}/Refresh"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
+    MS["Media Server API\n(Jellyfin or Emby)"] <-->|"1. Scan Library Content\n5. POST /Items/{id}/Refresh"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
     TMDB["TMDb API\n(Optional Fallback)"] -.->|"If RemoteTrailers empty"| SVC
     SVC -->|"2. Probe & Download"| YTDLP["yt-dlp"]
     YTDLP -->|"Stage .reeleel-tmp-*"| MEDIA["Shared Media Mount\n(/data/.../trailers/)"]
@@ -43,15 +43,15 @@ DOCKER_NETWORK="jellyfin_default" \
 bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.4.0/scripts/install.sh)
 ```
 
-Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
+For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
 
 ---
 
-## Attaching to an Existing Jellyfin Docker Network
+## Attaching to an Existing Media Server Docker Network
 
-If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`, attach Reeleel to Jellyfin's Docker network without modifying your Jellyfin Compose file:
+If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://jellyfin:8096` or `http://emby:8096`, attach Reeleel to your media server's Docker network without modifying its Compose file:
 
-1. Inspect Jellyfin's network name:
+1. Inspect your media server container's network name (for example, `jellyfin` or `emby`):
    ```bash
    docker inspect jellyfin --format '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}'
    ```
@@ -63,10 +63,12 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `JELLYFIN_URL` | *(required)* | Base URL of Jellyfin (`http://` or `https://`) |
-| `JELLYFIN_API_KEY` | *(required)* | Jellyfin API key |
-| `MEDIA_PATH` | `/data` | Container path matching Jellyfin's view of the media library |
-| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` and optional `cookies.txt` |
+| `JELLYFIN_URL` | *(required for Jellyfin)* | Base URL of Jellyfin (`http://` or `https://`) |
+| `JELLYFIN_API_KEY` | *(required for Jellyfin)* | Jellyfin API key |
+| `EMBY_URL` | *(required for Emby)* | Base URL of Emby (`http://` or `https://`). Include any reverse-proxy path. A trailing `/emby` is optional. |
+| `EMBY_API_KEY` | *(required for Emby)* | Emby API key from the server dashboard. Set either the Jellyfin pair or the Emby pair. |
+| `MEDIA_PATH` | `/data` | Container path matching the media server's view of the library |
+| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` for Jellyfin or `trailers-emby.db` for Emby, and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
 | `TMDB_API_KEY` | *(optional)* | Optional TMDb v3 API key or v4 bearer token used for localized trailer discovery, `original` language resolution, and fallback when `RemoteTrailers` is empty |
@@ -93,9 +95,9 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 
 ## Operational Modes
 
-- **New-title mode (`AUTO_DOWNLOAD_MODE=new`, default)**: The first full scan establishes an inventory baseline without queueing the existing library. Later startup and periodic scans queue only Jellyfin items that were not previously inventoried.
-- **Full automatic backfill (`AUTO_DOWNLOAD_MODE=all`)**: Startup and periodic scans queue every missing trailer, newest Jellyfin content first (`DateCreated DESC`).
-- **Inventory-only mode (`AUTO_DOWNLOAD_MODE=off`)**: Indexes Jellyfin items and local trailers in SQLite without queuing downloads automatically.
+- **New-title mode (`AUTO_DOWNLOAD_MODE=new`, default)**: The first full scan establishes an inventory baseline without queueing the existing library. Later startup and periodic scans queue only library items that were not previously inventoried.
+- **Full automatic backfill (`AUTO_DOWNLOAD_MODE=all`)**: Startup and periodic scans queue every missing trailer, newest library additions first (`DateCreated DESC`).
+- **Inventory-only mode (`AUTO_DOWNLOAD_MODE=off`)**: Indexes library items and local trailers in SQLite without queuing downloads automatically.
 - **Priority queue**: Manual downloads and webhook-triggered `ItemAdded` events jump to the front (`priority: 100`), followed by backfill items ordered newest `DateCreated` first.
 - **One-off scan command**: Run `docker exec reeleel reeleel scan --all`, `--new`, or `--inventory`; add `--limit 10` to cap queued jobs.
 - **Batch backfill API**: Call `POST /api/v1/scan` with `{"mode":"all"}` (optionally `"limit": 10`). Legacy `{"queue_missing":true}` still means full backfill. Passing `"dry_run": true` never queues jobs.
@@ -109,9 +111,9 @@ If `JELLYFIN_URL` uses a Docker service hostname such as `http://jellyfin:8096`,
 Reeleel chooses one best trailer per item according to `TRAILER_LANGUAGES` (default `en`):
 
 - **Ordered preferences & fallbacks**: Set `TRAILER_LANGUAGES=de,en` to prefer German trailers and fall back to English (or the best available trailer) when no German match exists. Regional tags such as `pt-BR,en` prioritize `pt-BR` > `pt` > `pt-PT` > `en`.
-- **Original title language (`original`)**: Use `TRAILER_LANGUAGES=original,en` to match each movie or series's own original language, resolved from TMDb `original_language` (when `TMDB_API_KEY` is set) or Jellyfin audio stream metadata.
+- **Original title language (`original`)**: Use `TRAILER_LANGUAGES=original,en` to match each movie or series's own original language, resolved from TMDb `original_language` (when `TMDB_API_KEY` is set) or media server audio stream metadata.
 - **Strict matching (`TRAILER_LANGUAGE_STRICT=true`)**: Skips downloading (permanent failure on the job) if no candidate matches `TRAILER_LANGUAGES` in either its native language or a YouTube multi-language audio track.
-- **Localized TMDb + YouTube multi-audio**: When `TMDB_API_KEY` is configured, Reeleel queries TMDb's localized `/videos` endpoint (`language` & `include_video_language`) even when Jellyfin's `RemoteTrailers` already contains a default trailer. During download, `yt-dlp` also targets the matched audio language track when a video provides multiple dubbed audio tracks.
+- **Localized TMDb + YouTube multi-audio**: When `TMDB_API_KEY` is configured, Reeleel queries TMDb's localized `/videos` endpoint (`language` & `include_video_language`) even when the media server's `RemoteTrailers` already contains a default trailer. During download, `yt-dlp` also targets the matched audio language track when a video provides multiple dubbed audio tracks.
 - **Per-request API overrides**:
   - `GET /api/v1/items/{itemId}/candidates?languages=de,en&strict_language=true`
   - `POST /api/v1/items/{itemId}/download` with `{"languages":["de","en"],"strict_language":true}`
@@ -122,8 +124,8 @@ Reeleel chooses one best trailer per item according to `TRAILER_LANGUAGES` (defa
 
 Set `SEASON_TRAILERS=true` alongside `TMDB_API_KEY` to download and organize trailers per TV season:
 
-- **Storage & Jellyfin Web support**: Each season trailer is saved inside the season's folder at `<SeriesDir>/Season XX/trailers/Official Trailer.mp4`, which Jellyfin indexes natively so the **Trailer** button appears on each Season page in Jellyfin Web.
-- **TMDb discovery**: Jellyfin's TMDb plugin does not populate `RemoteTrailers` on `Season` items, so Reeleel inherits the parent series's TMDb ID and queries `/tv/{series_id}/season/{season_number}/videos` (falling back to season-named videos on `/tv/{series_id}/videos` when season-level videos are absent).
+- **Storage & media server support**: Each season trailer is saved inside the season's folder at `<SeriesDir>/Season XX/trailers/Official Trailer.mp4`, which Jellyfin and Emby index natively as season trailers.
+- **TMDb discovery**: Media server metadata plugins usually do not populate `RemoteTrailers` on `Season` items, so Reeleel inherits the parent series's TMDb ID and queries `/tv/{series_id}/season/{season_number}/videos` (falling back to season-named videos on `/tv/{series_id}/videos` when season-level videos are absent).
 - **Requirements & exclusions**: Only seasons backed by a real folder on disk (`LocationType != Virtual`) with a positive season number are auto-scanned; virtual seasons and `Season 0` (`Specials`) are skipped automatically.
 - **Safe `AUTO_DOWNLOAD_MODE=new` rollout**: Enabling `SEASON_TRAILERS=true` on an existing `new`-mode library records a separate `season_baseline_completed` checkpoint on the first scan so old seasons are inventoried without flooding YouTube. Use `reeleel scan --all` (or `AUTO_DOWNLOAD_MODE=all`) to backfill missing seasons.
 
@@ -198,7 +200,7 @@ OpenAPI 3.1 specification: [api/openapi.yaml](../api/openapi.yaml) (`GET /api/v1
 
 ## Local Trailer Detection Rules
 
-Before queuing any download, Reeleel checks case-insensitively for existing Jellyfin-compatible local trailers:
+Before queuing any download, Reeleel checks case-insensitively for existing local trailers:
 
 - `trailers/*.mp4`, `trailers/*.mkv`, `trailers/*.webm`, `.m4v`, `.mov`, `.avi`, `.ts`, `.wmv`, `.flv`, `.mpg`, `.mpeg`
 - `*-trailer.<ext>`
@@ -262,14 +264,14 @@ Trailers saved inside your media library folders remain untouched.
 - Constant-time Bearer authentication (`SERVICE_API_TOKEN`) protects `/api/v1/*`; `/healthz` and `/readyz` stay unauthenticated for container probes.
 - Runs as non-root `1000:1000`.
 - Canonical path validation (`EvalSymlinks`) prevents writes or symlink traversal outside `MEDIA_PATH`.
-- Configured secrets (`JELLYFIN_API_KEY`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
+- Configured secrets (`JELLYFIN_API_KEY`, `EMBY_API_KEY`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
 - Multi-architecture container image supports `linux/amd64` and `linux/arm64` with `mem_limit: 384m` and stream copy / MP4 remuxing rather than routine video transcoding.
 
 ---
 
 ## Troubleshooting
 
-- **`/readyz` reports `jellyfin: error: ...`**: Check `JELLYFIN_URL`, `JELLYFIN_API_KEY`, and attach `DOCKER_NETWORK` if using a Compose service hostname.
+- **`/readyz` reports `jellyfin: error: ...` or `emby: error: ...`**: Check `JELLYFIN_URL`/`JELLYFIN_API_KEY` (or `EMBY_URL`/`EMBY_API_KEY`), and attach `DOCKER_NETWORK` if using a Compose service hostname.
 - **`destination media directory is read-only`**: Confirm your media mount uses `:rw` and is writable by UID/GID `1000:1000` (or your configured `PUID`/`PGID`).
 - **YouTube bot check / HTTP 429**: Reeleel backs off automatically and applies a global YouTube cooldown. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.
 - **View logs**: `docker compose -f ~/docker/reeleel/docker-compose.yml logs -f`

@@ -1,12 +1,57 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestEmbyConfig(t *testing.T) {
+	const key = "secret-emby-key"
+	cfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"EMBY_URL":         "http://emby:8096/emby/",
+		"EMBY_API_KEY":     key,
+		"JELLYFIN_URL":     "",
+		"JELLYFIN_API_KEY": "",
+	}), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EmbyURL != "http://emby:8096/emby" || filepath.Base(cfg.DBPath()) != "trailers-emby.db" {
+		t.Fatal("expected normalized Emby URL and a separate database")
+	}
+	if cfg.ServerType() != "emby" {
+		t.Fatalf("expected ServerType=emby, got %q", cfg.ServerType())
+	}
+	sum := cfg.Summary()
+	if sum.EmbyURL != "http://emby:8096/emby" || !sum.EmbyAPIKeySet {
+		t.Fatalf("expected Emby summary fields populated, got %+v", sum)
+	}
+	sumBytes, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sumMap map[string]any
+	if err := json.Unmarshal(sumBytes, &sumMap); err != nil {
+		t.Fatal(err)
+	}
+	if sumMap["emby_url"] != "http://emby:8096/emby" || sumMap["emby_api_key_set"] != true {
+		t.Fatalf("unexpected Emby summary JSON: %s", string(sumBytes))
+	}
+	if _, hasJFURL := sumMap["jellyfin_url"]; hasJFURL {
+		t.Fatalf("expected jellyfin_url omitted in Emby summary JSON: %s", string(sumBytes))
+	}
+	if _, hasJFKey := sumMap["jellyfin_api_key_set"]; hasJFKey {
+		t.Fatalf("expected jellyfin_api_key_set omitted in Emby summary JSON: %s", string(sumBytes))
+	}
+	if strings.Contains(cfg.NewRedactor().String("token="+key), key) {
+		t.Fatal("Emby API key was not redacted")
+	}
+}
 
 func baseEnv(overrides map[string]string) func(string) string {
 	env := map[string]string{
@@ -153,6 +198,12 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"missing jellyfin url", map[string]string{"JELLYFIN_URL": ""}},
 		{"invalid jellyfin scheme", map[string]string{"JELLYFIN_URL": "ftp://jellyfin:8096"}},
 		{"missing jellyfin api key", map[string]string{"JELLYFIN_API_KEY": ""}},
+		{"mixed media servers", map[string]string{"EMBY_URL": "http://emby:8096", "EMBY_API_KEY": "emby-key"}},
+		{"partial mix emby url and jellyfin key", map[string]string{"JELLYFIN_URL": "", "EMBY_URL": "http://emby:8096"}},
+		{"partial mix emby key and jellyfin url", map[string]string{"JELLYFIN_API_KEY": "", "EMBY_API_KEY": "emby-key"}},
+		{"missing emby api key", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "http://emby:8096"}},
+		{"missing emby url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_API_KEY": "emby-key"}},
+		{"invalid emby scheme", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "ftp://emby:8096", "EMBY_API_KEY": "emby-key"}},
 		{"relative media path", map[string]string{"MEDIA_PATH": "data/media"}},
 		{"relative config path", map[string]string{"CONFIG_PATH": "config"}},
 		{"invalid listen addr", map[string]string{"LISTEN_ADDR": "7890"}},

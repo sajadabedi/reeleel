@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Reeleel API
   version: 0.4.0
-  description: Lightweight self-hosted Jellyfin trailer service API.
+  description: Lightweight self-hosted trailer service API for Jellyfin and Emby.
   license:
     name: MIT
 servers:
@@ -75,7 +75,7 @@ paths:
           $ref: "#/components/responses/BadGateway"
   /api/v1/items:
     get:
-      summary: List inventoried Jellyfin movies, series, and seasons
+      summary: List inventoried movies, series, and seasons
       parameters:
         - name: missing
           in: query
@@ -358,7 +358,7 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     BadGateway:
-      description: Upstream Jellyfin request failed
+      description: Upstream media server request failed
       content:
         application/json:
           schema:
@@ -644,6 +644,8 @@ components:
         uptime_seconds:
           type: number
         jellyfin:
+          type: object
+        emby:
           type: object
         config:
           type: object
