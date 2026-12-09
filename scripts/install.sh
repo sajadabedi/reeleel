@@ -3,12 +3,12 @@ set -euo pipefail
 
 # Reeleel idempotent installer & upgrader
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.4.0/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.5.0/scripts/install.sh | bash
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
-DEFAULT_IMAGE_TAG="v0.4.0"
+DEFAULT_IMAGE_TAG="v0.5.0"
 DEFAULT_INSTALL_DIR="${HOME}/docker/reeleel"
 
 log_info() { printf '[info] %s\n' "$*"; }
