@@ -743,3 +743,165 @@ func TestMultiTrailerAllModeIntegration(t *testing.T) {
 		t.Fatalf("expected deleted trailer %q restored after rescan: %v", deletedPath, statErr)
 	}
 }
+
+func TestMigrateWorkflowEndToEndIntegration(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	for _, d := range []string{movieDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
+	inlineTrailer := filepath.Join(movieDir, "Dune (2021)-trailer.mkv")
+	inlineSub := filepath.Join(movieDir, "Dune (2021)-trailer.en.srt")
+	for _, f := range []string{movieFile, inlineTrailer, inlineSub} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiKey = "integration-jf-key"
+	const svcToken = "integration-svc-token"
+	mockJF := testutil.NewMockJellyfin(apiKey, []jellyfin.MediaItem{
+		{
+			Id:             "movie-1",
+			Name:           "Dune",
+			Type:           "Movie",
+			ProductionYear: 2021,
+			Path:           movieFile,
+		},
+	})
+	defer mockJF.Close()
+
+	cfg := config.Config{
+		JellyfinURL:         mockJF.Server.URL,
+		JellyfinAPIKey:      apiKey,
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     svcToken,
+		AutoDownloadMode:    "off",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeBest,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        15 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.7.0-test",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jfClient := jellyfin.NewClient(jellyfin.Options{
+		BaseURL:  cfg.JellyfinURL,
+		APIKey:   cfg.JellyfinAPIKey,
+		Redactor: cfg.NewRedactor(),
+	})
+	red := cfg.NewRedactor()
+	runner := &testutil.FakeMediaRunner{}
+	disc := candidates.NewDiscoverer(candidates.NewProber(runner, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jfClient,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jfClient, mgr, red, nil)
+	apiSrv := httpapi.NewServer(httpapi.ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jfClient,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = apiSrv.Shutdown(context.Background()) }()
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	// 1. Dry-run leaves files untouched.
+	dryReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true}`))
+	dryReq.Header.Set("Authorization", "Bearer "+svcToken)
+	dryResp, err := http.DefaultClient.Do(dryReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drySum scanner.MigrateSummary
+	if err := json.NewDecoder(dryResp.Body).Decode(&drySum); err != nil {
+		t.Fatal(err)
+	}
+	_ = dryResp.Body.Close()
+	if !drySum.DryRun || drySum.PlannedCount != 1 || drySum.MovedCount != 0 || drySum.SidecarsPlannedCount != 1 {
+		t.Fatalf("unexpected dry-run summary: %+v", drySum)
+	}
+	if _, statErr := os.Stat(inlineTrailer); statErr != nil {
+		t.Fatalf("dry-run should preserve inline trailer: %v", statErr)
+	}
+
+	// 2. Apply moves trailer + sidecar into trailers/ and triggers Jellyfin refresh.
+	applyReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":false}`))
+	applyReq.Header.Set("Authorization", "Bearer "+svcToken)
+	applyResp, err := http.DefaultClient.Do(applyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applySum scanner.MigrateSummary
+	if err := json.NewDecoder(applyResp.Body).Decode(&applySum); err != nil {
+		t.Fatal(err)
+	}
+	_ = applyResp.Body.Close()
+	if applySum.DryRun || applySum.MovedCount != 1 || applySum.SidecarsMovedCount != 1 || applySum.RefreshedCount != 1 {
+		t.Fatalf("unexpected apply summary: %+v", applySum)
+	}
+
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	movedTrailer := filepath.Join(resolvedMovieDir, "trailers", "Dune (2021)-trailer.mkv")
+	movedSub := filepath.Join(resolvedMovieDir, "trailers", "Dune (2021)-trailer.en.srt")
+	for _, f := range []string{movedTrailer, movedSub} {
+		if _, statErr := os.Stat(f); statErr != nil {
+			t.Fatalf("expected migrated file %q: %v", f, statErr)
+		}
+	}
+	if len(mockJF.RefreshedIDs()) != 1 || mockJF.RefreshedIDs()[0] != "movie-1" {
+		t.Fatalf("expected Jellyfin refresh for movie-1, got %v", mockJF.RefreshedIDs())
+	}
+
+	// 3. Subsequent inventory scan recognizes the moved trailer inside trailers/.
+	scanReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/scan", bytes.NewBufferString(`{"mode":"inventory"}`))
+	scanReq.Header.Set("Authorization", "Bearer "+svcToken)
+	scanResp, err := http.DefaultClient.Do(scanReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanSum scanner.ScanSummary
+	if err := json.NewDecoder(scanResp.Body).Decode(&scanSum); err != nil {
+		t.Fatal(err)
+	}
+	_ = scanResp.Body.Close()
+	if scanSum.AlreadyPresentCount != 1 || scanSum.MissingCount != 0 {
+		t.Fatalf("expected moved trailer recognized on follow-up scan, got %+v", scanSum)
+	}
+	item, err := db.GetItem(ctx, "movie-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !item.HasLocalTrailer || !strings.Contains(strings.Join(item.LocalTrailers, ","), movedTrailer) {
+		t.Fatalf("expected item local_trailers to contain %q, got %+v", movedTrailer, item.LocalTrailers)
+	}
+}

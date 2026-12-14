@@ -205,6 +205,53 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
+type migrateRequest struct {
+	DryRun  bool     `json:"dry_run"`
+	Limit   int      `json:"limit"`
+	ItemIDs []string `json:"item_ids"`
+}
+
+func (s *Server) handleMigrateTrailers(w http.ResponseWriter, r *http.Request) {
+	var req migrateRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if req.Limit < 0 {
+		writeError(w, r, http.StatusBadRequest, "invalid_query", "limit must be a non-negative integer")
+		return
+	}
+
+	var cleanIDs []string
+	if len(req.ItemIDs) > 0 {
+		cleanIDs = make([]string, 0, len(req.ItemIDs))
+		for _, rawID := range req.ItemIDs {
+			trimmed := strings.TrimSpace(rawID)
+			if trimmed == "" {
+				writeError(w, r, http.StatusBadRequest, "invalid_query", "item_ids must not contain empty values")
+				return
+			}
+			cleanIDs = append(cleanIDs, trimmed)
+		}
+	}
+
+	summary, err := s.scanner.MigrateTrailers(r.Context(), scanner.MigrateOptions{
+		DryRun:  req.DryRun,
+		Limit:   req.Limit,
+		ItemIDs: cleanIDs,
+		Source:  "api",
+	})
+	if err != nil {
+		if errors.Is(err, jellyfin.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "item_not_found", s.redactor.Error(err))
+			return
+		}
+		writeError(w, r, http.StatusBadGateway, "migrate_failed", s.redactor.Error(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
 func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var filter database.ItemFilter

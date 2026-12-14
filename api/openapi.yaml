@@ -73,6 +73,30 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "502":
           $ref: "#/components/responses/BadGateway"
+  /api/v1/trailers/migrate:
+    post:
+      summary: Migrate inline root-level trailers (and matching sidecars) into each item's trailers subdirectory
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MigrateRequest"
+      responses:
+        "200":
+          description: Migration summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MigrateSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/BadGateway"
   /api/v1/items:
     get:
       summary: List inventoried movies, series, and seasons
@@ -498,6 +522,101 @@ components:
           type: boolean
         pruned_removed_items:
           type: integer
+    MigrateRequest:
+      type: object
+      properties:
+        dry_run:
+          type: boolean
+        limit:
+          type: integer
+          minimum: 0
+        item_ids:
+          type: array
+          items:
+            type: string
+    MigrateSidecar:
+      type: object
+      properties:
+        source_path:
+          type: string
+        destination_path:
+          type: string
+        status:
+          type: string
+          enum: [planned, moved, skipped_conflict, skipped_symlink, failed]
+        reason:
+          type: string
+    MigrateEntry:
+      type: object
+      properties:
+        item_id:
+          type: string
+        item_name:
+          type: string
+        item_type:
+          type: string
+        source_path:
+          type: string
+        destination_path:
+          type: string
+        status:
+          type: string
+          enum: [planned, moved, skipped_conflict, skipped_shared_dir, skipped_active_job, skipped_symlink, failed]
+        reason:
+          type: string
+        sidecars:
+          type: array
+          items:
+            $ref: "#/components/schemas/MigrateSidecar"
+    MigrateSummary:
+      type: object
+      properties:
+        source:
+          type: string
+        dry_run:
+          type: boolean
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        duration_ms:
+          type: integer
+        total_items:
+          type: integer
+        items_with_inline:
+          type: integer
+        files_found:
+          type: integer
+        planned_count:
+          type: integer
+        moved_count:
+          type: integer
+        sidecars_planned_count:
+          type: integer
+        sidecars_moved_count:
+          type: integer
+        refreshed_count:
+          type: integer
+        refresh_failed_count:
+          type: integer
+        skipped_conflict:
+          type: integer
+        skipped_shared_dir:
+          type: integer
+        skipped_active_job:
+          type: integer
+        skipped_symlink:
+          type: integer
+        skipped_invalid_path:
+          type: integer
+        failed_count:
+          type: integer
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/MigrateEntry"
     DownloadRequest:
       type: object
       properties:

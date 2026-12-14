@@ -145,6 +145,8 @@ Your Content Folder/
 
 Set `TRAILER_DOWNLOAD_MODE=best` to download only a single highest-scoring `Official Trailer.mp4` per item ([reference](docs/REFERENCE.md#multiple-remote-trailers-trailer_download_mode)). To also download trailers per TV season (`Season 01/trailers/...`), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
 
+Already have inline `*-trailer` files (e.g., from Trailarr)? Reeleel detects them as-is without touching them, or you can move them into `trailers/` on demand with `reeleel migrate --dry-run` / `--apply` ([reference](docs/REFERENCE.md#migrating-existing-inline-trailers)).
+
 ---
 
 ## YouTube rate limits & cookies

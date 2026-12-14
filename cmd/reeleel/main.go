@@ -43,10 +43,12 @@ func main() {
 			return
 		case "scan":
 			os.Exit(runScanCommand(os.Args[2:]))
+		case "migrate":
+			os.Exit(runMigrateCommand(os.Args[2:]))
 		case "serve":
 			// Fall through to normal server startup.
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, scan, healthcheck, or version\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q; expected serve, scan, migrate, healthcheck, or version\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -77,17 +79,11 @@ func runScanCommand(args []string) int {
 			mode = m
 			continue
 		}
-		rawLimit, hasLimit := strings.CutPrefix(arg, "--limit=")
-		if arg == "--limit" {
-			if i+1 >= len(args) {
+		if rawLimit, matched, missing := parseFlagValue(args, &i, "--limit"); matched {
+			if missing {
 				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
 				return 2
 			}
-			i++
-			rawLimit = args[i]
-			hasLimit = true
-		}
-		if hasLimit {
 			v, err := strconv.Atoi(rawLimit)
 			if err != nil || v < 1 {
 				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
@@ -96,17 +92,11 @@ func runScanCommand(args []string) int {
 			limit = v
 			continue
 		}
-		rawTrailerMode, hasTrailerMode := strings.CutPrefix(arg, "--trailer-mode=")
-		if arg == "--trailer-mode" {
-			if i+1 >= len(args) {
+		if rawTrailerMode, matched, missing := parseFlagValue(args, &i, "--trailer-mode"); matched {
+			if missing {
 				fmt.Fprintln(os.Stderr, "--trailer-mode requires all or best")
 				return 2
 			}
-			i++
-			rawTrailerMode = args[i]
-			hasTrailerMode = true
-		}
-		if hasTrailerMode {
 			normalized := strings.ToLower(strings.TrimSpace(rawTrailerMode))
 			if normalized != config.TrailerDownloadModeAll && normalized != config.TrailerDownloadModeBest {
 				fmt.Fprintf(os.Stderr, "--trailer-mode must be all or best; got %q\n", rawTrailerMode)
@@ -123,15 +113,90 @@ func runScanCommand(args []string) int {
 		return 2
 	}
 
-	body, _ := json.Marshal(struct {
+	payload := struct {
 		Mode                string `json:"mode"`
 		Limit               int    `json:"limit,omitempty"`
 		TrailerDownloadMode string `json:"trailer_download_mode,omitempty"`
-	}{Mode: mode, Limit: limit, TrailerDownloadMode: trailerMode})
+	}{Mode: mode, Limit: limit, TrailerDownloadMode: trailerMode}
+	return postLocalAPIJSON("/api/v1/scan", payload, "scan request failed:")
+}
+
+func runMigrateCommand(args []string) int {
+	mode := ""
+	limit := 0
+	var itemIDs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--dry-run" || arg == "--apply" {
+			if mode != "" && mode != arg {
+				fmt.Fprintln(os.Stderr, "--dry-run and --apply are mutually exclusive")
+				return 2
+			}
+			mode = arg
+			continue
+		}
+		if rawLimit, matched, missing := parseFlagValue(args, &i, "--limit"); matched {
+			if missing {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			v, err := strconv.Atoi(rawLimit)
+			if err != nil || v < 1 {
+				fmt.Fprintln(os.Stderr, "--limit requires a positive integer")
+				return 2
+			}
+			limit = v
+			continue
+		}
+		if rawID, matched, missing := parseFlagValue(args, &i, "--item-id"); matched {
+			if missing || strings.TrimSpace(rawID) == "" {
+				fmt.Fprintln(os.Stderr, "--item-id requires a non-empty item ID")
+				return 2
+			}
+			itemIDs = append(itemIDs, strings.TrimSpace(rawID))
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "unknown migrate option %q\n", arg)
+		return 2
+	}
+	if mode == "" {
+		fmt.Fprintln(os.Stderr, "usage: reeleel migrate --dry-run|--apply [--limit N] [--item-id ID]...")
+		return 2
+	}
+
+	payload := struct {
+		DryRun  bool     `json:"dry_run"`
+		Limit   int      `json:"limit,omitempty"`
+		ItemIDs []string `json:"item_ids,omitempty"`
+	}{
+		DryRun:  mode == "--dry-run",
+		Limit:   limit,
+		ItemIDs: itemIDs,
+	}
+	return postLocalAPIJSON("/api/v1/trailers/migrate", payload, "migrate request failed:")
+}
+
+func parseFlagValue(args []string, idx *int, flag string) (val string, matched, missing bool) {
+	arg := args[*idx]
+	if v, ok := strings.CutPrefix(arg, flag+"="); ok {
+		return v, true, false
+	}
+	if arg == flag {
+		if *idx+1 >= len(args) {
+			return "", true, true
+		}
+		*idx++
+		return args[*idx], true, false
+	}
+	return "", false, false
+}
+
+func postLocalAPIJSON(path string, payload any, errPrefix string) int {
+	body, _ := json.Marshal(payload)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, localBaseURL()+"/api/v1/scan", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, localBaseURL()+path, bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -142,7 +207,7 @@ func runScanCommand(args []string) int {
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "scan request failed:", err)
+		fmt.Fprintln(os.Stderr, errPrefix, err)
 		return 1
 	}
 	defer resp.Body.Close()

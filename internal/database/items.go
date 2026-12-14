@@ -466,6 +466,17 @@ func (d *DB) DeleteDownloadedTrailersByPath(ctx context.Context, jellyfinID, fin
 	return err
 }
 
+// UpdateDownloadedTrailerPath updates final_media_path for any downloaded_trailers rows of jellyfinID
+// matching oldPath (for example after migrating an inline trailer into a trailers subdirectory).
+func (d *DB) UpdateDownloadedTrailerPath(ctx context.Context, jellyfinID, oldPath, newPath string) error {
+	_, err := d.sql.ExecContext(
+		ctx,
+		`UPDATE downloaded_trailers SET final_media_path = ? WHERE jellyfin_item_id = ? AND final_media_path = ?`,
+		newPath, jellyfinID, oldPath,
+	)
+	return err
+}
+
 func scanDownloadedTrailerRow(row scannable) (DownloadedTrailerRecord, error) {
 	var rec DownloadedTrailerRecord
 	var ts string

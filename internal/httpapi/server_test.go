@@ -939,3 +939,173 @@ func TestEmbyHTTPAPIStatusReadyzAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPAPIMigrateTrailers(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	for _, d := range []string{movieDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
+	inlineTrailer := filepath.Join(movieDir, "Dune (2021)-trailer.mp4")
+	for _, f := range []string{movieFile, inlineTrailer} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiToken = "migrate-token"
+	cfg := config.Config{
+		JellyfinURL:     "http://localhost:8096",
+		JellyfinAPIKey:  "jf-secret",
+		MediaPath:       mediaRoot,
+		ConfigPath:      configDir,
+		ListenAddr:      "127.0.0.1:0",
+		ServiceAPIToken: apiToken,
+		Concurrency:     1,
+		MaxHeight:       1080,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer.mp4",
+		CommandTimeout:  time.Minute,
+		ProbeTimeout:    10 * time.Second,
+		TZ:              "UTC",
+		Version:         "v0.7.0-test",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := stubAPIJF{
+		items: []jellyfin.MediaItem{
+			{
+				Id:             "dune-1",
+				Name:           "Dune",
+				Type:           "Movie",
+				ProductionYear: 2021,
+				Path:           movieFile,
+			},
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(fakeProbeCmd{}, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(fakeProbeCmd{}, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	// 1. Requires auth.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without token, got %d", rec.Code)
+		}
+	}
+
+	// 2. Rejects bad JSON, negative limit, and blank item_id.
+	for _, tc := range []struct {
+		body string
+		code string
+	}{
+		{body: `{not-json`, code: "invalid_json"},
+		{body: `{"limit":-1}`, code: "invalid_query"},
+		{body: `{"item_ids":["  "]}`, code: "invalid_query"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(tc.body))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %q: expected 400, got %d: %s", tc.body, rec.Code, rec.Body.String())
+		}
+		var env apiErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Error.Code != tc.code {
+			t.Fatalf("body %q: expected code %q, got %q", tc.body, tc.code, env.Error.Code)
+		}
+	}
+
+	// 3. Unknown targeted item ID returns 404.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true,"item_ids":["missing-id"]}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for unknown item_id, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Dry-run plans without moving.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on dry-run, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.MigrateSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if !sum.DryRun || sum.PlannedCount != 1 || sum.MovedCount != 0 {
+			t.Fatalf("unexpected dry-run summary: %+v", sum)
+		}
+		if _, statErr := os.Stat(inlineTrailer); statErr != nil {
+			t.Fatalf("expected inline trailer untouched in dry-run: %v", statErr)
+		}
+	}
+
+	// 5. Apply moves trailer into trailers/.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":false}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on apply, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.MigrateSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if sum.DryRun || sum.MovedCount != 1 || sum.RefreshedCount != 1 {
+			t.Fatalf("unexpected apply summary: %+v", sum)
+		}
+		resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+		if _, statErr := os.Stat(filepath.Join(resolvedMovieDir, "trailers", "Dune (2021)-trailer.mp4")); statErr != nil {
+			t.Fatalf("expected trailer moved to trailers/: %v", statErr)
+		}
+	}
+}

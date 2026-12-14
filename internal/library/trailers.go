@@ -26,6 +26,31 @@ var supportedVideoExts = map[string]struct{}{
 	".mpeg": {},
 }
 
+var supportedSidecarExts = map[string]struct{}{
+	".srt":  {},
+	".vtt":  {},
+	".ass":  {},
+	".ssa":  {},
+	".sub":  {},
+	".idx":  {},
+	".sup":  {},
+	".nfo":  {},
+	".jpg":  {},
+	".jpeg": {},
+	".png":  {},
+	".webp": {},
+	".tbn":  {},
+	".bif":  {},
+}
+
+var supportedImageSidecarExts = map[string]struct{}{
+	".jpg":  {},
+	".jpeg": {},
+	".png":  {},
+	".webp": {},
+	".tbn":  {},
+}
+
 // DetectLocalTrailers finds existing Jellyfin-compatible local trailer files inside mediaDir.
 func DetectLocalTrailers(mediaDir, trailerDirName string) ([]string, error) {
 	entries, err := os.ReadDir(mediaDir)
@@ -82,6 +107,100 @@ func DetectLocalTrailers(mediaDir, trailerDirName string) ([]string, error) {
 
 	sort.Strings(found)
 	return found, nil
+}
+
+// DetectInlineTrailers finds Jellyfin-compatible local trailer files placed directly inside
+// mediaDir (excluding files already inside trailer subdirectories, hidden/temp files, and directories).
+func DetectInlineTrailers(mediaDir string) ([]string, error) {
+	entries, err := os.ReadDir(mediaDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var found []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if isIgnoredEntry(name) || entry.IsDir() {
+			continue
+		}
+		fullPath := filepath.Join(mediaDir, name)
+		if entry.Type()&os.ModeSymlink != 0 {
+			if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
+				continue
+			}
+		}
+		if isTrailerFile(name) {
+			found = append(found, fullPath)
+		}
+	}
+
+	sort.Strings(found)
+	return found, nil
+}
+
+// DetectTrailerSidecars finds non-video sidecar files (subtitles, metadata, images) in mediaDir
+// belonging specifically to trailerPath without matching main feature sidecars.
+func DetectTrailerSidecars(mediaDir, trailerPath string) ([]string, error) {
+	base := filepath.Base(trailerPath)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		return nil, nil
+	}
+
+	entries, err := os.ReadDir(mediaDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var found []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == base || isIgnoredEntry(name) || entry.IsDir() {
+			continue
+		}
+		fullPath := filepath.Join(mediaDir, name)
+		if entry.Type()&os.ModeSymlink != 0 {
+			if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
+				continue
+			}
+		}
+		if isSupportedVideoFile(name) {
+			continue
+		}
+		entryExt := filepath.Ext(name)
+		lowerExt := strings.ToLower(entryExt)
+		if _, ok := supportedSidecarExts[lowerExt]; !ok {
+			continue
+		}
+		entryStem := strings.TrimSuffix(name, entryExt)
+		_, isImage := supportedImageSidecarExts[lowerExt]
+		if matchesSidecarStem(entryStem, stem, isImage) {
+			found = append(found, fullPath)
+		}
+	}
+
+	sort.Strings(found)
+	return found, nil
+}
+
+func matchesSidecarStem(entryStem, stem string, isImage bool) bool {
+	if strings.EqualFold(entryStem, stem) {
+		return true
+	}
+	for i := 0; i < len(entryStem); i++ {
+		if entryStem[i] == '.' && strings.EqualFold(entryStem[:i], stem) {
+			return true
+		}
+	}
+	if isImage {
+		for _, suffix := range []string{"-thumb", "-poster", "-fanart"} {
+			if strings.EqualFold(entryStem, stem+suffix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsSupportedVideoExtension reports whether ext (with or without leading dot) is a known video container.

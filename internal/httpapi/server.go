@@ -103,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	// Authenticated REST API v1 endpoints.
 	mux.Handle("GET /api/v1/status", s.requireAPIAuth(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("POST /api/v1/scan", s.requireAPIAuth(http.HandlerFunc(s.handleScan)))
+	mux.Handle("POST /api/v1/trailers/migrate", s.requireAPIAuth(http.HandlerFunc(s.handleMigrateTrailers)))
 	mux.Handle("GET /api/v1/items", s.requireAPIAuth(http.HandlerFunc(s.handleListItems)))
 	mux.Handle("GET /api/v1/items/{itemId}", s.requireAPIAuth(http.HandlerFunc(s.handleGetItem)))
 	mux.Handle("GET /api/v1/items/{itemId}/candidates", s.requireAPIAuth(http.HandlerFunc(s.handleListCandidates)))

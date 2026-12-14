@@ -442,6 +442,35 @@ func TestMultiTrailerPersistenceJobsAndV4Migration(t *testing.T) {
 		if listAfterPathDel, err := db.ListDownloadedTrailers(ctx, "mv-1"); err != nil || len(listAfterPathDel) != 0 {
 			t.Fatalf("expected DeleteDownloadedTrailersByPath to remove row, got %+v err=%v", listAfterPathDel, err)
 		}
+
+		// UpdateDownloadedTrailerPath updates matching rows for the target item and leaves others untouched.
+		if err := db.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+			JellyfinItemID: "mv-1",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			FinalMediaPath: "/data/Movies/Dune/Dune-trailer.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+			JellyfinItemID: "mv-2",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			FinalMediaPath: "/data/Movies/Dune/Dune-trailer.mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateDownloadedTrailerPath(ctx, "mv-1", "/data/Movies/Dune/Dune-trailer.mp4", "/data/Movies/Dune/trailers/Dune-trailer.mp4"); err != nil {
+			t.Fatal(err)
+		}
+		got1, err := db.GetDownloadedTrailer(ctx, "mv-1")
+		if err != nil || got1.FinalMediaPath != "/data/Movies/Dune/trailers/Dune-trailer.mp4" {
+			t.Fatalf("expected mv-1 path updated, got %+v err=%v", got1, err)
+		}
+		got2, err := db.GetDownloadedTrailer(ctx, "mv-2")
+		if err != nil || got2.FinalMediaPath != "/data/Movies/Dune/Dune-trailer.mp4" {
+			t.Fatalf("expected mv-2 path untouched, got %+v err=%v", got2, err)
+		}
 	})
 
 	t.Run("upgrades v4 database preserving existing downloaded trailers and jobs", func(t *testing.T) {

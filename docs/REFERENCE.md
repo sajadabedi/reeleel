@@ -150,6 +150,23 @@ Set `SEASON_TRAILERS=true` alongside `TMDB_API_KEY` to download and organize tra
 
 ---
 
+## Migrating Existing Inline Trailers
+
+Reeleel always preserves existing inline trailers (such as `Movie (2020)-trailer.mkv` created by Trailarr or manual setups) and never moves files automatically during scans. If you want to organize existing root-level inline trailers into each title's `trailers/` folder, run the opt-in migration command—always preview with `--dry-run` first:
+
+```bash
+docker exec reeleel reeleel migrate --dry-run
+docker exec reeleel reeleel migrate --apply
+```
+
+Optional flags: `--limit N` to cap the number of moved trailer files per run, and repeatable `--item-id <ITEM_ID>` to restrict migration to specific items.
+
+- **What moves**: Root-level inline trailer videos matching the [Local Trailer Detection Rules](#local-trailer-detection-rules) (`*-trailer.<ext>`, `*.trailer.<ext>`, `*_trailer.<ext>`, `* trailer.<ext>`, `trailer.<ext>`) and their same-stem non-video sidecars (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.sup`, `.nfo`, `.bif`, and `-thumb`/`-poster`/`-fanart` images) are atomically renamed into `<mediaDir>/<TRAILER_DIR_NAME>/` with their original filenames preserved. Existing `Trailers/` directory casing is reused if present.
+- **Safety guards**: Never overwrites an existing file at the destination (`skipped_conflict`), skips flat directories shared by multiple distinct titles (`skipped_shared_dir`, while allowing multi-version movies in one folder), skips symlinks (`skipped_symlink`), and skips items with active download jobs (`skipped_active_job`).
+- **Sync & refresh**: Updates SQLite local trailer records and asks Jellyfin/Emby to refresh each affected item so stale root paths are cleared.
+
+---
+
 ## HTTP API Examples
 
 Load the generated token from `.env`:
@@ -205,6 +222,15 @@ curl -fsS -X POST \
   -H "Content-Type: application/json" \
   -d '{"mode":"all","limit":5}' \
   "${BASE}/api/v1/scan"
+```
+
+Preview or apply inline trailer migration into `trailers/`:
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"dry_run":true}' \
+  "${BASE}/api/v1/trailers/migrate"
 ```
 
 List or cancel jobs:

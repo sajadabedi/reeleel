@@ -142,3 +142,66 @@ func TestExtractAndBuildTrailerFilename(t *testing.T) {
 		}
 	})
 }
+
+func TestDetectInlineTrailersAndSidecars(t *testing.T) {
+	tmp := t.TempDir()
+	movieDir := filepath.Join(tmp, "Alien (1979)")
+	trailersDir := filepath.Join(movieDir, "Trailers")
+	if err := os.MkdirAll(trailersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inlineTrailer := filepath.Join(movieDir, "Alien (1979)-trailer.mkv")
+	inlineTrailer2 := filepath.Join(movieDir, "Alien (1979)-trailer2.mp4")
+
+	files := []string{
+		filepath.Join(movieDir, "Alien (1979).mkv"),
+		filepath.Join(movieDir, "Alien (1979).en.srt"),
+		filepath.Join(movieDir, "Alien (1979).nfo"),
+		filepath.Join(movieDir, "Alien (1979)-poster.jpg"),
+		inlineTrailer,
+		inlineTrailer2,
+		filepath.Join(movieDir, "Alien (1979)-trailer.nfo"),
+		filepath.Join(movieDir, "Alien (1979)-trailer.en.srt"),
+		filepath.Join(movieDir, "Alien (1979)-trailer.en.forced.vtt"),
+		filepath.Join(movieDir, "Alien (1979)-trailer-thumb.jpg"),
+		filepath.Join(movieDir, "Alien (1979)-trailer-poster.png"),
+		filepath.Join(movieDir, "Alien (1979)-trailer-thumb.srt"), // non-image with -thumb must not match
+		filepath.Join(movieDir, "Alien (1979)-trailer2.srt"),      // belongs to trailer2, not trailer
+		filepath.Join(movieDir, ".Alien (1979)-trailer.srt"),      // hidden ignored
+		filepath.Join(movieDir, "Alien (1979)-trailer.mp4.part"),  // partial ignored
+		filepath.Join(trailersDir, "Official Trailer.mp4"),        // inside Trailers dir, not inline
+	}
+	for _, f := range files {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotInline, err := DetectInlineTrailers(movieDir)
+	if err != nil {
+		t.Fatalf("DetectInlineTrailers error: %v", err)
+	}
+	wantInline := []string{
+		inlineTrailer,
+		inlineTrailer2,
+	}
+	if !reflect.DeepEqual(gotInline, wantInline) {
+		t.Fatalf("DetectInlineTrailers mismatch:\n got: %v\nwant: %v", gotInline, wantInline)
+	}
+
+	gotSidecars, err := DetectTrailerSidecars(movieDir, inlineTrailer)
+	if err != nil {
+		t.Fatalf("DetectTrailerSidecars error: %v", err)
+	}
+	wantSidecars := []string{
+		filepath.Join(movieDir, "Alien (1979)-trailer-poster.png"),
+		filepath.Join(movieDir, "Alien (1979)-trailer-thumb.jpg"),
+		filepath.Join(movieDir, "Alien (1979)-trailer.en.forced.vtt"),
+		filepath.Join(movieDir, "Alien (1979)-trailer.en.srt"),
+		filepath.Join(movieDir, "Alien (1979)-trailer.nfo"),
+	}
+	if !reflect.DeepEqual(gotSidecars, wantSidecars) {
+		t.Fatalf("DetectTrailerSidecars mismatch:\n got: %v\nwant: %v", gotSidecars, wantSidecars)
+	}
+}
