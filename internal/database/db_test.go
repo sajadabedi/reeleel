@@ -539,3 +539,113 @@ VALUES
 		}
 	})
 }
+
+func TestClaimNextReadyNonYouTubeJobAndDeferredRequeue(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "non-yt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Now().UTC()
+	seed := []JobRecord{
+		{
+			ID:             "job-yt-watch",
+			JellyfinItemID: "mv-1",
+			ItemName:       "YT Watch",
+			ItemType:       "Movie",
+			Priority:       100,
+			CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			YouTubeVideoID: "8g18jFHCLXk",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			DownloadMode:   "all",
+			NextAttemptAt:  now,
+		},
+		{
+			ID:             "job-discovery",
+			JellyfinItemID: "mv-2",
+			ItemName:       "Discovery",
+			ItemType:       "Movie",
+			Priority:       100,
+			CandidateURL:   "",
+			DownloadMode:   "best",
+			NextAttemptAt:  now,
+		},
+		{
+			ID:             "job-youtu-be",
+			JellyfinItemID: "mv-3",
+			ItemName:       "YT Short",
+			ItemType:       "Movie",
+			Priority:       100,
+			CandidateURL:   "https://youtu.be/dQw4w9WgXcQ",
+			TrailerKey:     "url:short",
+			DownloadMode:   "all",
+			NextAttemptAt:  now,
+		},
+		{
+			ID:             "job-vimeo",
+			JellyfinItemID: "mv-4",
+			ItemName:       "Vimeo Movie",
+			ItemType:       "Movie",
+			Priority:       0,
+			CandidateURL:   "https://vimeo.com/1084537",
+			TrailerKey:     "vimeo:1084537",
+			DownloadMode:   "all",
+			NextAttemptAt:  now,
+		},
+	}
+	for _, j := range seed {
+		if _, err := db.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s) failed: %v", j.ID, err)
+		}
+	}
+
+	claimed, err := db.ClaimNextReadyNonYouTubeJob(ctx, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ClaimNextReadyNonYouTubeJob failed: %v", err)
+	}
+	if claimed.ID != "job-vimeo" {
+		t.Fatalf("expected job-vimeo claimed first, got %s", claimed.ID)
+	}
+
+	if _, err := db.ClaimNextReadyNonYouTubeJob(ctx, now.Add(time.Second)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when only YT/discovery jobs remain, got %v", err)
+	}
+
+	// Claim a YT job, verify attempt_count increments to 1, then deferred-requeue restores it to 0.
+	ytClaimed, err := db.ClaimNextReadyJob(ctx, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ClaimNextReadyJob failed: %v", err)
+	}
+	if ytClaimed.AttemptCount != 1 {
+		t.Fatalf("expected AttemptCount=1 after claim, got %d", ytClaimed.AttemptCount)
+	}
+
+	deferUntil := now.Add(15 * time.Minute)
+	if err := db.RequeueJobDeferred(ctx, ytClaimed.ID, deferUntil, "bot check", "bot_blocked"); err != nil {
+		t.Fatalf("RequeueJobDeferred failed: %v", err)
+	}
+	reloaded, err := db.GetJob(ctx, ytClaimed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.State != JobStateQueued || reloaded.AttemptCount != 0 || reloaded.LastErrorClass != "bot_blocked" || reloaded.LastError != "bot check" {
+		t.Fatalf("unexpected deferred job state: %+v", reloaded)
+	}
+
+	// Cancelled jobs must stay cancelled on RequeueJobDeferred.
+	if _, err := db.CancelJob(ctx, reloaded.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequeueJobDeferred(ctx, reloaded.ID, deferUntil, "late error", "bot_blocked"); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := db.GetJob(ctx, reloaded.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.State != JobStateCancelled {
+		t.Fatalf("expected cancelled job to remain cancelled, got %s", cancelled.State)
+	}
+}

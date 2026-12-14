@@ -109,6 +109,11 @@ jobs:
             docker run --rm --platform "linux/${arch}" "$img" --version
             docker run --rm --platform "linux/${arch}" --entrypoint yt-dlp "$img" --version
             docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | sed -n '1p'
+            docker run --rm --platform "linux/${arch}" --entrypoint sh "$img" -c 'qjs --help 2>&1 | grep -qi "QuickJS-ng"'
+            yt_debug="$(docker run --rm --platform "linux/${arch}" --entrypoint sh "$img" -c 'yt-dlp -v --js-runtimes quickjs 2>&1 || true')"
+            echo "$yt_debug" | grep -q 'JS runtimes:.*quickjs-ng'
+            ! echo "$yt_debug" | grep -qi 'JS runtimes:.*unsupported'
+            echo "$yt_debug" | grep -q 'yt_dlp_ejs'
           done
 
       - name: Test published image via scripts/install.sh in clean temp dir

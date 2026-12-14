@@ -38,6 +38,7 @@ type DiscoverOptions struct {
 	Languages           []string
 	StrictLanguage      *bool
 	TrailerDownloadMode string
+	BeforeProbe         func(ctx context.Context, rawURL string) error
 }
 
 // DiscoveryResult bundles ranked candidates and the resolved language parameters used.
@@ -46,6 +47,7 @@ type DiscoveryResult struct {
 	OriginalLanguage  string
 	ResolvedLanguages []string
 	StrictLanguage    bool
+	YouTubeError      error
 }
 
 // Discoverer gathers, probes, and scores trailer candidates for a Jellyfin item.
@@ -259,6 +261,7 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		limit = maxCandidatesToProbe
 	}
 
+	var ytBackoffErr error
 	for i := 0; i < len(list); i++ {
 		shouldProbe := i < limit || (allMode && hasSource(list[i].Sources, "jellyfin"))
 		if !shouldProbe {
@@ -268,9 +271,26 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		if d.prober == nil {
 			continue
 		}
+		isYT := IsYouTubeURL(list[i].URL)
+		if isYT {
+			if ytBackoffErr != nil {
+				list[i].ProbeError = ytBackoffErr.Error()
+				continue
+			}
+			if opts.BeforeProbe != nil {
+				if bpErr := opts.BeforeProbe(ctx, list[i].URL); bpErr != nil {
+					ytBackoffErr = bpErr
+					list[i].ProbeError = bpErr.Error()
+					continue
+				}
+			}
+		}
 		meta, err := d.prober.Probe(ctx, list[i].URL)
 		if err != nil {
 			list[i].ProbeError = err.Error()
+			if isYT && (errors.Is(err, ErrYouTubeBotBlocked) || errors.Is(err, ErrYouTubeRateLimited)) {
+				ytBackoffErr = err
+			}
 			continue
 		}
 		if list[i].VideoID == "" && IsYouTubeURL(list[i].URL) && meta.ID != "" {
@@ -324,6 +344,7 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		OriginalLanguage:  originalLang,
 		ResolvedLanguages: resolvedLangs,
 		StrictLanguage:    strict,
+		YouTubeError:      ytBackoffErr,
 	}, nil
 }
 

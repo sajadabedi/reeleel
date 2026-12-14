@@ -87,6 +87,7 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 | `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
 | `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/<Title> [<provider>-<id>].mp4` in `all` mode, or `TRAILER_FILENAME` in `best` mode); requires `TMDB_API_KEY` for automatic discovery |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
+| `YTDLP_JS_RUNTIMES` | `auto` *(Docker: `quickjs`)* | JavaScript runtime(s) for `yt-dlp` YouTube EJS challenges: `auto` (detect `quickjs`, `deno`, `node`), `none`, or comma-separated `quickjs\|deno\|node\|bun[:/path]` |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
 | `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
@@ -241,10 +242,11 @@ curl -fsS -X POST \
   "${BASE}/api/v1/trailers/migrate"
 ```
 
-List or cancel jobs:
+List or cancel jobs, or resume a paused YouTube queue:
 ```bash
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/jobs"
 curl -fsS -X DELETE -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/jobs/<JOB_ID>"
+curl -fsS -X POST -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/youtube/resume"
 ```
 
 OpenAPI 3.1 specification: [api/openapi.yaml](../api/openapi.yaml) (`GET /api/v1/openapi.yaml`).
@@ -267,6 +269,13 @@ Temporary staging files (`.reeleel-tmp-*`, `*.part`, `*.ytdl`) are ignored durin
 ---
 
 ## Cookies & YouTube Rate-Limit Guidance
+
+Reeleel's official Docker image bundles **`quickjs-ng`** (`qjs`) and sets `YTDLP_JS_RUNTIMES=quickjs` alongside the official `yt-dlp` release binary (which already embeds `yt-dlp-ejs`). `quickjs-ng` keeps idle RAM at **0 MB**, uses only ~1 MB on disk, and minimizes peak RAM spikes inside `mem_limit: 384m` compared to V8-based runtimes.
+
+When YouTube returns `"Sign in to confirm you're not a bot"` or HTTP 429:
+- **Global circuit breaker (no job exhaustion):** Reeleel pauses YouTube probes and downloads globally (`15m` → `30m` → `60m` → `2h` → `4h` on bot challenges, `5m` → `15m` → `30m` → `60m` on 429s) without burning individual job `attempt_count` retries or blocking non-YouTube downloads (such as Vimeo). After each cooldown, a single canary job tests YouTube before resuming the rest of the queue.
+- **Separate status reporting:** `/healthz` and `/readyz` reflect service and binary/JS-runtime readiness (unaffected by YouTube blocks), while `GET /api/v1/status` reports `youtube.status` (`ok`, `rate_limited`, or `blocked`), `youtube.reason`, `youtube.cooldown_until`, and `dependencies.js_runtime`.
+- **Automatic & manual resume:** Persisted YouTube backoff clears automatically if the JS runtime changes across an image upgrade or when `/config/cookies.txt` is added or updated; you can also clear it immediately via `POST /api/v1/youtube/resume`.
 
 > [!WARNING]
 > **YouTube Rate Limiting & Account Risk:** Large automated YouTube download batches can trigger HTTP 429 rate limits or `"Sign in to confirm you're not a bot"` checks. **Do not** export cookies from a primary or valuable personal Google/YouTube account—automated fetching with account cookies can lead to account flags or restrictions. Keep `CONCURRENCY=1` and `DOWNLOAD_DELAY` nonzero (default `2m`), and use `"limit"` for large initial backfills.
@@ -337,5 +346,5 @@ Trailers saved inside your media library folders remain untouched.
 
 - **`/readyz` reports `jellyfin: error: ...` or `emby: error: ...`**: Check `JELLYFIN_URL`/`JELLYFIN_API_KEY` (or `EMBY_URL`/`EMBY_API_KEY`), and attach `DOCKER_NETWORK` if using a Compose service hostname.
 - **`destination media directory is read-only`**: Confirm your media mount uses `:rw` and is writable by UID/GID `1000:1000` (or your configured `PUID`/`PGID`).
-- **YouTube bot check / HTTP 429**: Reeleel backs off automatically and applies a global YouTube cooldown. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.
+- **YouTube bot check / HTTP 429**: Check `GET /api/v1/status` (`youtube` and `dependencies.js_runtime`). Reeleel pauses YouTube jobs globally without marking them permanently failed, continues non-YouTube downloads, and recovers automatically on cooldown expiry, image JS runtime upgrades, `/config/cookies.txt` updates, or `POST /api/v1/youtube/resume`. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.
 - **View logs**: `docker compose -f ~/docker/reeleel/docker-compose.yml logs -f`

@@ -85,6 +85,11 @@ jobs:
             docker run --rm --platform "linux/${arch}" --entrypoint yt-dlp "$img" --version
             docker run --rm --platform "linux/${arch}" --entrypoint ffmpeg "$img" -version | sed -n '1p'
             docker run --rm --platform "linux/${arch}" --entrypoint ffprobe "$img" -version | sed -n '1p'
+            docker run --rm --platform "linux/${arch}" --entrypoint sh "$img" -c 'qjs --help 2>&1 | grep -qi "QuickJS-ng"'
+            yt_debug="$(docker run --rm --platform "linux/${arch}" --entrypoint sh "$img" -c 'yt-dlp -v --js-runtimes quickjs 2>&1 || true')"
+            echo "$yt_debug" | grep -q 'JS runtimes:.*quickjs-ng'
+            ! echo "$yt_debug" | grep -qi 'JS runtimes:.*unsupported'
+            echo "$yt_debug" | grep -q 'yt_dlp_ejs'
 
             tmp="$(mktemp -d)"
             mkdir -p "${tmp}/media/Movies/Test (2025)" "${tmp}/config"
@@ -137,6 +142,8 @@ jobs:
             curl -fsS http://127.0.0.1:7890/readyz | grep -q '"ready":true'
             status_json="$(curl -fsS -H 'Authorization: Bearer ci-svc-token' http://127.0.0.1:7890/api/v1/status)"
             echo "$status_json" | grep -q '"reachable":true'
+            echo "$status_json" | grep -q '"js_runtime":{[^}]*"supported":true'
+            echo "$status_json" | grep -q '"youtube":{[^}]*"status":"ok"'
             ! echo "$status_json" | grep -q 'ci-jf-secret'
             docker exec "smoke-${arch}" /usr/local/bin/reeleel healthcheck
 

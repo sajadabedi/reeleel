@@ -1233,3 +1233,199 @@ func TestHTTPAPIMigrateTrailers(t *testing.T) {
 		}
 	}
 }
+
+func TestReadyzDependenciesAndYouTubeStatusResume(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	mvDir := filepath.Join(mediaRoot, "Movies", "StatusMovie (2024)")
+	for _, d := range []string{mvDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiToken = "status-secret-token"
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "jf-key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     apiToken,
+		Concurrency:         1,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		YTDLPJSRuntimes:     "quickjs",
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.7.1",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := stubAPIJF{
+		items: []jellyfin.MediaItem{
+			{Id: "mv-s", Name: "StatusMovie", Type: "Movie", Path: filepath.Join(mvDir, "StatusMovie (2024).mkv")},
+		},
+	}
+
+	botErrRunner := func(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+		return nil, []byte("ERROR: Sign in to confirm you’re not a bot"), os.ErrPermission
+	}
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(botErrRunnerAdapter(botErrRunner), "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(botErrRunnerAdapter(botErrRunner), "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  10 * time.Millisecond,
+		RetryPolicy: &jobs.RetryPolicy{
+			BotBlockCooldownFn: func(_ int) time.Duration { return 10 * time.Minute },
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	if _, err := mgr.Enqueue(ctx, jobs.EnqueueRequest{
+		ItemID:       "mv-s",
+		ItemName:     "StatusMovie",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=STATUS00001",
+		DownloadMode: config.TrailerDownloadModeAll,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Status().YouTubeBlocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !mgr.Status().YouTubeBlocked {
+		t.Fatal("expected manager to become YouTubeBlocked")
+	}
+
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	newTestHandler := func(deps downloader.DependencyReport) http.Handler {
+		s := NewServer(ServerOptions{
+			Config:       cfg,
+			DB:           db,
+			Jellyfin:     jf,
+			Discoverer:   disc,
+			Jobs:         mgr,
+			Scanner:      sc,
+			Redactor:     red,
+			Dependencies: &deps,
+		})
+		t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+		return s.Handler()
+	}
+
+	// 1. Missing/unsupported JS runtime causes /readyz 503.
+	badDeps := downloader.DependencyReport{
+		YTDLP:     downloader.BinaryStatus{Found: true, Supported: true, Version: "2026.12.06"},
+		FFProbe:   downloader.BinaryStatus{Found: true, Supported: true, Version: "9.1"},
+		FFmpeg:    downloader.BinaryStatus{Found: true, Supported: true, Version: "9.1"},
+		JSRuntime: downloader.JSRuntimeStatus{Configured: "quickjs", Runtime: "quickjs", Error: "quickjs (qjs) not found"},
+	}
+	badRec := httptest.NewRecorder()
+	newTestHandler(badDeps).ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if badRec.Code != http.StatusServiceUnavailable || !strings.Contains(badRec.Body.String(), `"js_runtime":"error: quickjs (qjs) not found"`) {
+		t.Fatalf("expected 503 with js_runtime error, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. Supported quickjs-ng keeps /healthz and /readyz 200 OK even while YouTube is bot-blocked.
+	goodDeps := downloader.DependencyReport{
+		YTDLP:   downloader.BinaryStatus{Found: true, Supported: true, Version: "2026.12.06"},
+		FFProbe: downloader.BinaryStatus{Found: true, Supported: true, Version: "9.1"},
+		FFmpeg:  downloader.BinaryStatus{Found: true, Supported: true, Version: "9.1"},
+		JSRuntime: downloader.JSRuntimeStatus{
+			Configured: "quickjs",
+			Runtime:    "quickjs-ng",
+			Arg:        "quickjs",
+			Version:    "0.18.0",
+			Found:      true,
+			Supported:  true,
+		},
+	}
+	h := newTestHandler(goodDeps)
+
+	healthRec := httptest.NewRecorder()
+	h.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got %d", healthRec.Code)
+	}
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK || !strings.Contains(readyRec.Body.String(), `"ready":true`) || !strings.Contains(readyRec.Body.String(), `"js_runtime":"ok (quickjs-ng 0.18.0)"`) {
+		t.Fatalf("expected /readyz 200 while YT blocked, got %d: %s", readyRec.Code, readyRec.Body.String())
+	}
+
+	// 3. /api/v1/status reports youtube.status="blocked" + reason="bot_blocked" and dependencies.
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+apiToken)
+	statusRec := httptest.NewRecorder()
+	h.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("status expected 200, got %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+	var stPayload struct {
+		YouTube      map[string]any              `json:"youtube"`
+		Dependencies downloader.DependencyReport `json:"dependencies"`
+	}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &stPayload); err != nil {
+		t.Fatal(err)
+	}
+	if stPayload.YouTube["status"] != "blocked" || stPayload.YouTube["blocked"] != true || stPayload.YouTube["reason"] != "bot_blocked" {
+		t.Fatalf("unexpected youtube status payload: %+v", stPayload.YouTube)
+	}
+	if !stPayload.Dependencies.JSRuntime.Supported || stPayload.Dependencies.JSRuntime.Runtime != "quickjs-ng" {
+		t.Fatalf("unexpected dependencies payload: %+v", stPayload.Dependencies)
+	}
+
+	// 4. POST /api/v1/youtube/resume requires auth and clears block to status="ok".
+	unauthResume := httptest.NewRecorder()
+	h.ServeHTTP(unauthResume, httptest.NewRequest(http.MethodPost, "/api/v1/youtube/resume", nil))
+	if unauthResume.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token on /api/v1/youtube/resume, got %d", unauthResume.Code)
+	}
+
+	resumeReq := httptest.NewRequest(http.MethodPost, "/api/v1/youtube/resume", nil)
+	resumeReq.Header.Set("Authorization", "Bearer "+apiToken)
+	resumeRec := httptest.NewRecorder()
+	h.ServeHTTP(resumeRec, resumeReq)
+	if resumeRec.Code != http.StatusOK || !strings.Contains(resumeRec.Body.String(), `"resumed":true`) || !strings.Contains(resumeRec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("unexpected resume response: %d %s", resumeRec.Code, resumeRec.Body.String())
+	}
+
+	// 5. YTDLP_JS_RUNTIMES=none keeps /readyz 200 with js_runtime="disabled".
+	disabledDeps := goodDeps
+	disabledDeps.JSRuntime = downloader.JSRuntimeStatus{Configured: "none", Warning: "disabled"}
+	disabledReady := httptest.NewRecorder()
+	newTestHandler(disabledDeps).ServeHTTP(disabledReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if disabledReady.Code != http.StatusOK || !strings.Contains(disabledReady.Body.String(), `"js_runtime":"disabled"`) {
+		t.Fatalf("expected /readyz 200 with js_runtime=disabled, got %d: %s", disabledReady.Code, disabledReady.Body.String())
+	}
+}
+
+type botErrRunnerAdapter func(ctx context.Context, name string, args ...string) ([]byte, []byte, error)
+
+func (f botErrRunnerAdapter) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	return f(ctx, name, args...)
+}

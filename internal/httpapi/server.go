@@ -11,6 +11,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/candidates"
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
 	"github.com/sajadabedi/reeleel/internal/scanner"
@@ -33,6 +34,7 @@ type ServerOptions struct {
 	Redactor         *config.Redactor
 	Logger           *slog.Logger
 	SkipBinaryChecks bool
+	Dependencies     *downloader.DependencyReport
 }
 
 // Server wraps the HTTP router and graceful shutdown lifecycle.
@@ -48,6 +50,10 @@ type Server struct {
 	startedAt        time.Time
 	httpServer       *http.Server
 	skipBinaryChecks bool
+
+	depMu         sync.Mutex
+	cachedDeps    *downloader.DependencyReport
+	depsCheckedAt time.Time
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -66,6 +72,14 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
+	var cachedDeps *downloader.DependencyReport
+	var checkedAt time.Time
+	if opts.Dependencies != nil {
+		cp := *opts.Dependencies
+		cachedDeps = &cp
+		checkedAt = time.Now().UTC()
+	}
+
 	s := &Server{
 		cfg:              opts.Config,
 		db:               opts.DB,
@@ -77,6 +91,8 @@ func NewServer(opts ServerOptions) *Server {
 		logger:           logger,
 		startedAt:        time.Now().UTC(),
 		skipBinaryChecks: opts.SkipBinaryChecks,
+		cachedDeps:       cachedDeps,
+		depsCheckedAt:    checkedAt,
 		bgCtx:            bgCtx,
 		bgCancel:         bgCancel,
 	}
@@ -111,6 +127,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/jobs", s.requireAPIAuth(http.HandlerFunc(s.handleListJobs)))
 	mux.Handle("GET /api/v1/jobs/{jobId}", s.requireAPIAuth(http.HandlerFunc(s.handleGetJob)))
 	mux.Handle("DELETE /api/v1/jobs/{jobId}", s.requireAPIAuth(http.HandlerFunc(s.handleCancelJob)))
+	mux.Handle("POST /api/v1/youtube/resume", s.requireAPIAuth(http.HandlerFunc(s.handleResumeYouTube)))
 	mux.Handle("GET /api/v1/openapi.yaml", s.requireAPIAuth(http.HandlerFunc(s.handleOpenAPI)))
 
 	// Webhook endpoint supports dedicated WEBHOOK_SECRET or SERVICE_API_TOKEN.
@@ -146,4 +163,22 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+func (s *Server) getDependencies(ctx context.Context) downloader.DependencyReport {
+	s.depMu.Lock()
+	if s.cachedDeps != nil && time.Since(s.depsCheckedAt) < 60*time.Second {
+		cp := *s.cachedDeps
+		s.depMu.Unlock()
+		return cp
+	}
+	s.depMu.Unlock()
+
+	rep := downloader.CheckDependencies(ctx, s.cfg)
+
+	s.depMu.Lock()
+	s.cachedDeps = &rep
+	s.depsCheckedAt = time.Now().UTC()
+	s.depMu.Unlock()
+	return rep
 }

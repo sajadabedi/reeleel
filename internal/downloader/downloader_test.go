@@ -27,7 +27,7 @@ func TestBuildYTDLPArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	argsWithCookies := buildYTDLPArgs(720, nil, false, cookies, "/data/Movie/trailers/.reeleel-tmp-1.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	argsWithCookies := buildYTDLPArgs(720, nil, false, cookies, nil, false, "/data/Movie/trailers/.reeleel-tmp-1.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
 	joined := strings.Join(argsWithCookies, " ")
 	if !strings.Contains(joined, "res:720,vcodec:h264,acodec:aac") {
 		t.Fatalf("missing 720p sort spec: %s", joined)
@@ -42,19 +42,19 @@ func TestBuildYTDLPArgs(t *testing.T) {
 		t.Fatalf("expected -- URL separator: %s", joined)
 	}
 
-	argsNoCookies := buildYTDLPArgs(1080, nil, false, filepath.Join(tmp, "missing.txt"), "/out.%(ext)s", "https://example.com/v.mp4")
+	argsNoCookies := buildYTDLPArgs(1080, nil, false, filepath.Join(tmp, "missing.txt"), nil, false, "/out.%(ext)s", "https://example.com/v.mp4")
 	if strings.Contains(strings.Join(argsNoCookies, " "), "--cookies") {
 		t.Fatalf("did not expect --cookies when file is absent")
 	}
 
-	argsLang := buildYTDLPArgs(1080, []string{"de", "en"}, false, "", "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	argsLang := buildYTDLPArgs(1080, []string{"de", "en"}, false, "", nil, false, "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
 	joinedLang := strings.Join(argsLang, " ")
 	wantLang := "bv*[height<=1080]+(ba[language=de]/ba[language^=de-]/ba[language=en]/ba[language^=en-]/ba)/b[height<=1080]/bv*+(ba[language=de]/ba[language^=de-]/ba[language=en]/ba[language^=en-]/ba)/b"
 	if !strings.Contains(joinedLang, wantLang) {
 		t.Fatalf("unexpected non-strict multi-audio format spec:\ngot:  %s\nwant: %s", joinedLang, wantLang)
 	}
 
-	argsRegionStrict := buildYTDLPArgs(1080, []string{"pt-BR", "en", "bad[tag]", "original"}, true, "", "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	argsRegionStrict := buildYTDLPArgs(1080, []string{"pt-BR", "en", "bad[tag]", "original"}, true, "", nil, false, "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
 	joinedStrict := strings.Join(argsRegionStrict, " ")
 	if strings.Contains(joinedStrict, "bad[tag]") || strings.Contains(joinedStrict, "original") {
 		t.Fatalf("invalid or unresolved tag leaked into yt-dlp args: %s", joinedStrict)
@@ -64,6 +64,16 @@ func TestBuildYTDLPArgs(t *testing.T) {
 	}
 	if strings.Contains(joinedStrict, "/ba)") || strings.HasSuffix(joinedStrict, "/b") || strings.Contains(joinedStrict, "/b/") {
 		t.Fatalf("strict mode must not include untagged audio/muxed fallback: %s", joinedStrict)
+	}
+
+	argsQuickJS := buildYTDLPArgs(1080, nil, false, "", []string{"quickjs"}, false, "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	if !strings.Contains(strings.Join(argsQuickJS, " "), "--js-runtimes quickjs") {
+		t.Fatalf("expected --js-runtimes quickjs in args: %v", argsQuickJS)
+	}
+	argsDisabledJS := buildYTDLPArgs(1080, nil, false, "", []string{"quickjs"}, true, "/out.%(ext)s", "https://www.youtube.com/watch?v=8g18jFHCLXk")
+	joinedDisabled := strings.Join(argsDisabledJS, " ")
+	if !strings.Contains(joinedDisabled, "--no-js-runtimes") || strings.Contains(joinedDisabled, "--js-runtimes ") {
+		t.Fatalf("expected --no-js-runtimes without --js-runtimes, got: %v", argsDisabledJS)
 	}
 }
 

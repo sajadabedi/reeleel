@@ -3,12 +3,21 @@ package candidates
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/sajadabedi/reeleel/internal/config"
+	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/language"
+)
+
+var (
+	// ErrYouTubeBotBlocked indicates YouTube rejected probing with a bot-check challenge.
+	ErrYouTubeBotBlocked = errors.New("youtube bot check detected")
+	// ErrYouTubeRateLimited indicates YouTube rejected probing due to rate limiting.
+	ErrYouTubeRateLimited = errors.New("youtube rate limit detected")
 )
 
 // CommandRunner executes external CLI binaries with isolated stdout/stderr capture.
@@ -58,10 +67,19 @@ type ytdlpJSON struct {
 
 // Prober extracts candidate metadata using yt-dlp without downloading video bytes.
 type Prober struct {
-	runner      CommandRunner
-	ytdlpBin    string
-	cookiesFile string
-	redactor    *config.Redactor
+	runner            CommandRunner
+	ytdlpBin          string
+	cookiesFile       string
+	jsRuntimes        []string
+	disableJSRuntimes bool
+	redactor          *config.Redactor
+}
+
+// WithJSRuntimes configures external JavaScript runtimes passed to yt-dlp during probing.
+func (p *Prober) WithJSRuntimes(runtimes []string, disable bool) *Prober {
+	p.jsRuntimes = append([]string(nil), runtimes...)
+	p.disableJSRuntimes = disable
+	return p
 }
 
 // NewProber creates a Prober backed by runner.
@@ -90,7 +108,15 @@ func (p *Prober) Probe(ctx context.Context, rawURL string) (ProbeMetadata, error
 	args := []string{
 		"--dump-single-json",
 		"--no-playlist",
-		"--no-warnings",
+	}
+	if p.disableJSRuntimes {
+		args = append(args, "--no-js-runtimes")
+	} else {
+		for _, rt := range p.jsRuntimes {
+			if trimmed := strings.TrimSpace(rt); trimmed != "" {
+				args = append(args, "--js-runtimes", trimmed)
+			}
+		}
 	}
 	if p.cookiesFile != "" {
 		if info, statErr := os.Stat(p.cookiesFile); statErr == nil && !info.IsDir() {
@@ -104,6 +130,14 @@ func (p *Prober) Probe(ctx context.Context, rawURL string) (ProbeMetadata, error
 		errText := strings.TrimSpace(p.redactor.String(string(stderr)))
 		if errText == "" {
 			errText = p.redactor.Error(runErr)
+		}
+		if IsYouTubeURL(normURL) {
+			switch downloader.ClassifyError(runErr, errText) {
+			case downloader.ErrorClassBotBlocked:
+				return ProbeMetadata{}, fmt.Errorf("%w: yt-dlp probe failed: %s", ErrYouTubeBotBlocked, errText)
+			case downloader.ErrorClassRateLimited:
+				return ProbeMetadata{}, fmt.Errorf("%w: yt-dlp probe failed: %s", ErrYouTubeRateLimited, errText)
+			}
 		}
 		return ProbeMetadata{}, fmt.Errorf("yt-dlp probe failed: %s", errText)
 	}

@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}" \
     -o /out/reeleel ./cmd/reeleel
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 ARG VERSION=dev
 ARG YTDLP_VERSION=2026.12.06
@@ -33,7 +33,7 @@ LABEL org.opencontainers.image.title="Reeleel" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 
-RUN apk add --no-cache ca-certificates tzdata ffmpeg python3 && \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg python3 quickjs-ng && \
     apk add --no-cache --virtual .fetch-deps curl && \
     curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" -o /usr/local/bin/yt-dlp && \
     echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c - && \
@@ -53,6 +53,7 @@ ENV HOME=/config \
     MEDIA_PATH=/data \
     CONFIG_PATH=/config \
     LISTEN_ADDR=:7890 \
+    YTDLP_JS_RUNTIMES=quickjs \
     TZ=UTC
 
 EXPOSE 7890

@@ -13,6 +13,7 @@ type ErrorClass string
 const (
 	ErrorClassTransient   ErrorClass = "transient"
 	ErrorClassRateLimited ErrorClass = "rate_limited"
+	ErrorClassBotBlocked  ErrorClass = "bot_blocked"
 	ErrorClassPermanent   ErrorClass = "permanent"
 )
 
@@ -34,11 +35,20 @@ func ClassifyError(err error, stderr string) ErrorClass {
 	// Normalize curly apostrophe from YouTube bot-check messages.
 	combined = strings.ReplaceAll(combined, "\u2019", "'")
 
+	botBlockIndicators := []string{
+		"confirm you're not a bot",
+		"use --cookies-from-browser or --cookies for the authentication",
+	}
+	for _, needle := range botBlockIndicators {
+		if strings.Contains(combined, needle) {
+			return ErrorClassBotBlocked
+		}
+	}
+
 	rateLimitIndicators := []string{
 		"http error 429",
 		"429: too many requests",
 		"too many requests",
-		"sign in to confirm you're not a bot",
 		"rate-limit",
 		"rate limit",
 	}

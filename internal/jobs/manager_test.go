@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -728,4 +729,489 @@ func TestManagerForceReplaceRemovesSupersededFileAndStaleProvenance(t *testing.T
 	if err != nil || len(rows) != 1 || rows[0].TrailerKey != "vimeo:1084537" {
 		t.Fatalf("expected only new vimeo:1084537 provenance row remaining, got %+v err=%v", rows, err)
 	}
+}
+
+func newBotTestConfig(mediaRoot, configDir, mode, cookiesFile string, concurrency int) config.Config {
+	return config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          ":7890",
+		Concurrency:         concurrency,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: mode,
+		CookiesFile:         cookiesFile,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
+	}
+}
+
+func waitForYouTubeBlocked(t *testing.T, mgr *Manager) RuntimeStatus {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := mgr.Status(); st.YouTubeBlocked {
+			return st
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for YouTubeBlocked status (got %+v)", mgr.Status())
+	return RuntimeStatus{}
+}
+
+func TestManagerBotBlockGlobalPauseCanaryAndVimeoBypass(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	mvYT1 := filepath.Join(mediaRoot, "Movies", "MovieOne (2024)")
+	mvYT2 := filepath.Join(mediaRoot, "Movies", "MovieTwo (2024)")
+	mvYT3 := filepath.Join(mediaRoot, "Movies", "MovieThree (2024)")
+	mvVM := filepath.Join(mediaRoot, "Movies", "VimeoOnly (2024)")
+	for _, d := range []string{mvYT1, mvYT2, mvYT3, mvVM, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := newBotTestConfig(mediaRoot, configDir, config.TrailerDownloadModeAll, "", 2)
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"yt-1": {Id: "yt-1", Name: "MovieOne", Type: "Movie", Path: filepath.Join(mvYT1, "MovieOne (2024).mkv")},
+			"yt-2": {Id: "yt-2", Name: "MovieTwo", Type: "Movie", Path: filepath.Join(mvYT2, "MovieTwo (2024).mkv")},
+			"yt-3": {Id: "yt-3", Name: "MovieThree", Type: "Movie", Path: filepath.Join(mvYT3, "MovieThree (2024).mkv")},
+			"vm-1": {Id: "vm-1", Name: "VimeoOnly", Type: "Movie", Path: filepath.Join(mvVM, "VimeoOnly (2024).mkv")},
+		},
+	}
+
+	var blockYT atomic.Bool
+	blockYT.Store(true)
+	var gateCanary atomic.Bool
+	canaryEntered := make(chan struct{}, 4)
+	releaseCanary := make(chan struct{})
+	var ytAttempts atomic.Int32
+	var activeYTDLs atomic.Int32
+
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				target := args[len(args)-1]
+				if strings.Contains(target, "youtube.com") {
+					activeYTDLs.Add(1)
+					defer activeYTDLs.Add(-1)
+
+					ytAttempts.Add(1)
+					if blockYT.Load() {
+						return nil, []byte("ERROR: [youtube] Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."), errors.New("exit status 1")
+					}
+					if gateCanary.CompareAndSwap(true, false) {
+						select {
+						case canaryEntered <- struct{}{}:
+						default:
+						}
+						<-releaseCanary
+					}
+				}
+
+				var outTpl string
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"90.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+
+	red := config.NewRedactor()
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := NewManager(ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  10 * time.Millisecond,
+		RetryPolicy: &RetryPolicy{
+			BotBlockCooldownFn: func(_ int) time.Duration { return 180 * time.Millisecond },
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	// Enqueue one YT job first so it triggers the global bot block immediately.
+	jYT1, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "yt-1",
+		ItemName:     "MovieOne",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=AAAAAAAAA01",
+		DownloadMode: config.TrailerDownloadModeAll,
+		Priority:     PriorityHigh,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := waitForYouTubeBlocked(t, mgr)
+	if st.YouTubeBlockReason != string(downloader.ErrorClassBotBlocked) || st.CooldownUntil == nil {
+		t.Fatalf("expected active bot-blocked status, got %+v", st)
+	}
+
+	// Queue two more YT jobs and one Vimeo job while YouTube is blocked.
+	jYT2, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "yt-2",
+		ItemName:     "MovieTwo",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=BBBBBBBBB02",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jYT3, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "yt-3",
+		ItemName:     "MovieThree",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=CCCCCCCCC03",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jVM, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "vm-1",
+		ItemName:     "VimeoOnly",
+		ItemType:     "Movie",
+		CandidateURL: "https://vimeo.com/1084537",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Vimeo job must complete during YouTube cooldown.
+	waitForJobState(t, db, jVM.ID, database.JobStateCompleted)
+
+	// YT jobs must stay queued with 0 attempts consumed and 0 failed jobs.
+	for _, id := range []string{jYT1.ID, jYT2.ID, jYT3.ID} {
+		rec, getErr := db.GetJob(ctx, id)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if rec.State != database.JobStateQueued || rec.AttemptCount != 0 {
+			t.Fatalf("expected queued job %s with attempt_count=0 during bot block, got state=%s attempts=%d", id, rec.State, rec.AttemptCount)
+		}
+	}
+	counts, _ := db.GetJobCounts(ctx)
+	if counts[database.JobStateFailed] != 0 {
+		t.Fatalf("expected zero failed jobs during bot block, got %+v", counts)
+	}
+
+	// Allow post-cooldown canary to succeed and gate it to prove Concurrency=2 runs only 1 YT canary at a time.
+	gateCanary.Store(true)
+	blockYT.Store(false)
+
+	select {
+	case <-canaryEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-cooldown canary YouTube attempt")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	if got := activeYTDLs.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 canary YouTube download in flight, got %d", got)
+	}
+	close(releaseCanary)
+
+	// Canary clears block and all 3 YouTube jobs complete.
+	waitForJobState(t, db, jYT1.ID, database.JobStateCompleted)
+	waitForJobState(t, db, jYT2.ID, database.JobStateCompleted)
+	waitForJobState(t, db, jYT3.ID, database.JobStateCompleted)
+
+	after := mgr.Status()
+	if after.YouTubeBlocked || after.RateLimitStreak != 0 || after.CooldownUntil != nil {
+		t.Fatalf("expected YouTube backoff cleared after canary recovery, got %+v", after)
+	}
+	if ytAttempts.Load() < 4 {
+		t.Fatalf("expected at least 4 YT attempts, got %d", ytAttempts.Load())
+	}
+}
+
+func TestManagerDiscoveryBotBlockDoesNotPermanentFail(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	mvDir := filepath.Join(mediaRoot, "Movies", "DiscoverBlocked (2024)")
+	for _, d := range []string{mvDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := newBotTestConfig(mediaRoot, configDir, config.TrailerDownloadModeBest, "", 1)
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"mv-disc": {
+				Id:   "mv-disc",
+				Name: "DiscoverBlocked",
+				Type: "Movie",
+				Path: filepath.Join(mvDir, "DiscoverBlocked (2024).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Trailer 1", Url: "https://www.youtube.com/watch?v=DISCAAA0001"},
+					{Name: "Trailer 2", Url: "https://www.youtube.com/watch?v=DISCBBB0002"},
+				},
+			},
+		},
+	}
+
+	var blockProbe atomic.Bool
+	blockProbe.Store(true)
+	var probeCalls atomic.Int32
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				isProbe := false
+				var outTpl string
+				for i, a := range args {
+					if a == "--dump-single-json" {
+						isProbe = true
+					}
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				if isProbe {
+					probeCalls.Add(1)
+					if blockProbe.Load() {
+						return nil, []byte("ERROR: [youtube] Sign in to confirm you’re not a bot."), errors.New("exit status 1")
+					}
+					return []byte(`{"id":"DISCAAA0001","title":"DiscoverBlocked Official Trailer","duration":120,"language":"en","height":1080}`), nil, nil
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"120.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+
+	red := config.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(runner, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := NewManager(ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  10 * time.Millisecond,
+		RetryPolicy: &RetryPolicy{
+			BotBlockCooldownFn: func(_ int) time.Duration { return 150 * time.Millisecond },
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	job, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-disc",
+		ItemName:     "DiscoverBlocked",
+		ItemType:     "Movie",
+		DownloadMode: config.TrailerDownloadModeBest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitForYouTubeBlocked(t, mgr)
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected discovery to short-circuit after 1 YouTube probe, got %d", probeCalls.Load())
+	}
+	rec, err := db.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != database.JobStateQueued || rec.AttemptCount != 0 || rec.LastErrorClass != string(downloader.ErrorClassBotBlocked) {
+		t.Fatalf("expected discovery job deferred cleanly as bot_blocked, got %+v", rec)
+	}
+
+	blockProbe.Store(false)
+	waitForJobState(t, db, job.ID, database.JobStateCompleted)
+}
+
+func TestManagerPersistsAutoClearsAndResumesBackoff(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	mvDir := filepath.Join(mediaRoot, "Movies", "PersistMovie (2024)")
+	for _, d := range []string{mvDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cookiesPath := filepath.Join(configDir, "cookies.txt")
+	cfg := newBotTestConfig(mediaRoot, configDir, config.TrailerDownloadModeAll, cookiesPath, 1)
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"mv-p": {Id: "mv-p", Name: "PersistMovie", Type: "Movie", Path: filepath.Join(mvDir, "PersistMovie (2024).mkv")},
+		},
+	}
+	var failBot atomic.Bool
+	failBot.Store(true)
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				if failBot.Load() {
+					return nil, []byte("ERROR: Sign in to confirm you're not a bot"), errors.New("exit status 1")
+				}
+				var outTpl string
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+				return []byte(staged + "\n"), nil, nil
+			}
+			return []byte(`{"format":{"duration":"90.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+		},
+	}
+
+	red := config.NewRedactor()
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	policy := &RetryPolicy{
+		BotBlockCooldownFn: func(_ int) time.Duration { return 10 * time.Minute },
+	}
+	newMgr := func(fp string) *Manager {
+		m := NewManager(ManagerOptions{
+			Config:               cfg,
+			DB:                   db,
+			Jellyfin:             jf,
+			Downloader:           dl,
+			Redactor:             red,
+			PollEvery:            10 * time.Millisecond,
+			RetryPolicy:          policy,
+			JSRuntimeFingerprint: fp,
+		})
+		if err := m.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// 1. Trigger bot block and shut down manager.
+	mgr1 := newMgr("auto||")
+	job, err := mgr1.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-p",
+		ItemName:     "PersistMovie",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=PERSIST0001",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForYouTubeBlocked(t, mgr1)
+	_ = mgr1.Shutdown(context.Background())
+
+	// 2. Restart with same runtime fingerprint and cookies: block must persist.
+	mgr2 := newMgr("auto||")
+	st2 := mgr2.Status()
+	if !st2.YouTubeBlocked || st2.RateLimitStreak != 1 || st2.CooldownUntil == nil {
+		t.Fatalf("expected persisted backoff restored after restart, got %+v", st2)
+	}
+	_ = mgr2.Shutdown(context.Background())
+
+	// 3. Restart with upgraded JS runtime fingerprint: block must auto-clear and resume immediately.
+	failBot.Store(false)
+	mgr3 := newMgr("auto|quickjs-ng|0.18.0")
+	defer func() { _ = mgr3.Shutdown(context.Background()) }()
+	if mgr3.Status().YouTubeBlocked {
+		t.Fatalf("expected persisted backoff auto-cleared on runtime change, got %+v", mgr3.Status())
+	}
+	waitForJobState(t, db, job.ID, database.JobStateCompleted)
+
+	// 4. Trigger bot block again, then verify live cookies.txt creation clears immediately.
+	failBot.Store(true)
+	job2, err := mgr3.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-p",
+		ItemName:     "PersistMovie",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=PERSIST0002",
+		DownloadMode: config.TrailerDownloadModeAll,
+		Force:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForYouTubeBlocked(t, mgr3)
+
+	failBot.Store(false)
+	if err := os.WriteFile(cookiesPath, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForJobState(t, db, job2.ID, database.JobStateCompleted)
+
+	// 5. Trigger bot block a third time and verify ResumeYouTube clears it immediately.
+	failBot.Store(true)
+	job3, err := mgr3.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-p",
+		ItemName:     "PersistMovie",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=PERSIST0003",
+		DownloadMode: config.TrailerDownloadModeAll,
+		Force:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForYouTubeBlocked(t, mgr3)
+	failBot.Store(false)
+	resumed := mgr3.ResumeYouTube(ctx)
+	if resumed.YouTubeBlocked || resumed.CooldownUntil != nil || resumed.RateLimitStreak != 0 {
+		t.Fatalf("expected ResumeYouTube to clear backoff immediately, got %+v", resumed)
+	}
+	waitForJobState(t, db, job3.ID, database.JobStateCompleted)
 }

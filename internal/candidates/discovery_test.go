@@ -600,3 +600,117 @@ func TestDiscoverAllModeSelectsAndProbesAllJellyfinCandidates(t *testing.T) {
 		}
 	})
 }
+
+func TestProberJSRuntimesArgsAndWarnings(t *testing.T) {
+	var seenArgs [][]string
+	runner := funcRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		seenArgs = append(seenArgs, append([]string(nil), args...))
+		return []byte(`{"id":"8g18jFHCLXk","title":"Dune Official Trailer","duration":180}`), nil, nil
+	})
+
+	p1 := NewProber(runner, "yt-dlp", "", config.NewRedactor()).WithJSRuntimes([]string{"quickjs"}, false)
+	if _, err := p1.Probe(context.Background(), "https://www.youtube.com/watch?v=8g18jFHCLXk"); err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	p2 := NewProber(runner, "yt-dlp", "", config.NewRedactor()).WithJSRuntimes([]string{"quickjs"}, true)
+	if _, err := p2.Probe(context.Background(), "https://www.youtube.com/watch?v=8g18jFHCLXk"); err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+
+	if len(seenArgs) != 2 {
+		t.Fatalf("expected 2 probe invocations, got %d", len(seenArgs))
+	}
+	joined1 := strings.Join(seenArgs[0], " ")
+	if !strings.Contains(joined1, "--js-runtimes quickjs") || strings.Contains(joined1, "--no-warnings") {
+		t.Fatalf("unexpected probe args with quickjs: %s", joined1)
+	}
+	joined2 := strings.Join(seenArgs[1], " ")
+	if !strings.Contains(joined2, "--no-js-runtimes") || strings.Contains(joined2, "--js-runtimes") {
+		t.Fatalf("unexpected probe args with disabled js runtimes: %s", joined2)
+	}
+}
+
+type funcRunner func(ctx context.Context, name string, args ...string) ([]byte, []byte, error)
+
+func (f funcRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	return f(ctx, name, args...)
+}
+
+func TestDiscoverShortCircuitsYouTubeBotBlockAndAllowsNonYouTube(t *testing.T) {
+	var probed []string
+	runner := funcRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		target := args[len(args)-1]
+		probed = append(probed, target)
+		if strings.Contains(target, "youtube.com") {
+			return nil, []byte("ERROR: [youtube] " + target + ": Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."), errors.New("exit status 1")
+		}
+		if strings.Contains(target, "vimeo.com") {
+			return []byte(`{"id":"1084537","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":165,"language":"en","height":1080}`), nil, nil
+		}
+		return nil, []byte("unexpected"), errors.New("exit status 1")
+	})
+
+	disc := NewDiscovererWithOptions(DiscovererOptions{
+		Prober: NewProber(runner, "yt-dlp", "", config.NewRedactor()),
+	})
+
+	t.Run("stops probing extra YouTube candidates while still probing Vimeo", func(t *testing.T) {
+		probed = nil
+		item := jellyfin.MediaItem{
+			Id:   "mv-mix",
+			Name: "Dune",
+			Type: "Movie",
+			RemoteTrailers: []jellyfin.RemoteTrailer{
+				{Name: "YT 1", Url: "https://www.youtube.com/watch?v=YTAAA000001"},
+				{Name: "YT 2", Url: "https://www.youtube.com/watch?v=YTBBB000002"},
+				{Name: "YT 3", Url: "https://www.youtube.com/watch?v=YTCCC000003"},
+				{Name: "Vimeo", Url: "https://vimeo.com/1084537"},
+			},
+		}
+		res, err := disc.DiscoverWithOptions(context.Background(), item, DiscoverOptions{})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions failed: %v", err)
+		}
+		if !errors.Is(res.YouTubeError, ErrYouTubeBotBlocked) {
+			t.Fatalf("expected ErrYouTubeBotBlocked, got %v", res.YouTubeError)
+		}
+		if len(probed) != 2 || !strings.Contains(probed[0], "YTAAA000001") || !strings.Contains(probed[1], "vimeo.com/1084537") {
+			t.Fatalf("expected 1 YT probe + 1 Vimeo probe, got %v", probed)
+		}
+		best, selErr := SelectBest(res.Candidates)
+		if selErr != nil || best.Provider != "vimeo" {
+			t.Fatalf("expected Vimeo candidate selected despite YT block, got best=%+v err=%v", best, selErr)
+		}
+	})
+
+	t.Run("BeforeProbe defers YouTube candidates without calling yt-dlp", func(t *testing.T) {
+		probed = nil
+		cooldownErr := errors.New("youtube cooldown active")
+		item := jellyfin.MediaItem{
+			Id:   "mv-bp",
+			Name: "Dune",
+			Type: "Movie",
+			RemoteTrailers: []jellyfin.RemoteTrailer{
+				{Name: "YT 1", Url: "https://www.youtube.com/watch?v=YTAAA000001"},
+				{Name: "YT 2", Url: "https://www.youtube.com/watch?v=YTBBB000002"},
+			},
+		}
+		res, err := disc.DiscoverWithOptions(context.Background(), item, DiscoverOptions{
+			BeforeProbe: func(_ context.Context, _ string) error {
+				return cooldownErr
+			},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions failed: %v", err)
+		}
+		if len(probed) != 0 {
+			t.Fatalf("expected zero yt-dlp probe invocations when BeforeProbe rejects, got %v", probed)
+		}
+		if !errors.Is(res.YouTubeError, cooldownErr) {
+			t.Fatalf("expected YouTubeError=%v, got %v", cooldownErr, res.YouTubeError)
+		}
+		if _, selErr := SelectBest(res.Candidates); !errors.Is(selErr, ErrNoSuitableCandidate) {
+			t.Fatalf("expected ErrNoSuitableCandidate, got %v", selErr)
+		}
+	})
+}

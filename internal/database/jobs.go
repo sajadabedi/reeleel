@@ -304,21 +304,42 @@ LIMIT ? OFFSET ?;`, where)
 
 // ClaimNextReadyJob atomically transitions the oldest ready queued job to probing and increments attempt_count.
 func (d *DB) ClaimNextReadyJob(ctx context.Context, now time.Time) (*JobRecord, error) {
+	return d.claimNextReadyJob(ctx, now, false)
+}
+
+// ClaimNextReadyNonYouTubeJob atomically transitions the oldest ready non-YouTube queued job to probing.
+// Discovery jobs with an empty candidate_url are skipped because they may probe YouTube candidates.
+func (d *DB) ClaimNextReadyNonYouTubeJob(ctx context.Context, now time.Time) (*JobRecord, error) {
+	return d.claimNextReadyJob(ctx, now, true)
+}
+
+func (d *DB) claimNextReadyJob(ctx context.Context, now time.Time, skipYouTube bool) (*JobRecord, error) {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const selectQ = `
+	extraWhere := ""
+	if skipYouTube {
+		extraWhere = `
+  AND candidate_url != ''
+  AND youtube_video_id = ''
+  AND LOWER(trailer_key) NOT LIKE 'youtube:%'
+  AND LOWER(candidate_url) NOT LIKE '%youtube.com%'
+  AND LOWER(candidate_url) NOT LIKE '%youtu.be%'
+  AND LOWER(candidate_url) NOT LIKE '%youtube-nocookie.com%'`
+	}
+
+	selectQ := fmt.Sprintf(`
 SELECT id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id, trailer_key, trailer_name, download_mode,
        state, priority, item_date_created, force, max_height, languages_json, strict_language, attempt_count, max_attempts, next_attempt_at,
        last_error, last_error_class, final_media_path, source,
        created_at, started_at, completed_at, updated_at
 FROM jobs
-WHERE state = 'queued' AND next_attempt_at <= ?
+WHERE state = 'queued' AND next_attempt_at <= ?%s
 ORDER BY priority DESC, item_date_created DESC, next_attempt_at ASC, created_at ASC
-LIMIT 1;`
+LIMIT 1;`, extraWhere)
 
 	rec, err := scanJobRow(tx.QueryRowContext(ctx, selectQ, formatTime(now)))
 	if err != nil {
@@ -399,6 +420,36 @@ SET state = 'queued',
     updated_at = ?
 WHERE id = ? AND state != 'cancelled';`
 	_, err := d.sql.ExecContext(ctx, q, formatTime(nextAttemptAt), maxAttempts, maxAttempts, errMsg, errClass, nowStr, jobID)
+	return err
+}
+
+// RequeueJobDeferred puts a deferred job back into queued without consuming an attempt.
+func (d *DB) RequeueJobDeferred(ctx context.Context, jobID string, nextAttemptAt time.Time, errMsg, errClass string) error {
+	nowStr := formatTime(time.Now().UTC())
+	const q = `
+UPDATE jobs
+SET state = 'queued',
+    attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END,
+    next_attempt_at = ?,
+    last_error = ?,
+    last_error_class = ?,
+    updated_at = ?
+WHERE id = ? AND state != 'cancelled';`
+	_, err := d.sql.ExecContext(ctx, q, formatTime(nextAttemptAt), errMsg, errClass, nowStr, jobID)
+	return err
+}
+
+// ReleaseDeferredYouTubeJobs makes queued jobs deferred by YouTube bot-blocks or rate limits immediately eligible.
+func (d *DB) ReleaseDeferredYouTubeJobs(ctx context.Context, now time.Time) error {
+	nowStr := formatTime(now.UTC())
+	const q = `
+UPDATE jobs
+SET next_attempt_at = ?,
+    updated_at = ?
+WHERE state = 'queued'
+  AND last_error_class IN ('bot_blocked', 'rate_limited')
+  AND next_attempt_at > ?;`
+	_, err := d.sql.ExecContext(ctx, q, nowStr, nowStr, nowStr)
 	return err
 }
 

@@ -324,6 +324,25 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/youtube/resume:
+    post:
+      summary: Clear active YouTube bot-block or rate-limit cooldown and immediately resume queued YouTube jobs
+      responses:
+        "200":
+          description: Updated worker and YouTube backoff status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resumed:
+                    type: boolean
+                  worker:
+                    type: object
+                  youtube:
+                    $ref: "#/components/schemas/YouTubeStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /api/v1/webhooks/jellyfin:
     post:
       summary: Trigger an asynchronous scan for a Jellyfin webhook event
@@ -852,6 +871,8 @@ components:
             type: string
         strict_language:
           type: boolean
+        youtube_error:
+          type: string
         candidates:
           type: array
           items:
@@ -924,6 +945,77 @@ components:
         updated_at:
           type: string
           format: date-time
+    YouTubeStatus:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, rate_limited, blocked]
+        blocked:
+          type: boolean
+        reason:
+          type: string
+        blocked_since:
+          type: string
+          format: date-time
+        cooldown_until:
+          type: string
+          format: date-time
+        consecutive_failures:
+          type: integer
+        last_error:
+          type: string
+        cookies_present:
+          type: boolean
+    BinaryStatus:
+      type: object
+      properties:
+        found:
+          type: boolean
+        path:
+          type: string
+        version:
+          type: string
+        supported:
+          type: boolean
+        error:
+          type: string
+    JSRuntimeStatus:
+      type: object
+      properties:
+        configured:
+          type: string
+        runtime:
+          type: string
+        arg:
+          type: string
+        args:
+          type: array
+          items:
+            type: string
+        path:
+          type: string
+        version:
+          type: string
+        found:
+          type: boolean
+        supported:
+          type: boolean
+        warning:
+          type: string
+        error:
+          type: string
+    DependencyReport:
+      type: object
+      properties:
+        yt_dlp:
+          $ref: "#/components/schemas/BinaryStatus"
+        ffprobe:
+          $ref: "#/components/schemas/BinaryStatus"
+        ffmpeg:
+          $ref: "#/components/schemas/BinaryStatus"
+        js_runtime:
+          $ref: "#/components/schemas/JSRuntimeStatus"
     StatusResponse:
       type: object
       properties:
@@ -946,5 +1038,9 @@ components:
           type: object
         worker:
           type: object
+        youtube:
+          $ref: "#/components/schemas/YouTubeStatus"
+        dependencies:
+          $ref: "#/components/schemas/DependencyReport"
         scanner:
           type: object

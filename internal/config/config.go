@@ -56,6 +56,7 @@ type Config struct {
 	LogLevelRaw           string
 	TZ                    string
 	YTDLPBin              string
+	YTDLPJSRuntimes       string
 	FFProbeBin            string
 	FFmpegBin             string
 	Version               string
@@ -90,6 +91,7 @@ type RedactedSummary struct {
 	CookiesPresent        bool     `json:"cookies_present"`
 	CommandTimeout        string   `json:"command_timeout"`
 	ProbeTimeout          string   `json:"probe_timeout"`
+	YTDLPJSRuntimes       string   `json:"ytdlp_js_runtimes,omitempty"`
 	LogLevel              string   `json:"log_level"`
 	TZ                    string   `json:"tz"`
 }
@@ -105,6 +107,10 @@ func (c Config) Summary() RedactedSummary {
 	langs := append([]string(nil), c.TrailerLanguages...)
 	if len(langs) == 0 {
 		langs = language.DefaultLanguages()
+	}
+	jsRuntimes := c.YTDLPJSRuntimes
+	if strings.TrimSpace(jsRuntimes) == "" {
+		jsRuntimes = "auto"
 	}
 	return RedactedSummary{
 		JellyfinURL:           c.JellyfinURL,
@@ -134,6 +140,7 @@ func (c Config) Summary() RedactedSummary {
 		CookiesPresent:        cookiesPresent,
 		CommandTimeout:        c.CommandTimeout.String(),
 		ProbeTimeout:          c.ProbeTimeout.String(),
+		YTDLPJSRuntimes:       jsRuntimes,
 		LogLevel:              c.LogLevelRaw,
 		TZ:                    c.TZ,
 	}
@@ -198,6 +205,7 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		LogLevelRaw:         strings.ToLower(get("LOG_LEVEL", "info")),
 		TZ:                  get("TZ", "UTC"),
 		YTDLPBin:            get("YTDLP_BIN", "yt-dlp"),
+		YTDLPJSRuntimes:     get("YTDLP_JS_RUNTIMES", "auto"),
 		FFProbeBin:          get("FFPROBE_BIN", "ffprobe"),
 		FFmpegBin:           get("FFMPEG_BIN", "ffmpeg"),
 		Version:             version,
@@ -368,10 +376,98 @@ func (c *Config) Validate() error {
 	if c.CookiesFile != "" {
 		c.CookiesFile = filepath.Clean(c.CookiesFile)
 	}
+	jsMode, jsSpecs, err := ParseJSRuntimes(c.YTDLPJSRuntimes)
+	if err != nil {
+		return err
+	}
+	if jsMode == "explicit" {
+		parts := make([]string, len(jsSpecs))
+		for i, sp := range jsSpecs {
+			parts[i] = sp.Arg()
+		}
+		c.YTDLPJSRuntimes = strings.Join(parts, ",")
+	} else {
+		c.YTDLPJSRuntimes = jsMode
+	}
 	if _, err := time.LoadLocation(c.TZ); err != nil {
 		return fmt.Errorf("TZ %q is invalid: %w", c.TZ, err)
 	}
 	return nil
+}
+
+// JSRuntimeSpec describes a configured yt-dlp external JavaScript runtime.
+type JSRuntimeSpec struct {
+	Name string
+	Path string
+}
+
+// Arg returns the yt-dlp --js-runtimes flag argument value ("name" or "name:path").
+func (s JSRuntimeSpec) Arg() string {
+	if s.Path != "" {
+		return s.Name + ":" + s.Path
+	}
+	return s.Name
+}
+
+// DefaultBinary returns the executable name or explicit path for this JS runtime.
+func (s JSRuntimeSpec) DefaultBinary() string {
+	if s.Path != "" {
+		return s.Path
+	}
+	if s.Name == "quickjs" {
+		return "qjs"
+	}
+	return s.Name
+}
+
+// ParseJSRuntimes validates and normalizes YTDLP_JS_RUNTIMES into mode ("auto", "none", or "explicit") and specs.
+func ParseJSRuntimes(raw string) (mode string, specs []JSRuntimeSpec, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
+		return "auto", nil, nil
+	}
+	if strings.EqualFold(trimmed, "none") {
+		return "none", nil, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]JSRuntimeSpec, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return "", nil, fmt.Errorf("YTDLP_JS_RUNTIMES must not contain empty runtime entries, got %q", raw)
+		}
+		rawName, rawPath, hasColon := strings.Cut(item, ":")
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		path := strings.TrimSpace(rawPath)
+
+		switch name {
+		case "quickjs", "deno", "node", "bun":
+		default:
+			return "", nil, fmt.Errorf("YTDLP_JS_RUNTIMES contains unsupported runtime %q (supported: auto, none, quickjs, deno, node, bun)", name)
+		}
+
+		if hasColon {
+			if path == "" {
+				return "", nil, fmt.Errorf("YTDLP_JS_RUNTIMES runtime %q has empty path", name)
+			}
+			if strings.ContainsAny(path, " \t\r\n") {
+				return "", nil, fmt.Errorf("YTDLP_JS_RUNTIMES path for %q must not contain whitespace", name)
+			}
+			if strings.HasPrefix(path, "-") {
+				return "", nil, fmt.Errorf("YTDLP_JS_RUNTIMES path for %q must not start with '-'", name)
+			}
+		}
+
+		spec := JSRuntimeSpec{Name: name, Path: path}
+		arg := spec.Arg()
+		if _, dup := seen[arg]; !dup {
+			seen[arg] = struct{}{}
+			out = append(out, spec)
+		}
+	}
+	return "explicit", out, nil
 }
 
 // ValidatePaths verifies runtime filesystem directories exist or can be created safely.

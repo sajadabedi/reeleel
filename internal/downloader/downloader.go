@@ -77,10 +77,19 @@ type ffprobeOutput struct {
 
 // Downloader manages yt-dlp execution, ffprobe validation, and atomic placement.
 type Downloader struct {
-	runner     CommandRunner
-	ytdlpBin   string
-	ffprobeBin string
-	redactor   *config.Redactor
+	runner            CommandRunner
+	ytdlpBin          string
+	ffprobeBin        string
+	jsRuntimes        []string
+	disableJSRuntimes bool
+	redactor          *config.Redactor
+}
+
+// WithJSRuntimes configures the external JavaScript runtimes passed to yt-dlp.
+func (d *Downloader) WithJSRuntimes(runtimes []string, disable bool) *Downloader {
+	d.jsRuntimes = append([]string(nil), runtimes...)
+	d.disableJSRuntimes = disable
+	return d
 }
 
 // NewDownloader creates a Downloader backed by runner.
@@ -151,7 +160,7 @@ func (d *Downloader) Stage(ctx context.Context, req DownloadRequest) (*StagedDow
 	prefix := tempPrefix(req.JobID)
 	outputTemplate := filepath.Join(trailerDir, prefix+".%(ext)s")
 
-	args := buildYTDLPArgs(maxHeight, req.AudioLanguages, req.StrictAudioLanguage, req.CookiesFile, outputTemplate, req.CandidateURL)
+	args := buildYTDLPArgs(maxHeight, req.AudioLanguages, req.StrictAudioLanguage, req.CookiesFile, d.jsRuntimes, d.disableJSRuntimes, outputTemplate, req.CandidateURL)
 
 	runCtx := ctx
 	if req.CommandTimeout > 0 {
@@ -272,7 +281,7 @@ func CleanupJobTempFiles(trailerDir, jobID string) {
 	}
 }
 
-func buildYTDLPArgs(maxHeight int, audioLanguages []string, strictAudio bool, cookiesFile, outputTemplate, candidateURL string) []string {
+func buildYTDLPArgs(maxHeight int, audioLanguages []string, strictAudio bool, cookiesFile string, jsRuntimes []string, disableJS bool, outputTemplate, candidateURL string) []string {
 	formatSpec := buildYTDLPFormatSpec(maxHeight, audioLanguages, strictAudio)
 	sortSpec := fmt.Sprintf("res:%d,vcodec:h264,acodec:aac", maxHeight)
 
@@ -285,6 +294,15 @@ func buildYTDLPArgs(maxHeight int, audioLanguages []string, strictAudio bool, co
 		"--no-progress",
 		"--newline",
 		"--print", "after_move:filepath",
+	}
+	if disableJS {
+		args = append(args, "--no-js-runtimes")
+	} else {
+		for _, rt := range jsRuntimes {
+			if trimmed := strings.TrimSpace(rt); trimmed != "" {
+				args = append(args, "--js-runtimes", trimmed)
+			}
+		}
 	}
 	if strings.TrimSpace(cookiesFile) != "" {
 		if info, err := os.Stat(cookiesFile); err == nil && !info.IsDir() {

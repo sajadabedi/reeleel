@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -69,15 +68,34 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 
 	if s.skipBinaryChecks {
 		checks["binaries"] = "ok"
+		checks["js_runtime"] = "ok"
 	} else {
-		if _, err := exec.LookPath(s.cfg.YTDLPBin); err != nil {
+		deps := s.getDependencies(ctx)
+		var missingBins []string
+		if !deps.YTDLP.Found {
+			missingBins = append(missingBins, "yt-dlp")
+		}
+		if !deps.FFProbe.Found {
+			missingBins = append(missingBins, "ffprobe")
+		}
+		if !deps.FFmpeg.Found {
+			missingBins = append(missingBins, "ffmpeg")
+		}
+		if len(missingBins) > 0 {
 			ready = false
-			checks["binaries"] = "error: yt-dlp not found"
-		} else if _, err := exec.LookPath(s.cfg.FFProbeBin); err != nil {
-			ready = false
-			checks["binaries"] = "error: ffprobe not found"
+			checks["binaries"] = "error: missing " + strings.Join(missingBins, ", ")
 		} else {
 			checks["binaries"] = "ok"
+		}
+
+		switch {
+		case deps.JSRuntime.Configured == "none":
+			checks["js_runtime"] = "disabled"
+		case deps.JSRuntime.Found && deps.JSRuntime.Supported:
+			checks["js_runtime"] = "ok (" + strings.TrimSpace(deps.JSRuntime.Runtime+" "+deps.JSRuntime.Version) + ")"
+		default:
+			ready = false
+			checks["js_runtime"] = "error: " + deps.JSRuntime.Error
 		}
 	}
 
@@ -123,16 +141,60 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		jfStatus["version"] = info.Version
 	}
 
+	cfgSummary := s.cfg.Summary()
+	workerStatus := s.jobs.Status()
+	deps := s.getDependencies(ctx)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":          s.cfg.Version,
 		"started_at":       s.startedAt.UTC(),
 		"uptime_seconds":   time.Since(s.startedAt).Seconds(),
 		s.cfg.ServerType(): jfStatus,
-		"config":           s.cfg.Summary(),
+		"config":           cfgSummary,
 		"inventory":        invStats,
 		"jobs":             jobCounts,
-		"worker":           s.jobs.Status(),
+		"worker":           workerStatus,
+		"youtube":          youtubeStatusPayload(workerStatus, cfgSummary.CookiesPresent),
+		"dependencies":     deps,
 		"scanner":          s.scanner.Status(),
+	})
+}
+
+func youtubeStatusPayload(workerStatus jobs.RuntimeStatus, cookiesPresent bool) map[string]any {
+	status := "ok"
+	if workerStatus.YouTubeBlocked {
+		status = "blocked"
+	} else if workerStatus.CooldownUntil != nil {
+		status = "rate_limited"
+	}
+	out := map[string]any{
+		"status":               status,
+		"blocked":              workerStatus.YouTubeBlocked,
+		"consecutive_failures": workerStatus.RateLimitStreak,
+		"cookies_present":      cookiesPresent,
+	}
+	if workerStatus.YouTubeBlockReason != "" {
+		out["reason"] = workerStatus.YouTubeBlockReason
+	}
+	if workerStatus.YouTubeBlockedAt != nil {
+		out["blocked_since"] = workerStatus.YouTubeBlockedAt
+	}
+	if workerStatus.CooldownUntil != nil {
+		out["cooldown_until"] = workerStatus.CooldownUntil
+	}
+	if workerStatus.YouTubeLastError != "" {
+		out["last_error"] = workerStatus.YouTubeLastError
+	}
+	return out
+}
+
+func (s *Server) handleResumeYouTube(w http.ResponseWriter, r *http.Request) {
+	st := s.jobs.ResumeYouTube(r.Context())
+	cfgSummary := s.cfg.Summary()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resumed": true,
+		"worker":  st,
+		"youtube": youtubeStatusPayload(st, cfgSummary.CookiesPresent),
 	})
 }
 
@@ -430,6 +492,9 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.OriginalLanguage != "" {
 		payload["original_language"] = res.OriginalLanguage
+	}
+	if res.YouTubeError != nil {
+		payload["youtube_error"] = s.redactor.Error(res.YouTubeError)
 	}
 	writeJSON(w, http.StatusOK, payload)
 }

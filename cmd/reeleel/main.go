@@ -285,7 +285,40 @@ func runServer() error {
 	jfClient := jellyfin.NewClient(serverOptions)
 
 	runner := downloader.ExecRunner{}
-	prober := candidates.NewProber(runner, cfg.YTDLPBin, cfg.CookiesFile, redactor)
+	depCtx, depCancel := context.WithTimeout(rootCtx, 5*time.Second)
+	depReport := downloader.CheckDependencies(depCtx, cfg)
+	depCancel()
+	jsArgs, jsDisable := depReport.ResolvedJSRuntimes()
+
+	logger.Info("checked external dependencies",
+		"yt_dlp", depReport.YTDLP.Version,
+		"ffprobe", depReport.FFProbe.Version,
+		"ffmpeg", depReport.FFmpeg.Version,
+		"js_runtime", depReport.JSRuntime.Runtime,
+		"js_runtime_version", depReport.JSRuntime.Version,
+		"js_runtime_configured", depReport.JSRuntime.Configured,
+		"js_runtime_supported", depReport.JSRuntime.Supported,
+		"js_runtime_args", jsArgs,
+	)
+	for _, bin := range []struct {
+		name string
+		st   downloader.BinaryStatus
+	}{
+		{"yt-dlp", depReport.YTDLP},
+		{"ffprobe", depReport.FFProbe},
+		{"ffmpeg", depReport.FFmpeg},
+	} {
+		if !bin.st.Found || !bin.st.Supported {
+			logger.Warn("dependency check issue", "binary", bin.name, "error", bin.st.Error)
+		}
+	}
+	if depReport.JSRuntime.Warning != "" {
+		logger.Warn("yt-dlp JavaScript runtime warning", "runtime", depReport.JSRuntime.Runtime, "warning", depReport.JSRuntime.Warning)
+	} else if !jsDisable && (!depReport.JSRuntime.Found || !depReport.JSRuntime.Supported) {
+		logger.Warn("yt-dlp JavaScript runtime missing or unsupported; YouTube extraction may be degraded", "configured", depReport.JSRuntime.Configured, "error", depReport.JSRuntime.Error)
+	}
+
+	prober := candidates.NewProber(runner, cfg.YTDLPBin, cfg.CookiesFile, redactor).WithJSRuntimes(jsArgs, jsDisable)
 	tmdb := candidates.NewTMDBClient(cfg.TMDBAPIKey, "", nil, redactor)
 	discoverer := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
 		Prober:           prober,
@@ -294,16 +327,17 @@ func runServer() error {
 		DefaultLanguages: cfg.TrailerLanguages,
 		DefaultStrict:    cfg.TrailerLanguageStrict,
 	})
-	dl := downloader.NewDownloader(runner, cfg.YTDLPBin, cfg.FFProbeBin, redactor)
+	dl := downloader.NewDownloader(runner, cfg.YTDLPBin, cfg.FFProbeBin, redactor).WithJSRuntimes(jsArgs, jsDisable)
 
 	jobManager := jobs.NewManager(jobs.ManagerOptions{
-		Config:     cfg,
-		DB:         db,
-		Jellyfin:   jfClient,
-		Discoverer: discoverer,
-		Downloader: dl,
-		Redactor:   redactor,
-		Logger:     logger,
+		Config:               cfg,
+		DB:                   db,
+		Jellyfin:             jfClient,
+		Discoverer:           discoverer,
+		Downloader:           dl,
+		Redactor:             redactor,
+		Logger:               logger,
+		JSRuntimeFingerprint: depReport.JSRuntimeFingerprint(),
 	})
 	if err := jobManager.Start(rootCtx); err != nil {
 		return fmt.Errorf("start job manager: %w", err)
@@ -313,14 +347,15 @@ func runServer() error {
 	libScanner.StartScheduler(rootCtx)
 
 	httpServer := httpapi.NewServer(httpapi.ServerOptions{
-		Config:     cfg,
-		DB:         db,
-		Jellyfin:   jfClient,
-		Discoverer: discoverer,
-		Jobs:       jobManager,
-		Scanner:    libScanner,
-		Redactor:   redactor,
-		Logger:     logger,
+		Config:       cfg,
+		DB:           db,
+		Jellyfin:     jfClient,
+		Discoverer:   discoverer,
+		Jobs:         jobManager,
+		Scanner:      libScanner,
+		Redactor:     redactor,
+		Logger:       logger,
+		Dependencies: &depReport,
 	})
 
 	errCh := make(chan error, 1)

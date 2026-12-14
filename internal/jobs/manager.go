@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -34,7 +35,22 @@ const (
 	PriorityBackfill = 0
 	// PriorityHigh elevates manual API downloads and newly added webhook items ahead of backfill items.
 	PriorityHigh = 100
+
+	youtubeBackoffMetadataKey = "youtube_backoff_state"
 )
+
+var errYouTubeCooldownActive = errors.New("youtube cooldown active")
+
+type persistedYouTubeBackoff struct {
+	Blocked              bool       `json:"blocked"`
+	Reason               string     `json:"reason,omitempty"`
+	BlockedAt            *time.Time `json:"blocked_at,omitempty"`
+	CooldownUntil        *time.Time `json:"cooldown_until,omitempty"`
+	Streak               int        `json:"streak"`
+	LastError            string     `json:"last_error,omitempty"`
+	JSRuntimeFingerprint string     `json:"js_runtime_fingerprint,omitempty"`
+	CookiesFingerprint   string     `json:"cookies_fingerprint,omitempty"`
+}
 
 // EnqueueRequest captures parameters for queuing a trailer download job.
 type EnqueueRequest struct {
@@ -57,49 +73,64 @@ type EnqueueRequest struct {
 
 // RuntimeStatus reports live worker and cooldown status.
 type RuntimeStatus struct {
-	Workers         int        `json:"workers"`
-	ActiveJobs      int        `json:"active_jobs"`
-	RateLimitStreak int        `json:"rate_limit_streak"`
-	CooldownUntil   *time.Time `json:"cooldown_until,omitempty"`
+	Workers            int        `json:"workers"`
+	ActiveJobs         int        `json:"active_jobs"`
+	RateLimitStreak    int        `json:"rate_limit_streak"`
+	CooldownUntil      *time.Time `json:"cooldown_until,omitempty"`
+	YouTubeBlocked     bool       `json:"youtube_blocked"`
+	YouTubeBlockReason string     `json:"youtube_block_reason,omitempty"`
+	YouTubeBlockedAt   *time.Time `json:"youtube_blocked_at,omitempty"`
+	YouTubeLastError   string     `json:"youtube_last_error,omitempty"`
 }
 
 // Manager schedules and executes trailer download jobs persisted in SQLite.
 type Manager struct {
-	cfg        config.Config
-	db         *database.DB
-	jf         JellyfinClient
-	discoverer *candidates.Discoverer
-	downloader *downloader.Downloader
-	redactor   *config.Redactor
-	logger     *slog.Logger
-	retry      RetryPolicy
-	pollEvery  time.Duration
-	nowFn      func() time.Time
+	cfg                  config.Config
+	db                   *database.DB
+	jf                   JellyfinClient
+	discoverer           *candidates.Discoverer
+	downloader           *downloader.Downloader
+	redactor             *config.Redactor
+	logger               *slog.Logger
+	retry                RetryPolicy
+	pollEvery            time.Duration
+	nowFn                func() time.Time
+	jsRuntimeFingerprint string
 
 	notifyCh chan struct{}
 
-	mu              sync.Mutex
-	started         bool
-	cancelAll       context.CancelFunc
-	wg              sync.WaitGroup
-	activeCancels   map[string]context.CancelFunc
-	lastYouTubeDL   time.Time
-	cooldownUntil   time.Time
-	rateLimitStreak int
+	persistMu sync.Mutex
+
+	mu                   sync.Mutex
+	started              bool
+	cancelAll            context.CancelFunc
+	wg                   sync.WaitGroup
+	activeCancels        map[string]context.CancelFunc
+	lastYouTubeDL        time.Time
+	cooldownUntil        time.Time
+	rateLimitStreak      int
+	youtubeBlocked       bool
+	youtubeBlockReason   string
+	youtubeBlockedAt     time.Time
+	youtubeLastError     string
+	youtubeProbeInFlight bool
+	blockedCookiesFP     string
+	lastCookiesCheck     time.Time
 }
 
 // ManagerOptions customizes Manager dependencies and testing hooks.
 type ManagerOptions struct {
-	Config      config.Config
-	DB          *database.DB
-	Jellyfin    JellyfinClient
-	Discoverer  *candidates.Discoverer
-	Downloader  *downloader.Downloader
-	Redactor    *config.Redactor
-	Logger      *slog.Logger
-	RetryPolicy *RetryPolicy
-	PollEvery   time.Duration
-	NowFunc     func() time.Time
+	Config               config.Config
+	DB                   *database.DB
+	Jellyfin             JellyfinClient
+	Discoverer           *candidates.Discoverer
+	Downloader           *downloader.Downloader
+	Redactor             *config.Redactor
+	Logger               *slog.Logger
+	RetryPolicy          *RetryPolicy
+	PollEvery            time.Duration
+	NowFunc              func() time.Time
+	JSRuntimeFingerprint string
 }
 
 // NewManager creates a download job Manager.
@@ -126,18 +157,19 @@ func NewManager(opts ManagerOptions) *Manager {
 	}
 
 	return &Manager{
-		cfg:           opts.Config,
-		db:            opts.DB,
-		jf:            opts.Jellyfin,
-		discoverer:    opts.Discoverer,
-		downloader:    opts.Downloader,
-		redactor:      redactor,
-		logger:        logger,
-		retry:         policy,
-		pollEvery:     pollEvery,
-		nowFn:         nowFn,
-		notifyCh:      make(chan struct{}, 1),
-		activeCancels: make(map[string]context.CancelFunc),
+		cfg:                  opts.Config,
+		db:                   opts.DB,
+		jf:                   opts.Jellyfin,
+		discoverer:           opts.Discoverer,
+		downloader:           opts.Downloader,
+		redactor:             redactor,
+		logger:               logger,
+		retry:                policy,
+		pollEvery:            pollEvery,
+		nowFn:                nowFn,
+		jsRuntimeFingerprint: opts.JSRuntimeFingerprint,
+		notifyCh:             make(chan struct{}, 1),
+		activeCancels:        make(map[string]context.CancelFunc),
 	}
 }
 
@@ -165,6 +197,8 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 		m.logger.Info("recovered interrupted job", "job_id", job.ID, "item_id", job.JellyfinItemID)
 	}
+
+	m.loadPersistedBackoff(runCtx)
 
 	workers := m.cfg.Concurrency
 	if workers < 1 {
@@ -316,7 +350,7 @@ func (m *Manager) Cancel(ctx context.Context, jobID string) (*database.JobRecord
 	return rec, nil
 }
 
-// Status returns a live snapshot of worker activity and YouTube rate-limit cooldowns.
+// Status returns a live snapshot of worker activity and YouTube rate-limit/bot-block status.
 func (m *Manager) Status() RuntimeStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -326,12 +360,47 @@ func (m *Manager) Status() RuntimeStatus {
 		t := m.cooldownUntil
 		cooldown = &t
 	}
-	return RuntimeStatus{
-		Workers:         m.cfg.Concurrency,
-		ActiveJobs:      len(m.activeCancels),
-		RateLimitStreak: m.rateLimitStreak,
-		CooldownUntil:   cooldown,
+	var blockedAt *time.Time
+	if !m.youtubeBlockedAt.IsZero() {
+		t := m.youtubeBlockedAt
+		blockedAt = &t
 	}
+	return RuntimeStatus{
+		Workers:            m.cfg.Concurrency,
+		ActiveJobs:         len(m.activeCancels),
+		RateLimitStreak:    m.rateLimitStreak,
+		CooldownUntil:      cooldown,
+		YouTubeBlocked:     m.youtubeBlocked,
+		YouTubeBlockReason: m.youtubeBlockReason,
+		YouTubeBlockedAt:   blockedAt,
+		YouTubeLastError:   m.youtubeLastError,
+	}
+}
+
+// ResumeYouTube clears any active YouTube bot-block or cooldown, releases deferred jobs, and wakes workers.
+func (m *Manager) ResumeYouTube(ctx context.Context) RuntimeStatus {
+	m.clearBackoff(ctx, "")
+	m.logger.Info("youtube backoff cleared manually; resuming queued jobs")
+	return m.Status()
+}
+
+func (m *Manager) clearBackoff(ctx context.Context, cookiesFP string) {
+	now := m.nowFn()
+	m.mu.Lock()
+	m.youtubeBlocked = false
+	m.youtubeBlockReason = ""
+	m.youtubeBlockedAt = time.Time{}
+	m.youtubeLastError = ""
+	m.rateLimitStreak = 0
+	m.cooldownUntil = time.Time{}
+	m.blockedCookiesFP = cookiesFP
+	m.mu.Unlock()
+
+	m.persistBackoff(ctx)
+	if err := m.db.ReleaseDeferredYouTubeJobs(ctx, now); err != nil && ctx.Err() == nil {
+		m.logger.Warn("failed releasing deferred youtube jobs", "err", m.redactor.Error(err))
+	}
+	m.wake()
 }
 
 func (m *Manager) wake() {
@@ -352,9 +421,29 @@ func (m *Manager) workerLoop(ctx context.Context, workerID int) {
 			return
 		}
 
-		job, err := m.db.ClaimNextReadyJob(ctx, m.nowFn())
+		m.maybeClearOnCookiesChange(ctx)
+
+		now := m.nowFn()
+		skipYouTube, isCanary := m.acquireClaimMode(now)
+
+		var (
+			job *database.JobRecord
+			err error
+		)
+		if skipYouTube {
+			job, err = m.db.ClaimNextReadyNonYouTubeJob(ctx, now)
+		} else {
+			job, err = m.db.ClaimNextReadyJob(ctx, now)
+		}
+
+		if isCanary && (err != nil || job == nil || !isJobYouTubeCandidate(*job)) {
+			m.mu.Lock()
+			m.youtubeProbeInFlight = false
+			m.mu.Unlock()
+			isCanary = false
+		}
 		if err == nil && job != nil {
-			m.executeJob(ctx, workerID, *job)
+			m.executeJob(ctx, workerID, *job, isCanary)
 			continue
 		}
 		if err != nil && !errors.Is(err, database.ErrNotFound) && ctx.Err() == nil {
@@ -370,16 +459,39 @@ func (m *Manager) workerLoop(ctx context.Context, workerID int) {
 	}
 }
 
-func (m *Manager) executeJob(parentCtx context.Context, workerID int, job database.JobRecord) {
+func (m *Manager) acquireClaimMode(now time.Time) (skipYouTube, isCanary bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if (!m.cooldownUntil.IsZero() && m.cooldownUntil.After(now)) || m.youtubeProbeInFlight {
+		return true, false
+	}
+	if m.youtubeBlocked || m.rateLimitStreak > 0 {
+		m.youtubeProbeInFlight = true
+		return false, true
+	}
+	return false, false
+}
+
+func (m *Manager) executeJob(parentCtx context.Context, workerID int, job database.JobRecord, isCanary bool) {
 	jobCtx, cancelJob := context.WithCancel(parentCtx)
 	m.mu.Lock()
 	m.activeCancels[job.ID] = cancelJob
 	m.mu.Unlock()
 	defer func() {
 		cancelJob()
+		wakeWorkers := false
 		m.mu.Lock()
 		delete(m.activeCancels, job.ID)
+		if isCanary {
+			m.youtubeProbeInFlight = false
+			if !m.youtubeBlocked && m.cooldownUntil.IsZero() {
+				wakeWorkers = true
+			}
+		}
 		m.mu.Unlock()
+		if wakeWorkers {
+			m.wake()
+		}
 	}()
 
 	log := m.logger.With("worker", workerID, "job_id", job.ID, "item_id", job.JellyfinItemID, "item", job.ItemName)
@@ -457,6 +569,14 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 			Languages:           jobLangs,
 			StrictLanguage:      &jobStrict,
 			TrailerDownloadMode: downloadMode,
+			BeforeProbe: func(_ context.Context, rawURL string) error {
+				if candidates.IsYouTubeURL(rawURL) && !isCanary {
+					if blocked, _, _ := m.youtubeCooldownState(); blocked {
+						return errYouTubeCooldownActive
+					}
+				}
+				return nil
+			},
 		})
 		if discErr != nil {
 			m.handleJobFailure(parentCtx, job, discErr, "")
@@ -464,6 +584,10 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		}
 		best, selErr := candidates.SelectBest(discRes.Candidates)
 		if selErr != nil {
+			if errors.Is(selErr, candidates.ErrNoSuitableCandidate) && discRes.YouTubeError != nil {
+				m.handleJobFailure(parentCtx, job, discRes.YouTubeError, discRes.YouTubeError.Error())
+				return
+			}
 			m.handleJobFailure(parentCtx, job, selErr, "")
 			return
 		}
@@ -502,7 +626,13 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	isYT := candidates.IsYouTubeURL(candidateURL)
 	if isYT {
-		if err := m.waitYouTubePacing(jobCtx); err != nil {
+		if !isCanary {
+			if blocked, _, _ := m.youtubeCooldownState(); blocked {
+				m.handleJobFailure(parentCtx, job, errYouTubeCooldownActive, "")
+				return
+			}
+		}
+		if err := m.waitYouTubePacing(jobCtx, isCanary); err != nil {
 			m.handleJobFailure(parentCtx, job, err, "")
 			return
 		}
@@ -579,9 +709,12 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	if isYT {
 		m.mu.Lock()
-		m.rateLimitStreak = 0
-		m.cooldownUntil = time.Time{}
+		hadBackoff := m.rateLimitStreak > 0 || m.youtubeBlocked || !m.cooldownUntil.IsZero()
 		m.mu.Unlock()
+		if hadBackoff {
+			m.clearBackoff(parentCtx, "")
+			log.Info("youtube downloads recovered; cleared backoff state")
+		}
 	}
 
 	if job.Force && allowMultiple && hadOld && filepath.Clean(oldPath) != filepath.Clean(res.FinalPath) {
@@ -703,19 +836,17 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 	return rec, jfItem, mediaDir, nil
 }
 
-func (m *Manager) waitYouTubePacing(ctx context.Context) error {
+func (m *Manager) waitYouTubePacing(ctx context.Context, isCanary bool) error {
 	for {
 		now := m.nowFn()
 		m.mu.Lock()
-		var waitUntil time.Time
-		if !m.cooldownUntil.IsZero() && m.cooldownUntil.After(now) {
-			waitUntil = m.cooldownUntil
+		if !isCanary && !m.cooldownUntil.IsZero() && m.cooldownUntil.After(now) {
+			m.mu.Unlock()
+			return errYouTubeCooldownActive
 		}
+		var waitUntil time.Time
 		if m.cfg.DownloadDelay > 0 && !m.lastYouTubeDL.IsZero() {
-			nextDL := m.lastYouTubeDL.Add(m.cfg.DownloadDelay)
-			if nextDL.After(waitUntil) {
-				waitUntil = nextDL
-			}
+			waitUntil = m.lastYouTubeDL.Add(m.cfg.DownloadDelay)
 		}
 		m.mu.Unlock()
 
@@ -757,27 +888,90 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 		return
 	}
 
+	now := m.nowFn()
+	if errors.Is(err, errYouTubeCooldownActive) {
+		_, until, reason := m.youtubeCooldownState()
+		if until.IsZero() || !until.After(now) {
+			until = now.Add(m.pollEvery)
+		}
+		if reason == "" {
+			reason = string(downloader.ErrorClassRateLimited)
+		}
+		if requeueErr := m.db.RequeueJobDeferred(parentCtx, job.ID, until, "deferred while youtube cooldown is active", reason); requeueErr != nil {
+			m.logger.Error("failed deferring job during youtube cooldown", "job_id", job.ID, "err", m.redactor.Error(requeueErr))
+		} else {
+			m.logger.Info("deferred job while youtube cooldown is active", "job_id", job.ID, "next_attempt_at", until, "reason", reason)
+		}
+		return
+	}
+
 	redactedMsg := m.redactor.Error(err)
 	class := downloader.ClassifyError(err, stderr)
-	if errors.Is(err, candidates.ErrNoSuitableCandidate) || errors.Is(err, candidates.ErrInvalidCandidateURL) || errors.Is(err, jellyfin.ErrNotFound) {
+	if errors.Is(err, candidates.ErrYouTubeBotBlocked) {
+		class = downloader.ErrorClassBotBlocked
+	} else if errors.Is(err, candidates.ErrYouTubeRateLimited) {
+		class = downloader.ErrorClassRateLimited
+	} else if errors.Is(err, candidates.ErrNoSuitableCandidate) || errors.Is(err, candidates.ErrInvalidCandidateURL) || errors.Is(err, jellyfin.ErrNotFound) {
 		class = downloader.ErrorClassPermanent
 	}
 
+	if class == downloader.ErrorClassBotBlocked {
+		m.mu.Lock()
+		m.rateLimitStreak++
+		cd := m.retry.BotBlockCooldown(m.rateLimitStreak)
+		until := now.Add(cd)
+		if until.After(m.cooldownUntil) {
+			m.cooldownUntil = until
+		} else {
+			until = m.cooldownUntil
+		}
+		m.youtubeBlocked = true
+		m.youtubeBlockReason = string(downloader.ErrorClassBotBlocked)
+		if m.youtubeBlockedAt.IsZero() {
+			m.youtubeBlockedAt = now
+		}
+		m.youtubeLastError = redactedMsg
+		m.blockedCookiesFP = cookiesFingerprint(m.cfg.CookiesFile)
+		m.lastCookiesCheck = now
+		streak := m.rateLimitStreak
+		m.mu.Unlock()
+
+		m.persistBackoff(parentCtx)
+		m.logger.Warn("youtube bot check detected; pausing youtube queue", "cooldown", cd.String(), "streak", streak, "job_id", job.ID)
+
+		if requeueErr := m.db.RequeueJobDeferred(parentCtx, job.ID, until, redactedMsg, string(class)); requeueErr != nil {
+			m.logger.Error("failed deferring bot-blocked job", "job_id", job.ID, "err", m.redactor.Error(requeueErr))
+		}
+		return
+	}
+
+	var minNextAt time.Time
 	if class == downloader.ErrorClassRateLimited {
 		m.mu.Lock()
 		m.rateLimitStreak++
 		cd := RateLimitCooldown(m.rateLimitStreak)
-		until := m.nowFn().Add(cd)
+		until := now.Add(cd)
 		if until.After(m.cooldownUntil) {
 			m.cooldownUntil = until
+		} else {
+			until = m.cooldownUntil
 		}
+		m.youtubeLastError = redactedMsg
+		m.blockedCookiesFP = cookiesFingerprint(m.cfg.CookiesFile)
+		m.lastCookiesCheck = now
 		m.mu.Unlock()
-		m.logger.Warn("youtube rate limit / bot check detected; activating cooldown", "cooldown", cd.String(), "job_id", job.ID)
+
+		m.persistBackoff(parentCtx)
+		m.logger.Warn("youtube rate limit detected; activating cooldown", "cooldown", cd.String(), "job_id", job.ID)
+		minNextAt = until
 	}
 
 	decision := m.retry.Decide(class, job.AttemptCount)
 	if decision.Retry {
-		nextAt := m.nowFn().Add(decision.Delay)
+		nextAt := now.Add(decision.Delay)
+		if minNextAt.After(nextAt) {
+			nextAt = minNextAt
+		}
 		if requeueErr := m.db.RequeueJobWithBackoff(parentCtx, job.ID, nextAt, decision.MaxAttempts, redactedMsg, string(class)); requeueErr != nil {
 			m.logger.Error("failed requeuing job", "job_id", job.ID, "err", m.redactor.Error(requeueErr))
 		} else {
@@ -791,6 +985,154 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 	} else {
 		m.logger.Error("job failed", "job_id", job.ID, "class", class, "err", redactedMsg)
 	}
+}
+
+func (m *Manager) youtubeCooldownState() (active bool, until time.Time, reason string) {
+	now := m.nowFn()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.cooldownUntil.IsZero() && m.cooldownUntil.After(now) {
+		reason = m.youtubeBlockReason
+		if reason == "" {
+			reason = string(downloader.ErrorClassRateLimited)
+		}
+		return true, m.cooldownUntil, reason
+	}
+	return false, time.Time{}, ""
+}
+
+func (m *Manager) loadPersistedBackoff(ctx context.Context) {
+	raw, err := m.db.GetScanMetadata(ctx, youtubeBackoffMetadataKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var st persistedYouTubeBackoff
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return
+	}
+	now := m.nowFn()
+	hasFutureCooldown := st.CooldownUntil != nil && st.CooldownUntil.After(now)
+	if !st.Blocked && !hasFutureCooldown {
+		return
+	}
+
+	curCookiesFP := cookiesFingerprint(m.cfg.CookiesFile)
+	if st.JSRuntimeFingerprint != m.jsRuntimeFingerprint || st.CookiesFingerprint != curCookiesFP {
+		m.clearBackoff(ctx, curCookiesFP)
+		m.logger.Info("cleared persisted youtube backoff after runtime or cookies change",
+			"prev_runtime", st.JSRuntimeFingerprint,
+			"cur_runtime", m.jsRuntimeFingerprint,
+		)
+		return
+	}
+
+	m.mu.Lock()
+	m.youtubeBlocked = st.Blocked
+	m.youtubeBlockReason = st.Reason
+	if st.BlockedAt != nil {
+		m.youtubeBlockedAt = *st.BlockedAt
+	}
+	if st.CooldownUntil != nil {
+		m.cooldownUntil = *st.CooldownUntil
+	}
+	m.rateLimitStreak = st.Streak
+	m.youtubeLastError = st.LastError
+	m.blockedCookiesFP = st.CookiesFingerprint
+	m.lastCookiesCheck = now
+	m.mu.Unlock()
+
+	m.logger.Warn("restored persisted youtube backoff state",
+		"blocked", st.Blocked,
+		"reason", st.Reason,
+		"streak", st.Streak,
+		"cooldown_until", st.CooldownUntil,
+	)
+}
+
+func (m *Manager) persistBackoff(ctx context.Context) {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.Lock()
+	st := persistedYouTubeBackoff{
+		Blocked:              m.youtubeBlocked,
+		Reason:               m.youtubeBlockReason,
+		Streak:               m.rateLimitStreak,
+		LastError:            m.youtubeLastError,
+		JSRuntimeFingerprint: m.jsRuntimeFingerprint,
+		CookiesFingerprint:   m.blockedCookiesFP,
+	}
+	if !m.youtubeBlockedAt.IsZero() {
+		t := m.youtubeBlockedAt
+		st.BlockedAt = &t
+	}
+	if !m.cooldownUntil.IsZero() {
+		t := m.cooldownUntil
+		st.CooldownUntil = &t
+	}
+	m.mu.Unlock()
+
+	encoded, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	if err := m.db.SetScanMetadata(ctx, youtubeBackoffMetadataKey, string(encoded)); err != nil && ctx.Err() == nil {
+		m.logger.Warn("failed persisting youtube backoff state", "err", m.redactor.Error(err))
+	}
+}
+
+func (m *Manager) maybeClearOnCookiesChange(ctx context.Context) {
+	if strings.TrimSpace(m.cfg.CookiesFile) == "" {
+		return
+	}
+	now := m.nowFn()
+	checkEvery := m.pollEvery
+	if checkEvery > 2*time.Second {
+		checkEvery = 2 * time.Second
+	}
+
+	m.mu.Lock()
+	active := m.youtubeBlocked || m.rateLimitStreak > 0 || (!m.cooldownUntil.IsZero() && m.cooldownUntil.After(now))
+	if !active || (!m.lastCookiesCheck.IsZero() && now.Sub(m.lastCookiesCheck) < checkEvery) {
+		m.mu.Unlock()
+		return
+	}
+	m.lastCookiesCheck = now
+	prevFP := m.blockedCookiesFP
+	m.mu.Unlock()
+
+	curFP := cookiesFingerprint(m.cfg.CookiesFile)
+	if curFP == prevFP {
+		return
+	}
+
+	m.clearBackoff(ctx, curFP)
+	m.logger.Info("detected cookies file change; clearing youtube backoff")
+}
+
+func cookiesFingerprint(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+}
+
+func isJobYouTubeCandidate(job database.JobRecord) bool {
+	if strings.TrimSpace(job.CandidateURL) == "" {
+		return true
+	}
+	if strings.TrimSpace(job.YouTubeVideoID) != "" {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(job.TrailerKey)), "youtube:") {
+		return true
+	}
+	return candidates.IsYouTubeURL(job.CandidateURL)
 }
 
 func itemRecordToJellyfin(rec database.ItemRecord) jellyfin.MediaItem {

@@ -40,4 +40,19 @@ func TestRetryPolicyDecisions(t *testing.T) {
 	if r4.Retry {
 		t.Fatalf("expected no retry after 4th rate-limit attempt, got %+v", r4)
 	}
+
+	for _, tc := range []struct {
+		streak int
+		want   time.Duration
+	}{
+		{1, 15 * time.Minute},
+		{2, 30 * time.Minute},
+		{3, 60 * time.Minute},
+		{4, 2 * time.Hour},
+		{6, 4 * time.Hour},
+	} {
+		if got := BotBlockCooldown(tc.streak); got != tc.want {
+			t.Fatalf("BotBlockCooldown(%d) = %v, want %v", tc.streak, got, tc.want)
+		}
+	}
 }

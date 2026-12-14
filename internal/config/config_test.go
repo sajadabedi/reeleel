@@ -126,6 +126,9 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.TZ != "UTC" {
 		t.Fatalf("expected TZ=UTC, got %q", cfg.TZ)
 	}
+	if cfg.YTDLPJSRuntimes != "auto" || cfg.Summary().YTDLPJSRuntimes != "auto" {
+		t.Fatalf("expected default YTDLP_JS_RUNTIMES=auto, got cfg=%q summary=%q", cfg.YTDLPJSRuntimes, cfg.Summary().YTDLPJSRuntimes)
+	}
 }
 
 func TestTrailerLanguageConfig(t *testing.T) {
@@ -255,6 +258,10 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"invalid trailer language strict", map[string]string{"TRAILER_LANGUAGE_STRICT": "maybe"}},
 		{"invalid season trailers", map[string]string{"SEASON_TRAILERS": "maybe"}},
 		{"invalid trailer download mode", map[string]string{"TRAILER_DOWNLOAD_MODE": "some"}},
+		{"unknown js runtime", map[string]string{"YTDLP_JS_RUNTIMES": "v8"}},
+		{"empty js runtime segment", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs,,node"}},
+		{"empty js runtime path", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs:"}},
+		{"js runtime path starts with dash", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs:-bad"}},
 	}
 
 	for _, tc := range cases {
@@ -286,5 +293,50 @@ func TestValidatePaths(t *testing.T) {
 	}
 	if _, err := os.Stat(configDir); err != nil {
 		t.Fatalf("expected CONFIG_PATH to be created, got %v", err)
+	}
+}
+
+func TestYTDLPJSRuntimesConfig(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		want     string
+		wantMode string
+		wantArgs []string
+	}{
+		{name: "auto default", raw: "", want: "auto", wantMode: "auto"},
+		{name: "auto case insensitive", raw: "AUTO", want: "auto", wantMode: "auto"},
+		{name: "none case insensitive", raw: "None", want: "none", wantMode: "none"},
+		{name: "single quickjs", raw: "QuickJS", want: "quickjs", wantMode: "explicit", wantArgs: []string{"quickjs"}},
+		{name: "explicit path and dedup", raw: " quickjs:/usr/bin/qjs , DENO , quickjs:/usr/bin/qjs ", want: "quickjs:/usr/bin/qjs,deno", wantMode: "explicit", wantArgs: []string{"quickjs:/usr/bin/qjs", "deno"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(map[string]string{"YTDLP_JS_RUNTIMES": tc.raw}), "test")
+			if err != nil {
+				t.Fatalf("LoadFromEnv failed: %v", err)
+			}
+			if cfg.YTDLPJSRuntimes != tc.want {
+				t.Fatalf("YTDLPJSRuntimes = %q, want %q", cfg.YTDLPJSRuntimes, tc.want)
+			}
+			if cfg.Summary().YTDLPJSRuntimes != tc.want {
+				t.Fatalf("Summary().YTDLPJSRuntimes = %q, want %q", cfg.Summary().YTDLPJSRuntimes, tc.want)
+			}
+			mode, specs, err := ParseJSRuntimes(cfg.YTDLPJSRuntimes)
+			if err != nil {
+				t.Fatalf("ParseJSRuntimes failed: %v", err)
+			}
+			if mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", mode, tc.wantMode)
+			}
+			var gotArgs []string
+			for _, sp := range specs {
+				gotArgs = append(gotArgs, sp.Arg())
+			}
+			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
+				t.Fatalf("args = %v, want %v", gotArgs, tc.wantArgs)
+			}
+		})
 	}
 }
