@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sajadabedi/reeleel/internal/candidates"
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
@@ -30,34 +31,37 @@ type JobQueuer interface {
 
 // ScanOptions controls a library scan invocation.
 type ScanOptions struct {
-	DryRun       bool     `json:"dry_run"`
-	QueueMissing bool     `json:"queue_missing"`
-	OnlyNew      bool     `json:"only_new"`
-	ItemIDs      []string `json:"item_ids,omitempty"`
-	Limit        int      `json:"limit,omitempty"`
-	Source       string   `json:"source,omitempty"`
+	DryRun              bool     `json:"dry_run"`
+	QueueMissing        bool     `json:"queue_missing"`
+	OnlyNew             bool     `json:"only_new"`
+	TrailerDownloadMode string   `json:"trailer_download_mode,omitempty"`
+	ItemIDs             []string `json:"item_ids,omitempty"`
+	Limit               int      `json:"limit,omitempty"`
+	Source              string   `json:"source,omitempty"`
 }
 
 // ScanSummary describes the outcome of a completed scan.
 type ScanSummary struct {
-	Source              string    `json:"source"`
-	DryRun              bool      `json:"dry_run"`
-	QueueMissing        bool      `json:"queue_missing"`
-	OnlyNew             bool      `json:"only_new"`
-	StartedAt           time.Time `json:"started_at"`
-	CompletedAt         time.Time `json:"completed_at"`
-	DurationMS          int64     `json:"duration_ms"`
-	TotalItems          int       `json:"total_items"`
-	AlreadyPresentCount int       `json:"already_present_count"`
-	MissingCount        int       `json:"missing_count"`
-	QueuedCount         int       `json:"queued_count"`
-	SkippedExistingJob  int       `json:"skipped_existing_job"`
-	SkippedDuplicateDir int       `json:"skipped_duplicate_dir"`
-	SkippedInvalidPath  int       `json:"skipped_invalid_path"`
-	SkippedNoCandidates int       `json:"skipped_no_candidates"`
-	SkippedNotNew       int       `json:"skipped_not_new"`
-	EstablishedBaseline bool      `json:"established_baseline"`
-	PrunedRemovedItems  int64     `json:"pruned_removed_items"`
+	Source               string    `json:"source"`
+	DryRun               bool      `json:"dry_run"`
+	QueueMissing         bool      `json:"queue_missing"`
+	OnlyNew              bool      `json:"only_new"`
+	TrailerDownloadMode  string    `json:"trailer_download_mode"`
+	StartedAt            time.Time `json:"started_at"`
+	CompletedAt          time.Time `json:"completed_at"`
+	DurationMS           int64     `json:"duration_ms"`
+	TotalItems           int       `json:"total_items"`
+	AlreadyPresentCount  int       `json:"already_present_count"`
+	MissingCount         int       `json:"missing_count"`
+	MissingTrailersCount int       `json:"missing_trailers_count"`
+	QueuedCount          int       `json:"queued_count"`
+	SkippedExistingJob   int       `json:"skipped_existing_job"`
+	SkippedDuplicateDir  int       `json:"skipped_duplicate_dir"`
+	SkippedInvalidPath   int       `json:"skipped_invalid_path"`
+	SkippedNoCandidates  int       `json:"skipped_no_candidates"`
+	SkippedNotNew        int       `json:"skipped_not_new"`
+	EstablishedBaseline  bool      `json:"established_baseline"`
+	PrunedRemovedItems   int64     `json:"pruned_removed_items"`
 }
 
 // StatusSnapshot reports the scanner's latest state for /api/v1/status.
@@ -202,6 +206,13 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	if source == "" {
 		source = "manual"
 	}
+	trailerMode := strings.ToLower(strings.TrimSpace(opts.TrailerDownloadMode))
+	if trailerMode == "" {
+		trailerMode = s.cfg.EffectiveTrailerDownloadMode()
+	}
+	if trailerMode != config.TrailerDownloadModeAll && trailerMode != config.TrailerDownloadModeBest {
+		return nil, fmt.Errorf("trailer_download_mode must be one of all, best; got %q", trailerMode)
+	}
 
 	s.setScanning(true)
 	defer s.setScanning(false)
@@ -268,6 +279,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		DryRun:              opts.DryRun,
 		QueueMissing:        opts.QueueMissing && !opts.DryRun,
 		OnlyNew:             opts.OnlyNew,
+		TrailerDownloadMode: trailerMode,
 		EstablishedBaseline: baselineOnly,
 		StartedAt:           started,
 		TotalItems:          len(jfItems),
@@ -299,43 +311,152 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 
 		hasLocal := len(localTrailers) > 0
+		var localIdx jobs.LocalTrailerIndex
+		if trailerMode == config.TrailerDownloadModeAll {
+			reconciled, recErr := jobs.ReconcileDownloadedTrailers(ctx, s.db, item.Id, localTrailers)
+			if recErr != nil {
+				s.logger.Warn("failed reconciling downloaded trailers", "item_id", item.Id, "err", s.redactor.Error(recErr))
+			} else {
+				localIdx = reconciled
+			}
+		}
+
 		wasKnown := true
-		if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal {
-			if _, getErr := s.db.GetItem(ctx, item.Id); errors.Is(getErr, database.ErrNotFound) {
+		prevRemoteKeys := make(map[string]struct{})
+		if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil {
+			prevItem, getErr := s.db.GetItem(ctx, item.Id)
+			if errors.Is(getErr, database.ErrNotFound) {
 				wasKnown = false
 			} else if getErr != nil {
 				s.logger.Warn("failed checking existing inventory item", "item_id", item.Id, "err", s.redactor.Error(getErr))
 				continue
+			} else if prevItem != nil {
+				for _, rt := range prevItem.RemoteTrailers {
+					if id, idErr := candidates.IdentifyTrailer(rt.Url); idErr == nil {
+						prevRemoteKeys[id.CanonicalKey] = struct{}{}
+					}
+				}
 			}
-			// Defer recording unqueued new items beyond Limit so the next --new scan still sees them as new.
-			if !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+		}
+
+		rec := buildItemRecord(item, mediaDir, localTrailers)
+
+		priority := jobs.PriorityBackfill
+		if source == "webhook" {
+			priority = jobs.PriorityHigh
+		}
+		strict := s.cfg.TrailerLanguageStrict
+
+		if trailerMode == config.TrailerDownloadModeAll {
+			remoteCands := candidates.DeduplicateRemoteTrailers(item.RemoteTrailers)
+			if len(remoteCands) > 0 {
+				var missingCands []candidates.RemoteTrailerCandidate
+				for _, rc := range remoteCands {
+					if _, found := localIdx.Find(rc.Identity); !found {
+						missingCands = append(missingCands, rc)
+					}
+				}
+				if len(missingCands) == 0 {
+					if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+						s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+						continue
+					}
+					summary.AlreadyPresentCount++
+					continue
+				}
+
+				if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil && !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+					summary.MissingCount++
+					summary.MissingTrailersCount += len(missingCands)
+					continue
+				}
+				if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+					s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+					continue
+				}
+
 				summary.MissingCount++
+				summary.MissingTrailersCount += len(missingCands)
+				if !summary.QueueMissing || s.queuer == nil {
+					continue
+				}
+
+				toQueue := missingCands
+				if opts.OnlyNew {
+					if itemBaselineOnly {
+						summary.SkippedNotNew++
+						continue
+					}
+					if wasKnown {
+						var newlyAdded []candidates.RemoteTrailerCandidate
+						if hasLocal {
+							for _, rc := range missingCands {
+								if _, seen := prevRemoteKeys[rc.Identity.CanonicalKey]; !seen {
+									newlyAdded = append(newlyAdded, rc)
+								}
+							}
+						}
+						if len(newlyAdded) == 0 {
+							summary.SkippedNotNew++
+							continue
+						}
+						toQueue = newlyAdded
+					}
+				}
+
+				if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+					continue
+				}
+				if _, dupDir := queuedDirs[mediaDir]; dupDir {
+					summary.SkippedDuplicateDir++
+					continue
+				}
+
+				dirTouched := false
+				for _, rc := range toQueue {
+					if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+						break
+					}
+					_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
+						ItemID:          item.Id,
+						ItemName:        item.DisplayName(),
+						ItemType:        item.Type,
+						ItemDateCreated: rec.DateCreated,
+						Priority:        priority,
+						CandidateURL:    rc.Identity.NormalizedURL,
+						VideoID:         rc.Identity.YouTubeID,
+						TrailerKey:      rc.Identity.CanonicalKey,
+						TrailerName:     rc.Name,
+						DownloadMode:    config.TrailerDownloadModeAll,
+						MaxHeight:       s.cfg.MaxHeight,
+						Languages:       s.cfg.TrailerLanguages,
+						StrictLanguage:  &strict,
+						Source:          source,
+					})
+					if qErr != nil {
+						if errors.Is(qErr, database.ErrActiveJobExists) {
+							summary.SkippedExistingJob++
+							dirTouched = true
+							continue
+						}
+						s.logger.Warn("failed queuing missing trailer", "item_id", item.Id, "trailer_key", rc.Identity.CanonicalKey, "err", s.redactor.Error(qErr))
+						continue
+					}
+					dirTouched = true
+					summary.QueuedCount++
+				}
+				if dirTouched {
+					queuedDirs[mediaDir] = struct{}{}
+				}
 				continue
 			}
 		}
 
-		rec := database.ItemRecord{
-			JellyfinID:      item.Id,
-			Name:            item.Name,
-			OriginalTitle:   item.OriginalTitle,
-			Type:            item.Type,
-			ProductionYear:  item.ProductionYear,
-			DateCreated:     jellyfin.NormalizeTimestamp(item.DateCreated),
-			Path:            item.Path,
-			MediaDir:        mediaDir,
-			SeriesID:        item.SeriesId,
-			SeriesName:      item.SeriesName,
-			SeasonNumber:    item.IndexNumber,
-			ProviderIds:     item.ProviderIds,
-			HasLocalTrailer: hasLocal,
-			LocalTrailers:   localTrailers,
-			LastScannedAt:   time.Now().UTC(),
-		}
-		for _, rt := range item.RemoteTrailers {
-			rec.RemoteTrailers = append(rec.RemoteTrailers, database.RemoteTrailerRecord{
-				Name: rt.Name,
-				Url:  rt.Url,
-			})
+		// Best mode, or all mode when RemoteTrailers has no valid entries (e.g., TMDb fallback / Seasons).
+		if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil && !hasLocal && !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+			summary.MissingCount++
+			summary.MissingTrailersCount++
+			continue
 		}
 
 		if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
@@ -349,6 +470,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 
 		summary.MissingCount++
+		summary.MissingTrailersCount++
 		if !summary.QueueMissing || s.queuer == nil {
 			continue
 		}
@@ -370,18 +492,13 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			continue
 		}
 
-		priority := jobs.PriorityBackfill
-		if source == "webhook" {
-			priority = jobs.PriorityHigh
-		}
-
-		strict := s.cfg.TrailerLanguageStrict
 		_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
 			ItemID:          item.Id,
 			ItemName:        item.DisplayName(),
 			ItemType:        item.Type,
 			ItemDateCreated: rec.DateCreated,
 			Priority:        priority,
+			DownloadMode:    trailerMode,
 			MaxHeight:       s.cfg.MaxHeight,
 			Languages:       s.cfg.TrailerLanguages,
 			StrictLanguage:  &strict,
@@ -529,8 +646,35 @@ func (s *Scanner) enrichSeasonItem(ctx context.Context, item jellyfin.MediaItem,
 	return item
 }
 
+func buildItemRecord(item jellyfin.MediaItem, mediaDir string, localTrailers []string) database.ItemRecord {
+	rec := database.ItemRecord{
+		JellyfinID:      item.Id,
+		Name:            item.Name,
+		OriginalTitle:   item.OriginalTitle,
+		Type:            item.Type,
+		ProductionYear:  item.ProductionYear,
+		DateCreated:     jellyfin.NormalizeTimestamp(item.DateCreated),
+		Path:            item.Path,
+		MediaDir:        mediaDir,
+		SeriesID:        item.SeriesId,
+		SeriesName:      item.SeriesName,
+		SeasonNumber:    item.IndexNumber,
+		ProviderIds:     item.ProviderIds,
+		HasLocalTrailer: len(localTrailers) > 0,
+		LocalTrailers:   localTrailers,
+		LastScannedAt:   time.Now().UTC(),
+	}
+	for _, rt := range item.RemoteTrailers {
+		rec.RemoteTrailers = append(rec.RemoteTrailers, database.RemoteTrailerRecord{
+			Name: rt.Name,
+			Url:  rt.Url,
+		})
+	}
+	return rec
+}
+
 func hasPotentialCandidate(item jellyfin.MediaItem, tmdbEnabled bool) bool {
-	if len(item.RemoteTrailers) > 0 {
+	if len(candidates.DeduplicateRemoteTrailers(item.RemoteTrailers)) > 0 {
 		return true
 	}
 	if !tmdbEnabled || item.TMDBID() == "" {

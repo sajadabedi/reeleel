@@ -15,6 +15,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
+	"github.com/sajadabedi/reeleel/internal/library"
 )
 
 type stubJF struct {
@@ -65,19 +66,20 @@ func TestManagerExecutesJobSkipsExistingAndHandlesDeletedMedia(t *testing.T) {
 	}
 
 	cfg := config.Config{
-		JellyfinURL:     "http://localhost:8096",
-		JellyfinAPIKey:  "key",
-		MediaPath:       mediaRoot,
-		ConfigPath:      configDir,
-		ListenAddr:      ":7890",
-		Concurrency:     1,
-		MaxHeight:       1080,
-		DownloadDelay:   0,
-		TrailerDirName:  "trailers",
-		TrailerFilename: "Official Trailer.mp4",
-		CommandTimeout:  time.Minute,
-		ProbeTimeout:    10 * time.Second,
-		TZ:              "UTC",
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          ":7890",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		DownloadDelay:       0,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeBest,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
 	}
 
 	ctx := context.Background()
@@ -355,4 +357,254 @@ func waitForJobState(t *testing.T, db *database.DB, jobID string, want database.
 	j, _ := db.GetJob(context.Background(), jobID)
 	t.Fatalf("timed out waiting for job %s to reach %s (current=%+v)", jobID, want, j)
 	return nil
+}
+
+func TestManagerAllModeMultiTrailerPacingFailureIsolationAndPreservation(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing manual trailer and token-tagged trailer on disk without DB provenance.
+	manualPath := filepath.Join(movieDir, "Dune (2021)-trailer.mp4")
+	if err := os.WriteFile(manualPath, []byte("manual-keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	trailerDir := filepath.Join(resolvedMovieDir, "trailers")
+	if err := os.MkdirAll(trailerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingTaggedPath := filepath.Join(trailerDir, "Already Here [youtube-ALREADYHERE].mp4")
+	if err := os.WriteFile(existingTaggedPath, []byte("already-here"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	curTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          ":7890",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		DownloadDelay:       30 * time.Millisecond,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"mv-1": {
+				Id:   "mv-1",
+				Name: "Dune",
+				Type: "Movie",
+				Path: filepath.Join(movieDir, "Dune (2021).mkv"),
+			},
+		},
+	}
+
+	var ytDownloadStarts []time.Time
+	var maxConcurrent int
+	var activeConcurrent int
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				mu.Lock()
+				activeConcurrent++
+				if activeConcurrent > maxConcurrent {
+					maxConcurrent = activeConcurrent
+				}
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					activeConcurrent--
+					mu.Unlock()
+				}()
+
+				target := args[len(args)-1]
+				if strings.Contains(target, "youtube.com") {
+					mu.Lock()
+					ytDownloadStarts = append(ytDownloadStarts, time.Now())
+					// Advance simulated clock past DownloadDelay? No, use real wall clock by updating curTime via time.Now inside test!
+					mu.Unlock()
+				}
+				if strings.Contains(target, "BROKENVIDEO") {
+					return nil, []byte("ERROR: Video unavailable"), errors.New("exit status 1")
+				}
+				var outTpl string
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"120.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+	_ = nowFn
+
+	red := config.NewRedactor()
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := NewManager(ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  10 * time.Millisecond,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	// Queue 4 jobs for the same item: 2 valid YouTube, 1 permanent-fail YouTube, 1 already-on-disk YouTube.
+	jValid1, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-1",
+		ItemName:     "Dune",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		TrailerName:  "Official Trailer",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jFail, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-1",
+		ItemName:     "Dune",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=BROKENVIDEO",
+		TrailerName:  "Broken Trailer",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jValid2, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-1",
+		ItemName:     "Dune",
+		ItemType:     "Movie",
+		CandidateURL: "https://vimeo.com/1084537",
+		TrailerName:  "Teaser Trailer",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jValid3YT, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-1",
+		ItemName:     "Dune",
+		ItemType:     "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=n9xhJrPXop4",
+		TrailerName:  "Final Trailer",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jSkipped, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-1",
+		ItemName:     "Dune",
+		ItemType:     "Movie",
+		CandidateURL: "https://youtu.be/ALREADYHERE",
+		TrailerName:  "Already Here",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	j1Done := waitForJobState(t, db, jValid1.ID, database.JobStateCompleted)
+	jFailDone := waitForJobState(t, db, jFail.ID, database.JobStateFailed)
+	j2Done := waitForJobState(t, db, jValid2.ID, database.JobStateCompleted)
+	j3Done := waitForJobState(t, db, jValid3YT.ID, database.JobStateCompleted)
+	jSkipDone := waitForJobState(t, db, jSkipped.ID, database.JobStateCompleted)
+
+	if jFailDone.LastErrorClass != string(downloader.ErrorClassPermanent) {
+		t.Fatalf("expected permanent failure on broken URL, got %+v", jFailDone)
+	}
+	if jSkipDone.FinalMediaPath != existingTaggedPath {
+		t.Fatalf("expected token-tagged trailer skipped without overwrite, got %q", jSkipDone.FinalMediaPath)
+	}
+	if filepath.Base(j1Done.FinalMediaPath) != "Official Trailer [youtube-8g18jFHCLXk].mp4" {
+		t.Fatalf("unexpected filename for j1: %q", j1Done.FinalMediaPath)
+	}
+	if filepath.Base(j2Done.FinalMediaPath) != "Teaser Trailer [vimeo-1084537].mp4" {
+		t.Fatalf("unexpected filename for j2: %q", j2Done.FinalMediaPath)
+	}
+	if filepath.Base(j3Done.FinalMediaPath) != "Final Trailer [youtube-n9xhJrPXop4].mp4" {
+		t.Fatalf("unexpected filename for j3: %q", j3Done.FinalMediaPath)
+	}
+
+	// Verify pre-existing manual trailer wasn't touched.
+	if b, readErr := os.ReadFile(manualPath); readErr != nil || string(b) != "manual-keep" {
+		t.Fatalf("manual trailer altered: err=%v data=%q", readErr, string(b))
+	}
+
+	// Verify concurrency=1 and pacing delay between YouTube attempts.
+	mu.Lock()
+	gotMaxConc := maxConcurrent
+	gotYTStarts := append([]time.Time(nil), ytDownloadStarts...)
+	mu.Unlock()
+	if gotMaxConc != 1 {
+		t.Fatalf("expected sequential concurrency=1, observed %d", gotMaxConc)
+	}
+	if len(gotYTStarts) != 3 {
+		t.Fatalf("expected 3 YouTube download attempts (including broken one), got %d", len(gotYTStarts))
+	}
+	for i := 1; i < len(gotYTStarts); i++ {
+		gap := gotYTStarts[i].Sub(gotYTStarts[i-1])
+		if gap < 25*time.Millisecond {
+			t.Fatalf("expected DownloadDelay pacing >= ~30ms between YouTube attempts, got gap %v at index %d", gap, i)
+		}
+	}
+
+	// Verify DB recorded all 3 newly downloaded trailers and item local_trailers includes all 5 files.
+	dlRows, err := db.ListDownloadedTrailers(ctx, "mv-1")
+	if err != nil || len(dlRows) != 3 {
+		t.Fatalf("expected 3 downloaded_trailers rows, got %+v err=%v", dlRows, err)
+	}
+	localFiles, err := library.DetectLocalTrailers(resolvedMovieDir, "trailers")
+	if err != nil || len(localFiles) != 5 {
+		t.Fatalf("expected 5 local trailer files (manual + pre-tagged + 3 new), got %v err=%v", localFiles, err)
+	}
+
+	jf.mu.Lock()
+	refreshCount := len(jf.refreshedID)
+	jf.mu.Unlock()
+	if refreshCount != 3 {
+		t.Fatalf("expected 3 Jellyfin refreshes (one per downloaded trailer), got %d", refreshCount)
+	}
 }

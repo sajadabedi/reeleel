@@ -65,6 +65,7 @@ func runScanCommand(args []string) int {
 		"--off":       "inventory",
 	}
 	mode := ""
+	trailerMode := ""
 	limit := 0
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -95,18 +96,38 @@ func runScanCommand(args []string) int {
 			limit = v
 			continue
 		}
+		rawTrailerMode, hasTrailerMode := strings.CutPrefix(arg, "--trailer-mode=")
+		if arg == "--trailer-mode" {
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--trailer-mode requires all or best")
+				return 2
+			}
+			i++
+			rawTrailerMode = args[i]
+			hasTrailerMode = true
+		}
+		if hasTrailerMode {
+			normalized := strings.ToLower(strings.TrimSpace(rawTrailerMode))
+			if normalized != config.TrailerDownloadModeAll && normalized != config.TrailerDownloadModeBest {
+				fmt.Fprintf(os.Stderr, "--trailer-mode must be all or best; got %q\n", rawTrailerMode)
+				return 2
+			}
+			trailerMode = normalized
+			continue
+		}
 		fmt.Fprintf(os.Stderr, "unknown scan option %q\n", arg)
 		return 2
 	}
 	if mode == "" {
-		fmt.Fprintln(os.Stderr, "usage: reeleel scan --all|--new|--inventory [--limit N]")
+		fmt.Fprintln(os.Stderr, "usage: reeleel scan --all|--new|--inventory [--limit N] [--trailer-mode all|best]")
 		return 2
 	}
 
 	body, _ := json.Marshal(struct {
-		Mode  string `json:"mode"`
-		Limit int    `json:"limit,omitempty"`
-	}{Mode: mode, Limit: limit})
+		Mode                string `json:"mode"`
+		Limit               int    `json:"limit,omitempty"`
+		TrailerDownloadMode string `json:"trailer_download_mode,omitempty"`
+	}{Mode: mode, Limit: limit, TrailerDownloadMode: trailerMode})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -247,6 +268,7 @@ func runServer() error {
 			"auto_download_mode", cfg.AutoDownloadMode,
 			"max_height", cfg.MaxHeight,
 			"concurrency", cfg.Concurrency,
+			"trailer_download_mode", cfg.EffectiveTrailerDownloadMode(),
 			"trailer_languages", cfg.TrailerLanguages,
 			"trailer_language_strict", cfg.TrailerLanguageStrict,
 			"season_trailers", cfg.SeasonTrailers,

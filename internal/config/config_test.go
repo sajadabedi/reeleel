@@ -105,6 +105,9 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.TrailerDirName != "trailers" {
 		t.Fatalf("expected TRAILER_DIR_NAME=trailers, got %q", cfg.TrailerDirName)
 	}
+	if cfg.TrailerDownloadMode != TrailerDownloadModeAll || cfg.Summary().TrailerDownloadMode != TrailerDownloadModeAll {
+		t.Fatalf("expected default TRAILER_DOWNLOAD_MODE=all, got cfg=%q summary=%q", cfg.TrailerDownloadMode, cfg.Summary().TrailerDownloadMode)
+	}
 	if cfg.CookiesFile != "/config/cookies.txt" {
 		t.Fatalf("expected COOKIES_FILE=/config/cookies.txt, got %q", cfg.CookiesFile)
 	}
@@ -158,6 +161,38 @@ func TestTrailerLanguageConfig(t *testing.T) {
 			sum := cfg.Summary()
 			if !reflect.DeepEqual(sum.TrailerLanguages, tc.wantLangs) || sum.TrailerLanguageStrict != tc.wantStrict {
 				t.Fatalf("summary got langs=%v strict=%v", sum.TrailerLanguages, sum.TrailerLanguageStrict)
+			}
+		})
+	}
+}
+
+func TestTrailerDownloadModeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "explicit best uppercase", raw: "BEST", want: TrailerDownloadModeBest},
+		{name: "explicit all mixed", raw: "All", want: TrailerDownloadModeAll},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(map[string]string{"TRAILER_DOWNLOAD_MODE": tc.raw}), "test")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.TrailerDownloadMode != tc.want || cfg.Summary().TrailerDownloadMode != tc.want {
+				t.Fatalf("got cfg=%q summary=%q, want %q", cfg.TrailerDownloadMode, cfg.Summary().TrailerDownloadMode, tc.want)
+			}
+			sumBytes, err := json.Marshal(cfg.Summary())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sumMap map[string]any
+			if err := json.Unmarshal(sumBytes, &sumMap); err != nil {
+				t.Fatal(err)
+			}
+			if sumMap["trailer_download_mode"] != tc.want {
+				t.Fatalf("summary JSON trailer_download_mode=%v, want %q", sumMap["trailer_download_mode"], tc.want)
 			}
 		})
 	}
@@ -219,6 +254,7 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"empty element in trailer languages", map[string]string{"TRAILER_LANGUAGES": "en,,de"}},
 		{"invalid trailer language strict", map[string]string{"TRAILER_LANGUAGE_STRICT": "maybe"}},
 		{"invalid season trailers", map[string]string{"SEASON_TRAILERS": "maybe"}},
+		{"invalid trailer download mode", map[string]string{"TRAILER_DOWNLOAD_MODE": "some"}},
 	}
 
 	for _, tc := range cases {

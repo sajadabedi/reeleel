@@ -47,3 +47,43 @@ func TestRunScanCommandRejectsConflictingModes(t *testing.T) {
 		t.Fatalf("expected exit 2, got %d", code)
 	}
 }
+
+func TestRunScanCommandTrailerModeFlag(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"queued_count":2}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("LISTEN_ADDR", srv.Listener.Addr().String())
+	t.Setenv("SERVICE_API_TOKEN", "test-token")
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"--all", "--trailer-mode", "all"}, want: "all"},
+		{args: []string{"--all", "--trailer-mode=BEST"}, want: "best"},
+	} {
+		gotBody = nil
+		if code := runScanCommand(tc.args); code != 0 {
+			t.Fatalf("args %v: expected exit 0, got %d", tc.args, code)
+		}
+		if gotBody["trailer_download_mode"] != tc.want {
+			t.Fatalf("args %v: trailer_download_mode=%v, want %q", tc.args, gotBody["trailer_download_mode"], tc.want)
+		}
+	}
+
+	for _, badArgs := range [][]string{
+		{"--all", "--trailer-mode"},
+		{"--all", "--trailer-mode=invalid"},
+	} {
+		if code := runScanCommand(badArgs); code != 2 {
+			t.Fatalf("bad args %v: expected exit 2, got %d", badArgs, code)
+		}
+	}
+}

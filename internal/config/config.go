@@ -14,6 +14,13 @@ import (
 	"github.com/sajadabedi/reeleel/internal/language"
 )
 
+const (
+	// TrailerDownloadModeAll downloads every distinct remote trailer candidate for an item.
+	TrailerDownloadModeAll = "all"
+	// TrailerDownloadModeBest downloads only the single highest-scoring trailer per item.
+	TrailerDownloadModeBest = "best"
+)
+
 // Config holds validated runtime configuration for Reeleel.
 type Config struct {
 	JellyfinURL        string
@@ -38,6 +45,7 @@ type Config struct {
 	DownloadDelay         time.Duration
 	TrailerDirName        string
 	TrailerFilename       string
+	TrailerDownloadMode   string
 	TrailerLanguages      []string
 	TrailerLanguageStrict bool
 	SeasonTrailers        bool
@@ -74,6 +82,7 @@ type RedactedSummary struct {
 	DownloadDelay         string   `json:"download_delay"`
 	TrailerDirName        string   `json:"trailer_dir_name"`
 	TrailerFilename       string   `json:"trailer_filename"`
+	TrailerDownloadMode   string   `json:"trailer_download_mode"`
 	TrailerLanguages      []string `json:"trailer_languages"`
 	TrailerLanguageStrict bool     `json:"trailer_language_strict"`
 	SeasonTrailers        bool     `json:"season_trailers"`
@@ -117,6 +126,7 @@ func (c Config) Summary() RedactedSummary {
 		DownloadDelay:         c.DownloadDelay.String(),
 		TrailerDirName:        c.TrailerDirName,
 		TrailerFilename:       c.TrailerFilename,
+		TrailerDownloadMode:   c.EffectiveTrailerDownloadMode(),
 		TrailerLanguages:      langs,
 		TrailerLanguageStrict: c.TrailerLanguageStrict,
 		SeasonTrailers:        c.SeasonTrailers,
@@ -145,6 +155,14 @@ func (c Config) ServerType() string {
 	return "jellyfin"
 }
 
+// EffectiveTrailerDownloadMode returns the normalized trailer download mode ("all" or "best").
+func (c Config) EffectiveTrailerDownloadMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.TrailerDownloadMode), TrailerDownloadModeBest) {
+		return TrailerDownloadModeBest
+	}
+	return TrailerDownloadModeAll
+}
+
 // Load reads configuration from the process environment using os.Getenv and validates all settings.
 func Load(version string) (Config, error) {
 	return LoadFromEnv(os.Getenv, version)
@@ -160,28 +178,29 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	}
 
 	cfg := Config{
-		JellyfinURL:        strings.TrimSpace(getenv("JELLYFIN_URL")),
-		JellyfinAPIKey:     strings.TrimSpace(getenv("JELLYFIN_API_KEY")),
-		JellyfinClientName: get("JELLYFIN_CLIENT_NAME", "Reeleel"),
-		JellyfinDeviceName: get("JELLYFIN_DEVICE_NAME", "Reeleel"),
-		JellyfinDeviceID:   get("JELLYFIN_DEVICE_ID", "reeleel-service"),
-		EmbyURL:            strings.TrimSpace(getenv("EMBY_URL")),
-		EmbyAPIKey:         strings.TrimSpace(getenv("EMBY_API_KEY")),
-		MediaPath:          get("MEDIA_PATH", "/data"),
-		ConfigPath:         get("CONFIG_PATH", "/config"),
-		ListenAddr:         get("LISTEN_ADDR", ":7890"),
-		ServiceAPIToken:    strings.TrimSpace(getenv("SERVICE_API_TOKEN")),
-		TMDBAPIKey:         strings.TrimSpace(getenv("TMDB_API_KEY")),
-		WebhookSecret:      strings.TrimSpace(getenv("WEBHOOK_SECRET")),
-		TrailerDirName:     get("TRAILER_DIR_NAME", "trailers"),
-		TrailerFilename:    get("TRAILER_FILENAME", "Official Trailer.mp4"),
-		CookiesFile:        get("COOKIES_FILE", "/config/cookies.txt"),
-		LogLevelRaw:        strings.ToLower(get("LOG_LEVEL", "info")),
-		TZ:                 get("TZ", "UTC"),
-		YTDLPBin:           get("YTDLP_BIN", "yt-dlp"),
-		FFProbeBin:         get("FFPROBE_BIN", "ffprobe"),
-		FFmpegBin:          get("FFMPEG_BIN", "ffmpeg"),
-		Version:            version,
+		JellyfinURL:         strings.TrimSpace(getenv("JELLYFIN_URL")),
+		JellyfinAPIKey:      strings.TrimSpace(getenv("JELLYFIN_API_KEY")),
+		JellyfinClientName:  get("JELLYFIN_CLIENT_NAME", "Reeleel"),
+		JellyfinDeviceName:  get("JELLYFIN_DEVICE_NAME", "Reeleel"),
+		JellyfinDeviceID:    get("JELLYFIN_DEVICE_ID", "reeleel-service"),
+		EmbyURL:             strings.TrimSpace(getenv("EMBY_URL")),
+		EmbyAPIKey:          strings.TrimSpace(getenv("EMBY_API_KEY")),
+		MediaPath:           get("MEDIA_PATH", "/data"),
+		ConfigPath:          get("CONFIG_PATH", "/config"),
+		ListenAddr:          get("LISTEN_ADDR", ":7890"),
+		ServiceAPIToken:     strings.TrimSpace(getenv("SERVICE_API_TOKEN")),
+		TMDBAPIKey:          strings.TrimSpace(getenv("TMDB_API_KEY")),
+		WebhookSecret:       strings.TrimSpace(getenv("WEBHOOK_SECRET")),
+		TrailerDirName:      get("TRAILER_DIR_NAME", "trailers"),
+		TrailerFilename:     get("TRAILER_FILENAME", "Official Trailer.mp4"),
+		TrailerDownloadMode: strings.ToLower(get("TRAILER_DOWNLOAD_MODE", TrailerDownloadModeAll)),
+		CookiesFile:         get("COOKIES_FILE", "/config/cookies.txt"),
+		LogLevelRaw:         strings.ToLower(get("LOG_LEVEL", "info")),
+		TZ:                  get("TZ", "UTC"),
+		YTDLPBin:            get("YTDLP_BIN", "yt-dlp"),
+		FFProbeBin:          get("FFPROBE_BIN", "ffprobe"),
+		FFmpegBin:           get("FFMPEG_BIN", "ffmpeg"),
+		Version:             version,
 	}
 
 	var err error
@@ -204,6 +223,9 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	}
 	if modeRaw != "new" && modeRaw != "all" && modeRaw != "off" {
 		return Config{}, fmt.Errorf("AUTO_DOWNLOAD_MODE must be one of new, all, off; got %q", modeRaw)
+	}
+	if cfg.TrailerDownloadMode != TrailerDownloadModeAll && cfg.TrailerDownloadMode != TrailerDownloadModeBest {
+		return Config{}, fmt.Errorf("TRAILER_DOWNLOAD_MODE must be one of all, best; got %q", cfg.TrailerDownloadMode)
 	}
 	cfg.AutoDownloadMode = modeRaw
 	if cfg.ScanInterval, err = parseDuration(get("SCAN_INTERVAL", "30m"), "SCAN_INTERVAL", true); err != nil {
@@ -322,6 +344,14 @@ func (c *Config) Validate() error {
 	}
 	if err := validateSafeName(c.TrailerFilename, "TRAILER_FILENAME"); err != nil {
 		return err
+	}
+	if strings.TrimSpace(c.TrailerDownloadMode) == "" {
+		c.TrailerDownloadMode = TrailerDownloadModeAll
+	} else {
+		c.TrailerDownloadMode = strings.ToLower(strings.TrimSpace(c.TrailerDownloadMode))
+	}
+	if c.TrailerDownloadMode != TrailerDownloadModeAll && c.TrailerDownloadMode != TrailerDownloadModeBest {
+		return fmt.Errorf("TRAILER_DOWNLOAD_MODE must be one of all, best; got %q", c.TrailerDownloadMode)
 	}
 	if len(c.TrailerLanguages) == 0 {
 		c.TrailerLanguages = language.DefaultLanguages()

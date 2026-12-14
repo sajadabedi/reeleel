@@ -166,8 +166,8 @@ func TestHTTPAPIAuthAndEndpoints(t *testing.T) {
 		if strings.Contains(body, "jf-secret") || strings.Contains(body, apiToken) {
 			t.Fatalf("status endpoint leaked secret: %s", body)
 		}
-		if !strings.Contains(body, `"trailer_languages":["en"]`) || !strings.Contains(body, `"trailer_language_strict":false`) {
-			t.Fatalf("status endpoint missing trailer language config: %s", body)
+		if !strings.Contains(body, `"trailer_languages":["en"]`) || !strings.Contains(body, `"trailer_language_strict":false`) || !strings.Contains(body, `"trailer_download_mode":"all"`) {
+			t.Fatalf("status endpoint missing trailer config: %s", body)
 		}
 	}
 
@@ -418,6 +418,212 @@ func TestScanModesAndWebhookFiltering(t *testing.T) {
 	}
 	if whBody["accepted"] != false || whBody["ignored"] != true {
 		t.Fatalf("expected ignored non-ItemAdded webhook, got %+v", whBody)
+	}
+}
+
+func TestHTTPAPIMultiTrailerEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	for _, d := range []string{movieDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const apiToken = "service-bearer-secret"
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "jf-secret",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     apiToken,
+		Concurrency:         1,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.6.0-test",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := stubAPIJF{
+		items: []jellyfin.MediaItem{
+			{
+				Id:             "dune-1",
+				Name:           "Dune",
+				Type:           "Movie",
+				ProductionYear: 2021,
+				Path:           filepath.Join(movieDir, "Dune (2021).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"},
+					{Name: "Mirror", Url: "https://youtu.be/8g18jFHCLXk"},
+					{Name: "Teaser", Url: "https://vimeo.com/1084537"},
+				},
+			},
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(fakeProbeCmd{}, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(fakeProbeCmd{}, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+	})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Validate invalid trailer_download_mode errors on /scan, /candidates, and /download.
+	if rec := doReq(http.MethodPost, "/api/v1/scan", `{"mode":"all","trailer_download_mode":"nope"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_trailer_mode"`) {
+		t.Fatalf("expected 400 invalid_trailer_mode on /scan, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/v1/items/dune-1/candidates?trailer_download_mode=nope", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on /candidates, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/items/dune-1/download", `{"trailer_download_mode":"nope"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_trailer_mode"`) {
+		t.Fatalf("expected 400 invalid_trailer_mode on /download, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /candidates with trailer_download_mode=all selects all distinct Jellyfin candidates.
+	{
+		rec := doReq(http.MethodGet, "/api/v1/items/dune-1/candidates?trailer_download_mode=all", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("candidates expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			TrailerDownloadMode string                 `json:"trailer_download_mode"`
+			Candidates          []candidates.Candidate `json:"candidates"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.TrailerDownloadMode != "all" || len(payload.Candidates) != 2 {
+			t.Fatalf("unexpected candidates payload: %+v", payload)
+		}
+		for _, c := range payload.Candidates {
+			if !c.Selected {
+				t.Fatalf("expected every Jellyfin candidate selected in all mode, got %+v", c)
+			}
+		}
+	}
+
+	// Pre-place one trailer on disk (via token filename) and verify POST /download queues only the missing one.
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	if err := os.MkdirAll(filepath.Join(resolvedMovieDir, "trailers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingYT := filepath.Join(resolvedMovieDir, "trailers", "Official Trailer [youtube-8g18jFHCLXk].mp4")
+	if err := os.WriteFile(existingYT, []byte("yt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertDownloadedTrailer(ctx, database.DownloadedTrailerRecord{
+		JellyfinItemID: "dune-1",
+		TrailerKey:     "youtube:8g18jFHCLXk",
+		Provider:       "youtube",
+		VideoID:        "8g18jFHCLXk",
+		YouTubeVideoID: "8g18jFHCLXk",
+		CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		FinalMediaPath: existingYT,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	{
+		rec := doReq(http.MethodPost, "/api/v1/items/dune-1/download", `{}`)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("download expected 202, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Job                  database.JobRecord   `json:"job"`
+			Jobs                 []database.JobRecord `json:"jobs"`
+			Count                int                  `json:"count"`
+			SkippedExistingCount int                  `json:"skipped_existing_count"`
+			TrailerDownloadMode  string               `json:"trailer_download_mode"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Count != 1 || len(payload.Jobs) != 1 || payload.SkippedExistingCount != 1 || payload.TrailerDownloadMode != "all" {
+			t.Fatalf("unexpected multi-trailer /download response: %+v", payload)
+		}
+		if payload.Job.TrailerKey != "vimeo:1084537" {
+			t.Fatalf("expected missing vimeo job queued, got %+v", payload.Job)
+		}
+	}
+
+	// Repeating /download while vimeo job is active returns 409 active_job_exists.
+	if rec := doReq(http.MethodPost, "/api/v1/items/dune-1/download", `{}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"active_job_exists"`) {
+		t.Fatalf("expected 409 active_job_exists, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /api/v1/items/dune-1 returns downloaded_trailers and active_jobs arrays.
+	{
+		rec := doReq(http.MethodGet, "/api/v1/items/dune-1", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET item expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail struct {
+			DownloadedTrailer  *database.DownloadedTrailerRecord  `json:"downloaded_trailer"`
+			DownloadedTrailers []database.DownloadedTrailerRecord `json:"downloaded_trailers"`
+			ActiveJob          *database.JobRecord                `json:"active_job"`
+			ActiveJobs         []database.JobRecord               `json:"active_jobs"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.DownloadedTrailer == nil || len(detail.DownloadedTrailers) != 1 || detail.ActiveJob == nil || len(detail.ActiveJobs) != 1 {
+			t.Fatalf("unexpected item detail arrays: %+v", detail)
+		}
+	}
+
+	// Scan with trailer_download_mode=best skips item because a local trailer already exists.
+	{
+		rec := doReq(http.MethodPost, "/api/v1/scan", `{"mode":"all","trailer_download_mode":"best"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scan best expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.ScanSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if sum.TrailerDownloadMode != "best" || sum.AlreadyPresentCount != 1 || sum.QueuedCount != 0 {
+			t.Fatalf("unexpected best-mode scan summary: %+v", sum)
+		}
 	}
 }
 

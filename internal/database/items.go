@@ -62,8 +62,12 @@ type ItemStats struct {
 // DownloadedTrailerRecord captures validated download provenance for an item.
 type DownloadedTrailerRecord struct {
 	JellyfinItemID  string    `json:"jellyfin_item_id"`
+	TrailerKey      string    `json:"trailer_key,omitempty"`
+	Provider        string    `json:"provider,omitempty"`
+	VideoID         string    `json:"video_id,omitempty"`
 	YouTubeVideoID  string    `json:"youtube_video_id,omitempty"`
 	CandidateURL    string    `json:"candidate_url"`
+	TrailerName     string    `json:"trailer_name,omitempty"`
 	FinalMediaPath  string    `json:"final_media_path"`
 	Language        string    `json:"language,omitempty"`
 	Width           int       `json:"width"`
@@ -292,6 +296,10 @@ func (d *DB) PruneItemsMissingFrom(ctx context.Context, presentIDs map[string]st
 			_ = tx.Rollback()
 			return 0, delErr
 		}
+		if _, dlErr := tx.ExecContext(ctx, "DELETE FROM downloaded_trailers WHERE jellyfin_item_id = ?", id); dlErr != nil {
+			_ = tx.Rollback()
+			return 0, dlErr
+		}
 		n, _ := res.RowsAffected()
 		deleted += n
 	}
@@ -329,14 +337,36 @@ func (d *DB) UpsertDownloadedTrailer(ctx context.Context, rec DownloadedTrailerR
 	if rec.DownloadedAt.IsZero() {
 		rec.DownloadedAt = time.Now().UTC()
 	}
+	if rec.TrailerKey == "" {
+		switch {
+		case rec.YouTubeVideoID != "":
+			rec.TrailerKey = "youtube:" + rec.YouTubeVideoID
+		case rec.Provider != "" && rec.VideoID != "":
+			rec.TrailerKey = rec.Provider + ":" + rec.VideoID
+		case rec.CandidateURL != "":
+			rec.TrailerKey = "url:" + rec.CandidateURL
+		default:
+			rec.TrailerKey = "path:" + rec.FinalMediaPath
+		}
+	}
+	if rec.Provider == "" && rec.YouTubeVideoID != "" {
+		rec.Provider = "youtube"
+	}
+	if rec.VideoID == "" && rec.YouTubeVideoID != "" {
+		rec.VideoID = rec.YouTubeVideoID
+	}
+
 	const q = `
 INSERT INTO downloaded_trailers (
-	jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language,
-	width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(jellyfin_item_id) DO UPDATE SET
+	jellyfin_item_id, trailer_key, provider, video_id, youtube_video_id, candidate_url, trailer_name,
+	final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(jellyfin_item_id, trailer_key) DO UPDATE SET
+	provider = excluded.provider,
+	video_id = excluded.video_id,
 	youtube_video_id = excluded.youtube_video_id,
 	candidate_url = excluded.candidate_url,
+	trailer_name = excluded.trailer_name,
 	final_media_path = excluded.final_media_path,
 	language = excluded.language,
 	width = excluded.width,
@@ -347,35 +377,80 @@ ON CONFLICT(jellyfin_item_id) DO UPDATE SET
 	size_bytes = excluded.size_bytes,
 	downloaded_at = excluded.downloaded_at;`
 	_, err := d.sql.ExecContext(ctx, q,
-		rec.JellyfinItemID, rec.YouTubeVideoID, rec.CandidateURL, rec.FinalMediaPath, rec.Language,
-		rec.Width, rec.Height, rec.DurationSeconds, rec.VideoCodec, rec.AudioCodec,
+		rec.JellyfinItemID, rec.TrailerKey, rec.Provider, rec.VideoID, rec.YouTubeVideoID, rec.CandidateURL, rec.TrailerName,
+		rec.FinalMediaPath, rec.Language, rec.Width, rec.Height, rec.DurationSeconds, rec.VideoCodec, rec.AudioCodec,
 		rec.SizeBytes, formatTime(rec.DownloadedAt),
 	)
 	return err
 }
 
-// GetDownloadedTrailer fetches the provenance record for an item if one exists.
+// GetDownloadedTrailer fetches the most recent provenance record for an item if one exists.
 func (d *DB) GetDownloadedTrailer(ctx context.Context, jellyfinID string) (*DownloadedTrailerRecord, error) {
 	const q = `
-SELECT jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language,
-       width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
+SELECT jellyfin_item_id, trailer_key, provider, video_id, youtube_video_id, candidate_url, trailer_name,
+       final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
 FROM downloaded_trailers
-WHERE jellyfin_item_id = ?;`
-	var rec DownloadedTrailerRecord
-	var ts string
-	err := d.sql.QueryRowContext(ctx, q, jellyfinID).Scan(
-		&rec.JellyfinItemID, &rec.YouTubeVideoID, &rec.CandidateURL, &rec.FinalMediaPath, &rec.Language,
-		&rec.Width, &rec.Height, &rec.DurationSeconds, &rec.VideoCodec, &rec.AudioCodec,
-		&rec.SizeBytes, &ts,
-	)
+WHERE jellyfin_item_id = ?
+ORDER BY downloaded_at DESC, final_media_path ASC
+LIMIT 1;`
+	rec, err := scanDownloadedTrailerRow(d.sql.QueryRowContext(ctx, q, jellyfinID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	rec.DownloadedAt, _ = parseTime(ts)
 	return &rec, nil
+}
+
+// ListDownloadedTrailers fetches all persisted trailer provenance records for an item ordered oldest-first.
+func (d *DB) ListDownloadedTrailers(ctx context.Context, jellyfinID string) ([]DownloadedTrailerRecord, error) {
+	const q = `
+SELECT jellyfin_item_id, trailer_key, provider, video_id, youtube_video_id, candidate_url, trailer_name,
+       final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
+FROM downloaded_trailers
+WHERE jellyfin_item_id = ?
+ORDER BY downloaded_at ASC, final_media_path ASC;`
+	rows, err := d.sql.QueryContext(ctx, q, jellyfinID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []DownloadedTrailerRecord
+	for rows.Next() {
+		rec, scanErr := scanDownloadedTrailerRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// DeleteDownloadedTrailer deletes a single downloaded trailer provenance row for an item.
+func (d *DB) DeleteDownloadedTrailer(ctx context.Context, jellyfinID, trailerKey string) error {
+	_, err := d.sql.ExecContext(
+		ctx,
+		`DELETE FROM downloaded_trailers WHERE jellyfin_item_id = ? AND trailer_key = ?`,
+		jellyfinID, trailerKey,
+	)
+	return err
+}
+
+func scanDownloadedTrailerRow(row scannable) (DownloadedTrailerRecord, error) {
+	var rec DownloadedTrailerRecord
+	var ts string
+	err := row.Scan(
+		&rec.JellyfinItemID, &rec.TrailerKey, &rec.Provider, &rec.VideoID, &rec.YouTubeVideoID, &rec.CandidateURL, &rec.TrailerName,
+		&rec.FinalMediaPath, &rec.Language, &rec.Width, &rec.Height, &rec.DurationSeconds, &rec.VideoCodec, &rec.AudioCodec,
+		&rec.SizeBytes, &ts,
+	)
+	if err != nil {
+		return DownloadedTrailerRecord{}, err
+	}
+	rec.DownloadedAt, _ = parseTime(ts)
+	return rec, nil
 }
 
 // SetScanMetadata persists a small scan status value in SQLite.

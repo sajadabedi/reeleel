@@ -56,6 +56,8 @@ type ScoreResult struct {
 type Candidate struct {
 	URL                   string        `json:"url"`
 	VideoID               string        `json:"video_id,omitempty"`
+	Provider              string        `json:"provider,omitempty"`
+	TrailerKey            string        `json:"trailer_key,omitempty"`
 	Sources               []string      `json:"sources"`
 	RemoteName            string        `json:"remote_name,omitempty"`
 	TMDBType              string        `json:"tmdb_type,omitempty"`

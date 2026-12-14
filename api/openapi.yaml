@@ -148,6 +148,12 @@ paths:
           description: Override TRAILER_LANGUAGE_STRICT for candidate scoring
           schema:
             type: boolean
+        - name: trailer_download_mode
+          in: query
+          description: Override TRAILER_DOWNLOAD_MODE (all or best) for candidate selection
+          schema:
+            type: string
+            enum: [all, best]
       responses:
         "200":
           description: Scored candidates ordered best-first
@@ -174,7 +180,7 @@ paths:
               $ref: "#/components/schemas/DownloadRequest"
       responses:
         "202":
-          description: Download job queued
+          description: One or more download jobs queued
           content:
             application/json:
               schema:
@@ -182,6 +188,19 @@ paths:
                 properties:
                   job:
                     $ref: "#/components/schemas/JobRecord"
+                  jobs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/JobRecord"
+                  count:
+                    type: integer
+                  skipped_existing_count:
+                    type: integer
+                  skipped_active_count:
+                    type: integer
+                  trailer_download_mode:
+                    type: string
+                    enum: [all, best]
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -406,6 +425,10 @@ components:
           type: string
           enum: [new, all, inventory]
           description: Scan behavior; cannot be combined with queue_missing
+        trailer_download_mode:
+          type: string
+          enum: [all, best]
+          description: Override TRAILER_DOWNLOAD_MODE for this scan
         item_ids:
           type: array
           items:
@@ -423,6 +446,9 @@ components:
           type: boolean
         only_new:
           type: boolean
+        trailer_download_mode:
+          type: string
+          enum: [all, best]
         started_at:
           type: string
           format: date-time
@@ -436,6 +462,8 @@ components:
         already_present_count:
           type: integer
         missing_count:
+          type: integer
+        missing_trailers_count:
           type: integer
         queued_count:
           type: integer
@@ -473,6 +501,10 @@ components:
         strict_language:
           type: boolean
           description: Override TRAILER_LANGUAGE_STRICT for this job
+        trailer_download_mode:
+          type: string
+          enum: [all, best]
+          description: Override TRAILER_DOWNLOAD_MODE for this download request
     ItemRecord:
       type: object
       properties:
@@ -505,23 +537,71 @@ components:
           type: array
           items:
             type: string
+    DownloadedTrailerRecord:
+      type: object
+      properties:
+        jellyfin_item_id:
+          type: string
+        trailer_key:
+          type: string
+        provider:
+          type: string
+        video_id:
+          type: string
+        youtube_video_id:
+          type: string
+        candidate_url:
+          type: string
+        trailer_name:
+          type: string
+        final_media_path:
+          type: string
+        language:
+          type: string
+        width:
+          type: integer
+        height:
+          type: integer
+        duration_seconds:
+          type: number
+        video_codec:
+          type: string
+        audio_codec:
+          type: string
+        size_bytes:
+          type: integer
+        downloaded_at:
+          type: string
+          format: date-time
     ItemDetailResponse:
       type: object
       properties:
         item:
           $ref: "#/components/schemas/ItemRecord"
         downloaded_trailer:
-          type: object
+          $ref: "#/components/schemas/DownloadedTrailerRecord"
           nullable: true
+        downloaded_trailers:
+          type: array
+          items:
+            $ref: "#/components/schemas/DownloadedTrailerRecord"
         active_job:
           $ref: "#/components/schemas/JobRecord"
           nullable: true
+        active_jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/JobRecord"
     Candidate:
       type: object
       properties:
         url:
           type: string
         video_id:
+          type: string
+        provider:
+          type: string
+        trailer_key:
           type: string
         title:
           type: string
@@ -570,6 +650,9 @@ components:
           type: string
         item_name:
           type: string
+        trailer_download_mode:
+          type: string
+          enum: [all, best]
         series_name:
           type: string
         season_number:
@@ -603,6 +686,13 @@ components:
           type: string
         youtube_video_id:
           type: string
+        trailer_key:
+          type: string
+        trailer_name:
+          type: string
+        download_mode:
+          type: string
+          enum: [all, best]
         state:
           type: string
         priority:

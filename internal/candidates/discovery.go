@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/language"
 )
@@ -32,10 +33,11 @@ type DiscovererOptions struct {
 	DefaultStrict    bool
 }
 
-// DiscoverOptions overrides per-request language discovery settings.
+// DiscoverOptions overrides per-request language and download mode discovery settings.
 type DiscoverOptions struct {
-	Languages      []string
-	StrictLanguage *bool
+	Languages           []string
+	StrictLanguage      *bool
+	TrailerDownloadMode string
 }
 
 // DiscoveryResult bundles ranked candidates and the resolved language parameters used.
@@ -149,13 +151,22 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 	var list []Candidate
 
 	addOrMerge := func(c Candidate) {
-		key := c.VideoID
+		key := c.TrailerKey
+		if key == "" {
+			key = c.VideoID
+		}
 		if key == "" {
 			key = c.URL
 		}
 		if idx, exists := byKey[key]; exists {
 			existing := &list[idx]
 			existing.Sources = mergeUnique(existing.Sources, c.Sources...)
+			if existing.Provider == "" {
+				existing.Provider = c.Provider
+			}
+			if existing.TrailerKey == "" {
+				existing.TrailerKey = c.TrailerKey
+			}
 			if existing.RemoteName == "" {
 				existing.RemoteName = c.RemoteName
 			}
@@ -178,13 +189,15 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 	}
 
 	for _, rt := range item.RemoteTrailers {
-		normURL, vid, err := NormalizeCandidateInput(rt.Url)
+		id, err := IdentifyTrailer(rt.Url)
 		if err != nil {
 			continue
 		}
 		addOrMerge(Candidate{
-			URL:        normURL,
-			VideoID:    vid,
+			URL:        id.NormalizedURL,
+			VideoID:    id.YouTubeID,
+			Provider:   id.Provider,
+			TrailerKey: id.CanonicalKey,
 			Sources:    []string{"jellyfin"},
 			RemoteName: strings.TrimSpace(rt.Name),
 		})
@@ -218,13 +231,15 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 			}
 		} else {
 			for _, v := range videos {
-				normURL, vid, normErr := NormalizeCandidateInput(v.Key)
+				id, normErr := IdentifyTrailer(v.Key)
 				if normErr != nil {
 					continue
 				}
 				addOrMerge(Candidate{
-					URL:          normURL,
-					VideoID:      vid,
+					URL:          id.NormalizedURL,
+					VideoID:      id.YouTubeID,
+					Provider:     id.Provider,
+					TrailerKey:   id.CanonicalKey,
 					Sources:      []string{"tmdb"},
 					RemoteName:   strings.TrimSpace(v.Name),
 					TMDBType:     strings.TrimSpace(v.Type),
@@ -238,14 +253,20 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 
 	prioritizeForProbe(list, resolvedLangs)
 
+	allMode := strings.EqualFold(strings.TrimSpace(opts.TrailerDownloadMode), config.TrailerDownloadModeAll) && hadJellyfin
 	limit := len(list)
 	if limit > maxCandidatesToProbe {
 		limit = maxCandidatesToProbe
 	}
 
-	for i := 0; i < limit; i++ {
+	for i := 0; i < len(list); i++ {
+		shouldProbe := i < limit || (allMode && hasSource(list[i].Sources, "jellyfin"))
+		if !shouldProbe {
+			list[i].ProbeError = "skipped probe beyond candidate cap"
+			continue
+		}
 		if d.prober == nil {
-			break
+			continue
 		}
 		meta, err := d.prober.Probe(ctx, list[i].URL)
 		if err != nil {
@@ -271,12 +292,6 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		list[i].MaxHeight = meta.MaxHeight
 	}
 
-	if len(list) > limit {
-		for i := limit; i < len(list); i++ {
-			list[i].ProbeError = "skipped probe beyond candidate cap"
-		}
-	}
-
 	mctx := MediaContext{
 		ID:                 item.Id,
 		Name:               item.Name,
@@ -289,8 +304,14 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 		StrictLanguage:     strict,
 		UnresolvedOriginal: unresolvedOriginal,
 	}
+	ranked := RankCandidates(mctx, list)
+	if allMode {
+		for i := range ranked {
+			ranked[i].Selected = !ranked[i].Rejected && hasSource(ranked[i].Sources, "jellyfin")
+		}
+	}
 	return DiscoveryResult{
-		Candidates:        RankCandidates(mctx, list),
+		Candidates:        ranked,
 		OriginalLanguage:  originalLang,
 		ResolvedLanguages: resolvedLangs,
 		StrictLanguage:    strict,

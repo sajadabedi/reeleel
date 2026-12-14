@@ -67,22 +67,23 @@ func TestFullWorkflowIntegration(t *testing.T) {
 	defer mockJF.Close()
 
 	cfg := config.Config{
-		JellyfinURL:      mockJF.Server.URL,
-		JellyfinAPIKey:   apiKey,
-		MediaPath:        mediaRoot,
-		ConfigPath:       configDir,
-		ListenAddr:       "127.0.0.1:0",
-		ServiceAPIToken:  svcToken,
-		AutoDownloadMode: "off",
-		Concurrency:      1,
-		MaxHeight:        1080,
-		DownloadDelay:    0,
-		TrailerDirName:   "trailers",
-		TrailerFilename:  "Official Trailer.mp4",
-		CommandTimeout:   time.Minute,
-		ProbeTimeout:     15 * time.Second,
-		TZ:               "UTC",
-		Version:          "v0.1.0-test",
+		JellyfinURL:         mockJF.Server.URL,
+		JellyfinAPIKey:      apiKey,
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     svcToken,
+		AutoDownloadMode:    "off",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		DownloadDelay:       0,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeBest,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        15 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.1.0-test",
 	}
 
 	ctx := context.Background()
@@ -324,24 +325,25 @@ func TestSeasonTrailersWorkflowIntegration(t *testing.T) {
 	defer mockJF.Close()
 
 	cfg := config.Config{
-		JellyfinURL:      mockJF.Server.URL,
-		JellyfinAPIKey:   apiKey,
-		TMDBAPIKey:       tmdbKey,
-		MediaPath:        mediaRoot,
-		ConfigPath:       configDir,
-		ListenAddr:       "127.0.0.1:0",
-		ServiceAPIToken:  svcToken,
-		AutoDownloadMode: "off",
-		Concurrency:      1,
-		MaxHeight:        1080,
-		DownloadDelay:    0,
-		TrailerDirName:   "trailers",
-		TrailerFilename:  "Official Trailer.mp4",
-		SeasonTrailers:   true,
-		CommandTimeout:   time.Minute,
-		ProbeTimeout:     15 * time.Second,
-		TZ:               "UTC",
-		Version:          "v0.3.0-test",
+		JellyfinURL:         mockJF.Server.URL,
+		JellyfinAPIKey:      apiKey,
+		TMDBAPIKey:          tmdbKey,
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     svcToken,
+		AutoDownloadMode:    "off",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		DownloadDelay:       0,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeBest,
+		SeasonTrailers:      true,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        15 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.3.0-test",
 	}
 
 	ctx := context.Background()
@@ -514,5 +516,227 @@ func TestSeasonTrailersWorkflowIntegration(t *testing.T) {
 	_ = dlResp.Body.Close()
 	if dlResp.StatusCode != http.StatusAccepted || dlParsed.Job.ItemType != "Season" || dlParsed.Job.ItemName != "Severance - Season 2" {
 		t.Fatalf("unexpected manual force download on season-2: code=%d job=%+v", dlResp.StatusCode, dlParsed.Job)
+	}
+}
+
+func TestMultiTrailerAllModeIntegration(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	for _, d := range []string{movieDir, seriesDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(movieDir, "Dune (2021).mkv"), []byte("movie"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing manual trailer that must be preserved.
+	manualTrailer := filepath.Join(movieDir, "Dune (2021)-trailer.mp4")
+	if err := os.WriteFile(manualTrailer, []byte("manual-trailer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const apiKey = "multi-jf-key"
+	const svcToken = "multi-svc-token"
+
+	mockJF := testutil.NewMockJellyfin(apiKey, []jellyfin.MediaItem{
+		{
+			Id:             "movie-1",
+			Name:           "Dune",
+			Type:           "Movie",
+			ProductionYear: 2021,
+			Path:           filepath.Join(movieDir, "Dune (2021).mkv"),
+			RemoteTrailers: []jellyfin.RemoteTrailer{
+				{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"},
+				{Name: "Official Trailer Mirror", Url: "https://youtu.be/8g18jFHCLXk?si=dup"},
+				{Name: "Broken Trailer", Url: "https://www.youtube.com/watch?v=BROKEN00001"},
+				{Name: "Main Trailer", Url: "https://vimeo.com/1084537"},
+			},
+		},
+		{
+			Id:             "series-1",
+			Name:           "Severance",
+			Type:           "Series",
+			ProductionYear: 2022,
+			Path:           seriesDir,
+			RemoteTrailers: []jellyfin.RemoteTrailer{
+				{Name: "Series Trailer", Url: "https://www.youtube.com/watch?v=xEQP4VVuyrY"},
+				{Name: "Featurette Clip", Url: "https://www.youtube.com/watch?v=SECOND00002"},
+			},
+		},
+	})
+	defer mockJF.Close()
+
+	cfg := config.Config{
+		JellyfinURL:         mockJF.Server.URL,
+		JellyfinAPIKey:      apiKey,
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          "127.0.0.1:0",
+		ServiceAPIToken:     svcToken,
+		AutoDownloadMode:    "off",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		DownloadDelay:       0,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        15 * time.Second,
+		TZ:                  "UTC",
+		Version:             "v0.6.0-test",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jfClient := jellyfin.NewClient(jellyfin.Options{
+		BaseURL:  cfg.JellyfinURL,
+		APIKey:   cfg.JellyfinAPIKey,
+		Redactor: cfg.NewRedactor(),
+	})
+
+	runner := &testutil.FakeMediaRunner{
+		FailDownload: map[string]string{
+			"https://www.youtube.com/watch?v=BROKEN00001": "ERROR: Video unavailable",
+		},
+	}
+
+	red := cfg.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(runner, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jfClient,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  15 * time.Millisecond,
+		RetryPolicy: &jobs.RetryPolicy{
+			TransientBaseDelay:   10 * time.Millisecond,
+			TransientMaxAttempts: 2,
+			RateLimitBaseDelay:   10 * time.Millisecond,
+			RateLimitMaxAttempts: 2,
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	sc := scanner.New(cfg, db, jfClient, mgr, red, nil)
+	apiSrv := httpapi.NewServer(httpapi.ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jfClient,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = apiSrv.Shutdown(context.Background()) }()
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	// 1. Trigger scan --all: queues 3 distinct movie URLs (mirror deduplicated) + 2 series URLs = 5 jobs.
+	scanReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/scan", bytes.NewBufferString(`{"mode":"all"}`))
+	scanReq.Header.Set("Authorization", "Bearer "+svcToken)
+	resp, err := http.DefaultClient.Do(scanReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanSum scanner.ScanSummary
+	if err := json.NewDecoder(resp.Body).Decode(&scanSum); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if scanSum.QueuedCount != 5 || scanSum.MissingTrailersCount != 5 || scanSum.TrailerDownloadMode != "all" {
+		t.Fatalf("expected 5 queued distinct trailers in all mode, got %+v", scanSum)
+	}
+
+	// 2. Wait for 4 completed + 1 failed (Broken Trailer does not block remaining trailers).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		counts, _ := db.GetJobCounts(ctx)
+		if counts[database.JobStateCompleted] == 4 && counts[database.JobStateFailed] == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	counts, _ := db.GetJobCounts(ctx)
+	if counts[database.JobStateCompleted] != 4 || counts[database.JobStateFailed] != 1 {
+		t.Fatalf("expected 4 completed + 1 failed jobs, got %+v", counts)
+	}
+
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	resolvedSeriesDir, _ := filepath.EvalSymlinks(seriesDir)
+	for _, wantFile := range []string{
+		manualTrailer,
+		filepath.Join(resolvedMovieDir, "trailers", "Official Trailer [youtube-8g18jFHCLXk].mp4"),
+		filepath.Join(resolvedMovieDir, "trailers", "Main Trailer [vimeo-1084537].mp4"),
+		filepath.Join(resolvedSeriesDir, "trailers", "Series Trailer [youtube-xEQP4VVuyrY].mp4"),
+		filepath.Join(resolvedSeriesDir, "trailers", "Featurette Clip [youtube-SECOND00002].mp4"),
+	} {
+		if _, statErr := os.Stat(wantFile); statErr != nil {
+			t.Fatalf("expected trailer file %q: %v", wantFile, statErr)
+		}
+	}
+
+	// Check GET /api/v1/items/movie-1 reports 2 downloaded trailers and 3 local files.
+	itemReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/items/movie-1", nil)
+	itemReq.Header.Set("Authorization", "Bearer "+svcToken)
+	itemResp, err := http.DefaultClient.Do(itemReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var itemDetail struct {
+		Item               database.ItemRecord                `json:"item"`
+		DownloadedTrailers []database.DownloadedTrailerRecord `json:"downloaded_trailers"`
+	}
+	if err := json.NewDecoder(itemResp.Body).Decode(&itemDetail); err != nil {
+		t.Fatal(err)
+	}
+	_ = itemResp.Body.Close()
+	if len(itemDetail.DownloadedTrailers) != 2 || len(itemDetail.Item.LocalTrailers) != 3 {
+		t.Fatalf("unexpected movie-1 detail after download: %+v", itemDetail)
+	}
+
+	if refreshed := mockJF.RefreshedIDs(); len(refreshed) != 4 {
+		t.Fatalf("expected 4 Jellyfin refresh calls (one per placed trailer), got %v", refreshed)
+	}
+
+	// 3. Delete one downloaded trailer from disk, rescan: only the deleted trailer (plus the still-missing broken one) queues.
+	deletedPath := filepath.Join(resolvedSeriesDir, "trailers", "Featurette Clip [youtube-SECOND00002].mp4")
+	if err := os.Remove(deletedPath); err != nil {
+		t.Fatal(err)
+	}
+	rescanSum, err := sc.RunScan(ctx, scanner.ScanOptions{QueueMissing: true, Source: "verify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rescanSum.MissingCount != 2 || rescanSum.QueuedCount != 2 {
+		t.Fatalf("expected deleted series trailer + broken movie trailer queued on rescan, got %+v", rescanSum)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		counts, _ = db.GetJobCounts(ctx)
+		if counts[database.JobStateCompleted] == 5 && counts[database.JobStateFailed] == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(deletedPath); statErr != nil {
+		t.Fatalf("expected deleted trailer %q restored after rescan: %v", deletedPath, statErr)
 	}
 }

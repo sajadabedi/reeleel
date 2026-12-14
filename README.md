@@ -31,9 +31,10 @@ Reeleel scans your Jellyfin or Emby library, downloads official trailers for new
 
 - **Lightweight:** Single Go service with embedded SQLite and near-zero idle usage.
 - **No transcoding:** Stream-copies trailers straight to `.mp4` on a schedule (or via Jellyfin webhook).
-- **Safe by default:** Baselines your library first, skips existing trailers, and never touches your media.
+- **Safe by default:** Baselines your library first, preserves existing local trailers, and never touches your media.
+- **All remote trailers or best pick:** Downloads every distinct remote trailer URL listed by your media server (`TRAILER_DOWNLOAD_MODE=all`, default) with unique filenames, or picks the single best trailer (`best`).
 - **Language-aware:** Picks preferred trailer languages and YouTube audio tracks via `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md)).
-- **Native layout:** Saves to `trailers/Official Trailer.mp4` beside your media and refreshes titles automatically.
+- **Native layout:** Saves trailers inside `trailers/` beside your media (e.g. `Official Trailer [youtube-...].mp4`) and refreshes titles automatically.
 
 ---
 
@@ -107,7 +108,7 @@ Running on Unraid? See the [Unraid notes](docs/REFERENCE.md#unraid) and ready-to
 
 1. **Builds a safe baseline:** The first scan records your current library without queueing hundreds of old titles.
 2. **Watches automatically:** Scans shortly after startup and every 30 minutes. Jellyfin can also trigger scans via webhook.
-3. **Downloads & validates:** Fetches one 1080p trailer at a time, validates streams with `ffprobe`, and skips anything that already has a local trailer.
+3. **Downloads & validates:** Fetches one 1080p trailer at a time, validates streams with `ffprobe`, deduplicates by provider/video ID, and adds missing trailers without overwriting existing ones.
 4. **Refreshes the title:** Moves the finished file into place atomically and asks the media server to refresh the title.
 
 ### Auto-download modes
@@ -125,22 +126,24 @@ You can also trigger one-off scans against the running container:
 ```bash
 docker exec reeleel reeleel scan --all
 docker exec reeleel reeleel scan --all --limit 10
+docker exec reeleel reeleel scan --all --trailer-mode best
 docker exec reeleel reeleel scan --new
 docker exec reeleel reeleel scan --inventory
 ```
 
 ### Where trailers are saved
 
-Trailers are placed next to each item's files in a `trailers/` folder, which Jellyfin and Emby recognize natively:
+Trailers are placed next to each item's files in a `trailers/` folder, which Jellyfin and Emby recognize natively. By default (`TRAILER_DOWNLOAD_MODE=all`), Reeleel downloads all distinct remote trailer URLs listed for each item using unique filenames while preserving any existing local trailers:
 
 ```text
 Your Content Folder/
   ...your files
   trailers/
-    Official Trailer.mp4
+    Official Trailer [youtube-8g18jFHCLXk].mp4
+    Teaser Trailer [vimeo-1084537].mp4
 ```
 
-To also download trailers per TV season (`Season 01/trailers/Official Trailer.mp4`), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
+Set `TRAILER_DOWNLOAD_MODE=best` to download only a single highest-scoring `Official Trailer.mp4` per item ([reference](docs/REFERENCE.md#multiple-remote-trailers-trailer_download_mode)). To also download trailers per TV season (`Season 01/trailers/...`), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
 
 ---
 

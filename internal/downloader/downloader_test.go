@@ -148,6 +148,135 @@ func TestDownloadAndValidateLifecycle(t *testing.T) {
 	}
 }
 
+func TestDownloadAndValidateAllowMultiplePreservesAndDeduplicates(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Sintel (2010)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing manual trailer beside media.
+	manualPath := filepath.Join(movieDir, "Sintel (2010)-trailer.mp4")
+	if err := os.WriteFile(manualPath, []byte("manual-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	validRunner := fakeRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				var outTpl string
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						outTpl = args[i+1]
+					}
+				}
+				staged := strings.ReplaceAll(outTpl, "%(ext)s", "mp4")
+				if err := os.WriteFile(staged, []byte("new-mp4-bytes"), 0o644); err != nil {
+					return nil, nil, err
+				}
+				return []byte(staged + "\n"), nil, nil
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"52.4","size":"13"},"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unknown tool")
+		},
+	}
+
+	dl := NewDownloader(validRunner, "yt-dlp", "ffprobe", config.NewRedactor())
+
+	// 1. Downloading first remote trailer in AllowMultiple mode succeeds alongside manual trailer.
+	res1, err := dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-m1",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer [youtube-8g18jFHCLXk].mp4",
+		AllowMultiple:   true,
+		TrailerToken:    "youtube-8g18jFHCLXk",
+		MaxHeight:       1080,
+	})
+	if err != nil {
+		t.Fatalf("first multi-trailer download failed: %v", err)
+	}
+
+	// 2. Downloading second distinct trailer succeeds alongside manual + first remote trailer.
+	res2, err := dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-m2",
+		CandidateURL:    "https://vimeo.com/1084537",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Teaser [vimeo-1084537].mp4",
+		AllowMultiple:   true,
+		TrailerToken:    "vimeo-1084537",
+		MaxHeight:       1080,
+	})
+	if err != nil {
+		t.Fatalf("second multi-trailer download failed: %v", err)
+	}
+	if res1.FinalPath == res2.FinalPath {
+		t.Fatalf("expected distinct output paths, got %q", res1.FinalPath)
+	}
+	if b, err := os.ReadFile(manualPath); err != nil || string(b) != "manual-bytes" {
+		t.Fatalf("expected pre-existing manual trailer preserved, got err=%v content=%q", err, string(b))
+	}
+
+	// 3. Re-attempting same token even under a different filename without force=true is rejected.
+	_, err = dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-dup",
+		CandidateURL:    "https://youtu.be/8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Renamed Trailer [youtube-8g18jFHCLXk].mp4",
+		AllowMultiple:   true,
+		TrailerToken:    "youtube-8g18jFHCLXk",
+		MaxHeight:       1080,
+	})
+	if !errors.Is(err, ErrLocalTrailerExists) {
+		t.Fatalf("expected ErrLocalTrailerExists for duplicate token, got %v", err)
+	}
+
+	// 4. Re-attempting exact existing filename without token and force=false is rejected.
+	_, err = dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-collision",
+		CandidateURL:    "https://example.com/other.mp4",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Teaser [vimeo-1084537].mp4",
+		AllowMultiple:   true,
+		MaxHeight:       1080,
+	})
+	if !errors.Is(err, ErrLocalTrailerExists) {
+		t.Fatalf("expected ErrLocalTrailerExists on path collision, got %v", err)
+	}
+
+	// 5. Force=true replaces only the targeted file while keeping the other trailers intact.
+	_, err = dl.DownloadAndValidate(context.Background(), DownloadRequest{
+		JobID:           "job-force",
+		CandidateURL:    "https://www.youtube.com/watch?v=8g18jFHCLXk",
+		MediaRoot:       mediaRoot,
+		MediaDir:        movieDir,
+		TrailerDirName:  "trailers",
+		TrailerFilename: "Official Trailer [youtube-8g18jFHCLXk].mp4",
+		AllowMultiple:   true,
+		TrailerToken:    "youtube-8g18jFHCLXk",
+		Force:           true,
+		MaxHeight:       1080,
+	})
+	if err != nil {
+		t.Fatalf("forced single-file replacement failed: %v", err)
+	}
+	for _, kept := range []string{manualPath, res2.FinalPath} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected sibling trailer %q preserved after forced replacement: %v", kept, err)
+		}
+	}
+}
+
 func TestDownloadAndValidateCleansTempOnInvalidFFprobe(t *testing.T) {
 	tmp := t.TempDir()
 	mediaRoot := filepath.Join(tmp, "data")

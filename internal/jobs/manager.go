@@ -44,6 +44,9 @@ type EnqueueRequest struct {
 	Priority        int
 	CandidateURL    string
 	VideoID         string
+	TrailerKey      string
+	TrailerName     string
+	DownloadMode    string
 	Force           bool
 	MaxHeight       int
 	Languages       []string
@@ -205,22 +208,44 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 
 	candidateURL := strings.TrimSpace(req.CandidateURL)
 	videoID := strings.TrimSpace(req.VideoID)
+	trailerKey := strings.TrimSpace(req.TrailerKey)
 	if candidateURL != "" {
-		normURL, vid, err := candidates.NormalizeCandidateInput(candidateURL)
+		id, err := candidates.IdentifyTrailer(candidateURL)
 		if err != nil {
 			return database.JobRecord{}, err
 		}
-		candidateURL = normURL
+		candidateURL = id.NormalizedURL
 		if videoID == "" {
-			videoID = vid
+			videoID = id.YouTubeID
+		}
+		if trailerKey == "" {
+			trailerKey = id.CanonicalKey
 		}
 	} else if videoID != "" {
-		normURL, vid, err := candidates.NormalizeCandidateInput(videoID)
+		id, err := candidates.IdentifyTrailer(videoID)
 		if err != nil {
 			return database.JobRecord{}, err
 		}
-		candidateURL = normURL
-		videoID = vid
+		candidateURL = id.NormalizedURL
+		videoID = id.YouTubeID
+		if trailerKey == "" {
+			trailerKey = id.CanonicalKey
+		}
+	}
+
+	downloadMode := strings.ToLower(strings.TrimSpace(req.DownloadMode))
+	if downloadMode == "" {
+		downloadMode = m.cfg.EffectiveTrailerDownloadMode()
+	}
+	if downloadMode != config.TrailerDownloadModeAll && downloadMode != config.TrailerDownloadModeBest {
+		return database.JobRecord{}, fmt.Errorf("trailer_download_mode must be one of all, best; got %q", downloadMode)
+	}
+	if downloadMode == config.TrailerDownloadModeBest {
+		if active, activeErr := m.db.GetActiveJobForItem(ctx, req.ItemID); activeErr == nil && active != nil {
+			return database.JobRecord{}, database.ErrActiveJobExists
+		} else if activeErr != nil && !errors.Is(activeErr, database.ErrNotFound) {
+			return database.JobRecord{}, activeErr
+		}
 	}
 
 	maxHeight := req.MaxHeight
@@ -263,6 +288,9 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 		ItemDateCreated: itemDateCreated,
 		CandidateURL:    candidateURL,
 		YouTubeVideoID:  videoID,
+		TrailerKey:      trailerKey,
+		TrailerName:     strings.TrimSpace(req.TrailerName),
+		DownloadMode:    downloadMode,
 		State:           database.JobStateQueued,
 		Force:           req.Force,
 		MaxHeight:       maxHeight,
@@ -375,16 +403,41 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		return
 	}
 
-	// Re-check local trailers so we never overwrite manually supplied trailers unless force=true.
+	downloadMode := strings.ToLower(strings.TrimSpace(job.DownloadMode))
+	if downloadMode == "" {
+		downloadMode = m.cfg.EffectiveTrailerDownloadMode()
+	}
+	allowMultiple := downloadMode == config.TrailerDownloadModeAll
+
+	// Re-check local trailers and reconcile DB provenance with disk state.
 	existing, detectErr := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName)
-	if detectErr == nil && len(existing) > 0 && !job.Force {
-		_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, existing)
-		if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, "", "", existing[0]); err != nil {
-			log.Warn("failed marking job completed for existing trailer", "err", m.redactor.Error(err))
-		} else {
-			log.Info("skipped download because local trailer already exists", "path", existing[0])
+	var localIdx LocalTrailerIndex
+	if detectErr == nil {
+		if reconciled, rErr := ReconcileDownloadedTrailers(jobCtx, m.db, itemRec.JellyfinID, existing); rErr == nil {
+			localIdx = reconciled
 		}
-		return
+	}
+	if detectErr == nil && len(existing) > 0 && !job.Force {
+		if !allowMultiple || job.CandidateURL == "" {
+			_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, existing)
+			if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, "", "", existing[0]); err != nil {
+				log.Warn("failed marking job completed for existing trailer", "err", m.redactor.Error(err))
+			} else {
+				log.Info("skipped download because local trailer already exists", "path", existing[0])
+			}
+			return
+		}
+		if explicitID, idErr := candidates.IdentifyTrailer(job.CandidateURL); idErr == nil {
+			if matchedPath, found := localIdx.Find(explicitID); found {
+				_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, existing)
+				if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, explicitID.NormalizedURL, explicitID.YouTubeID, matchedPath); err != nil {
+					log.Warn("failed marking job completed for existing trailer", "err", m.redactor.Error(err))
+				} else {
+					log.Info("skipped download because matching local trailer already exists", "path", matchedPath, "trailer_key", explicitID.CanonicalKey)
+				}
+				return
+			}
+		}
 	}
 
 	jobLangs := job.Languages
@@ -396,6 +449,7 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	candidateURL := job.CandidateURL
 	videoID := job.YouTubeVideoID
+	selectedTitle := job.TrailerName
 	var audioLangs []string
 	var strictAudio bool
 	var downloadedLang string
@@ -405,8 +459,9 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 			return
 		}
 		discRes, discErr := m.discoverer.DiscoverWithOptions(jobCtx, jfItem, candidates.DiscoverOptions{
-			Languages:      jobLangs,
-			StrictLanguage: &jobStrict,
+			Languages:           jobLangs,
+			StrictLanguage:      &jobStrict,
+			TrailerDownloadMode: downloadMode,
 		})
 		if discErr != nil {
 			m.handleJobFailure(parentCtx, job, discErr, "")
@@ -424,6 +479,9 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 				videoID = extracted
 			}
 		}
+		if selectedTitle == "" {
+			selectedTitle = cmp.Or(best.Title, best.RemoteName)
+		}
 		audioLangs = append([]string{best.SelectedAudioLanguage, best.MatchedLanguage}, discRes.ResolvedLanguages...)
 		strictAudio = jobStrict && best.MatchedLanguageSource == candidates.LanguageSourceAudioTrack
 		downloadedLang = cmp.Or(best.MatchedLanguage, best.Language, best.TMDBLanguage)
@@ -436,7 +494,19 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		}
 	}
 
-	if candidates.IsYouTubeURL(candidateURL) {
+	trailerID, idErr := candidates.IdentifyTrailer(candidateURL)
+	if idErr != nil {
+		m.handleJobFailure(parentCtx, job, idErr, "")
+		return
+	}
+	candidateURL = trailerID.NormalizedURL
+	if videoID == "" {
+		videoID = trailerID.YouTubeID
+	}
+	targetFilename := library.BuildTrailerFilename(m.cfg.TrailerFilename, selectedTitle, trailerID.FileToken, allowMultiple)
+
+	isYT := candidates.IsYouTubeURL(candidateURL)
+	if isYT {
 		if err := m.waitYouTubePacing(jobCtx); err != nil {
 			m.handleJobFailure(parentCtx, job, err, "")
 			return
@@ -454,7 +524,9 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		MediaRoot:           m.cfg.MediaPath,
 		MediaDir:            mediaDir,
 		TrailerDirName:      m.cfg.TrailerDirName,
-		TrailerFilename:     m.cfg.TrailerFilename,
+		TrailerFilename:     targetFilename,
+		AllowMultiple:       allowMultiple,
+		TrailerToken:        trailerID.FileToken,
 		MaxHeight:           job.MaxHeight,
 		AudioLanguages:      audioLangs,
 		StrictAudioLanguage: strictAudio,
@@ -465,6 +537,11 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 	}
 
 	staged, err := m.downloader.Stage(jobCtx, dlReq)
+	if isYT {
+		m.mu.Lock()
+		m.lastYouTubeDL = m.nowFn()
+		m.mu.Unlock()
+	}
 	if err != nil {
 		m.handleJobFailure(parentCtx, job, err, err.Error())
 		return
@@ -480,9 +557,23 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 	if err != nil {
 		if errors.Is(err, downloader.ErrLocalTrailerExists) {
 			if latest, dErr := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName); dErr == nil && len(latest) > 0 {
+				matchedPath := latest[0]
+				if allowMultiple {
+					if reconciled, rErr := ReconcileDownloadedTrailers(jobCtx, m.db, itemRec.JellyfinID, latest); rErr == nil {
+						if p, ok := reconciled.Find(trailerID); ok {
+							matchedPath = p
+						}
+					}
+					for _, p := range latest {
+						if filepath.Base(p) == targetFilename {
+							matchedPath = p
+							break
+						}
+					}
+				}
 				_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, latest)
-				_ = m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, candidateURL, videoID, latest[0])
-				log.Info("local trailer appeared during job; preserved existing file", "path", latest[0])
+				_ = m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, candidateURL, videoID, matchedPath)
+				log.Info("local trailer appeared during job; preserved existing file", "path", matchedPath)
 				return
 			}
 		}
@@ -490,9 +581,8 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		return
 	}
 
-	if candidates.IsYouTubeURL(candidateURL) {
+	if isYT {
 		m.mu.Lock()
-		m.lastYouTubeDL = m.nowFn()
 		m.rateLimitStreak = 0
 		m.cooldownUntil = time.Time{}
 		m.mu.Unlock()
@@ -510,8 +600,12 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	_ = m.db.UpsertDownloadedTrailer(jobCtx, database.DownloadedTrailerRecord{
 		JellyfinItemID:  itemRec.JellyfinID,
+		TrailerKey:      trailerID.CanonicalKey,
+		Provider:        trailerID.Provider,
+		VideoID:         trailerID.VideoID,
 		YouTubeVideoID:  videoID,
 		CandidateURL:    candidateURL,
+		TrailerName:     selectedTitle,
 		FinalMediaPath:  res.FinalPath,
 		Language:        cmp.Or(downloadedLang, res.AudioLanguage),
 		Width:           res.Width,

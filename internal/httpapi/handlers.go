@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/sajadabedi/reeleel/api"
 	"github.com/sajadabedi/reeleel/internal/candidates"
+	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
@@ -135,17 +137,24 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type scanRequest struct {
-	DryRun       bool     `json:"dry_run"`
-	QueueMissing *bool    `json:"queue_missing"`
-	Mode         string   `json:"mode"`
-	ItemIDs      []string `json:"item_ids"`
-	Limit        int      `json:"limit"`
+	DryRun              bool     `json:"dry_run"`
+	QueueMissing        *bool    `json:"queue_missing"`
+	Mode                string   `json:"mode"`
+	TrailerDownloadMode string   `json:"trailer_download_mode"`
+	ItemIDs             []string `json:"item_ids"`
+	Limit               int      `json:"limit"`
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	var req scanRequest
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	trailerMode := strings.ToLower(strings.TrimSpace(req.TrailerDownloadMode))
+	if trailerMode != "" && trailerMode != config.TrailerDownloadModeAll && trailerMode != config.TrailerDownloadModeBest {
+		writeError(w, r, http.StatusBadRequest, "invalid_trailer_mode", "trailer_download_mode must be one of all, best")
 		return
 	}
 
@@ -177,12 +186,13 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	summary, err := s.scanner.RunScan(r.Context(), scanner.ScanOptions{
-		DryRun:       req.DryRun,
-		QueueMissing: queueMissing,
-		OnlyNew:      onlyNew,
-		ItemIDs:      req.ItemIDs,
-		Limit:        req.Limit,
-		Source:       "api",
+		DryRun:              req.DryRun,
+		QueueMissing:        queueMissing,
+		OnlyNew:             onlyNew,
+		TrailerDownloadMode: trailerMode,
+		ItemIDs:             req.ItemIDs,
+		Limit:               req.Limit,
+		Source:              "api",
 	})
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "scan_failed", s.redactor.Error(err))
@@ -252,15 +262,25 @@ func (s *Server) handleGetItem(w http.ResponseWriter, r *http.Request) {
 	if rec, dlErr := s.db.GetDownloadedTrailer(r.Context(), itemID); dlErr == nil {
 		downloaded = rec
 	}
+	downloadedList, _ := s.db.ListDownloadedTrailers(r.Context(), itemID)
+	if downloadedList == nil {
+		downloadedList = []database.DownloadedTrailerRecord{}
+	}
 	var activeJob *database.JobRecord
 	if j, jErr := s.db.GetActiveJobForItem(r.Context(), itemID); jErr == nil {
 		activeJob = j
 	}
+	activeJobs, _ := s.db.GetActiveJobsForItem(r.Context(), itemID)
+	if activeJobs == nil {
+		activeJobs = []database.JobRecord{}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"item":               item,
-		"downloaded_trailer": downloaded,
-		"active_job":         activeJob,
+		"item":                item,
+		"downloaded_trailer":  downloaded,
+		"downloaded_trailers": downloadedList,
+		"active_job":          activeJob,
+		"active_jobs":         activeJobs,
 	})
 }
 
@@ -286,6 +306,13 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 		}
 		strictPtr = &b
 	}
+	trailerMode := strings.ToLower(strings.TrimSpace(q.Get("trailer_download_mode")))
+	if trailerMode == "" {
+		trailerMode = s.cfg.EffectiveTrailerDownloadMode()
+	} else if trailerMode != config.TrailerDownloadModeAll && trailerMode != config.TrailerDownloadModeBest {
+		writeError(w, r, http.StatusBadRequest, "invalid_query", "trailer_download_mode must be all or best")
+		return
+	}
 
 	jfItem, err := s.loadJellyfinItem(r.Context(), itemID)
 	if err != nil {
@@ -298,8 +325,9 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.discoverer.DiscoverWithOptions(r.Context(), *jfItem, candidates.DiscoverOptions{
-		Languages:      langs,
-		StrictLanguage: strictPtr,
+		Languages:           langs,
+		StrictLanguage:      strictPtr,
+		TrailerDownloadMode: trailerMode,
 	})
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "candidate_discovery_failed", s.redactor.Error(err))
@@ -311,12 +339,13 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 
 	payload := map[string]any{
-		"item_id":            jfItem.Id,
-		"item_name":          jfItem.DisplayName(),
-		"resolved_languages": res.ResolvedLanguages,
-		"strict_language":    res.StrictLanguage,
-		"candidates":         ranked,
-		"count":              len(ranked),
+		"item_id":               jfItem.Id,
+		"item_name":             jfItem.DisplayName(),
+		"trailer_download_mode": trailerMode,
+		"resolved_languages":    res.ResolvedLanguages,
+		"strict_language":       res.StrictLanguage,
+		"candidates":            ranked,
+		"count":                 len(ranked),
 	}
 	if strings.TrimSpace(jfItem.SeriesName) != "" {
 		payload["series_name"] = jfItem.SeriesName
@@ -331,12 +360,13 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 }
 
 type downloadRequest struct {
-	CandidateURL   string   `json:"candidate_url"`
-	VideoID        string   `json:"video_id"`
-	Force          bool     `json:"force"`
-	MaxHeight      int      `json:"max_height"`
-	Languages      []string `json:"languages,omitempty"`
-	StrictLanguage *bool    `json:"strict_language,omitempty"`
+	CandidateURL        string   `json:"candidate_url"`
+	VideoID             string   `json:"video_id"`
+	Force               bool     `json:"force"`
+	MaxHeight           int      `json:"max_height"`
+	Languages           []string `json:"languages,omitempty"`
+	StrictLanguage      *bool    `json:"strict_language,omitempty"`
+	TrailerDownloadMode string   `json:"trailer_download_mode,omitempty"`
 }
 
 func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
@@ -349,6 +379,20 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 
 	if req.MaxHeight != 0 && req.MaxHeight != 720 && req.MaxHeight != 1080 {
 		writeError(w, r, http.StatusBadRequest, "invalid_max_height", "max_height must be 720 or 1080")
+		return
+	}
+	if len(req.Languages) > 0 {
+		if _, langErr := language.NormalizeConfigList(req.Languages); langErr != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_language", langErr.Error())
+			return
+		}
+	}
+
+	trailerMode := strings.ToLower(strings.TrimSpace(req.TrailerDownloadMode))
+	if trailerMode == "" {
+		trailerMode = s.cfg.EffectiveTrailerDownloadMode()
+	} else if trailerMode != config.TrailerDownloadModeAll && trailerMode != config.TrailerDownloadModeBest {
+		writeError(w, r, http.StatusBadRequest, "invalid_trailer_mode", "trailer_download_mode must be one of all, best")
 		return
 	}
 
@@ -369,67 +413,225 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	localTrailers, _ := library.DetectLocalTrailers(mediaDir, s.cfg.TrailerDirName)
-	if len(localTrailers) > 0 && !req.Force {
-		writeError(w, r, http.StatusConflict, "local_trailer_exists", "a local trailer already exists; pass force=true to replace it")
-		return
+	var localIdx jobs.LocalTrailerIndex
+	if trailerMode == config.TrailerDownloadModeAll {
+		localIdx, _ = jobs.ReconcileDownloadedTrailers(r.Context(), s.db, jfItem.Id, localTrailers)
 	}
 
-	// Ensure item exists in inventory DB so status/detail views stay consistent.
 	dateCreated := jellyfin.NormalizeTimestamp(jfItem.DateCreated)
-	dbRec := database.ItemRecord{
-		JellyfinID:      jfItem.Id,
-		Name:            jfItem.Name,
-		OriginalTitle:   jfItem.OriginalTitle,
-		Type:            jfItem.Type,
-		ProductionYear:  jfItem.ProductionYear,
-		DateCreated:     dateCreated,
-		Path:            jfItem.Path,
-		MediaDir:        mediaDir,
-		SeriesID:        jfItem.SeriesId,
-		SeriesName:      jfItem.SeriesName,
-		SeasonNumber:    jfItem.IndexNumber,
-		ProviderIds:     jfItem.ProviderIds,
-		HasLocalTrailer: len(localTrailers) > 0,
-		LocalTrailers:   localTrailers,
-		LastScannedAt:   time.Now().UTC(),
+	upsertItem := func() {
+		dbRec := database.ItemRecord{
+			JellyfinID:      jfItem.Id,
+			Name:            jfItem.Name,
+			OriginalTitle:   jfItem.OriginalTitle,
+			Type:            jfItem.Type,
+			ProductionYear:  jfItem.ProductionYear,
+			DateCreated:     dateCreated,
+			Path:            jfItem.Path,
+			MediaDir:        mediaDir,
+			SeriesID:        jfItem.SeriesId,
+			SeriesName:      jfItem.SeriesName,
+			SeasonNumber:    jfItem.IndexNumber,
+			ProviderIds:     jfItem.ProviderIds,
+			HasLocalTrailer: len(localTrailers) > 0,
+			LocalTrailers:   localTrailers,
+			LastScannedAt:   time.Now().UTC(),
+		}
+		for _, rt := range jfItem.RemoteTrailers {
+			dbRec.RemoteTrailers = append(dbRec.RemoteTrailers, database.RemoteTrailerRecord{Name: rt.Name, Url: rt.Url})
+		}
+		_ = s.db.UpsertItem(r.Context(), dbRec)
 	}
-	for _, rt := range jfItem.RemoteTrailers {
-		dbRec.RemoteTrailers = append(dbRec.RemoteTrailers, database.RemoteTrailerRecord{Name: rt.Name, Url: rt.Url})
-	}
-	_ = s.db.UpsertItem(r.Context(), dbRec)
 
-	job, err := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
-		ItemID:          jfItem.Id,
-		ItemName:        jfItem.DisplayName(),
-		ItemType:        jfItem.Type,
-		ItemDateCreated: dateCreated,
-		Priority:        jobs.PriorityHigh,
-		CandidateURL:    req.CandidateURL,
-		VideoID:         req.VideoID,
-		Force:           req.Force,
-		MaxHeight:       req.MaxHeight,
-		Languages:       req.Languages,
-		StrictLanguage:  req.StrictLanguage,
-		Source:          "manual",
-	})
-	if err != nil {
-		if errors.Is(err, database.ErrActiveJobExists) {
-			writeError(w, r, http.StatusConflict, "active_job_exists", "an active download job already exists for this item")
+	explicitInput := cmp.Or(strings.TrimSpace(req.CandidateURL), strings.TrimSpace(req.VideoID))
+	if explicitInput != "" {
+		id, idErr := candidates.IdentifyTrailer(explicitInput)
+		if idErr != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", idErr.Error())
 			return
 		}
-		if errors.Is(err, candidates.ErrInvalidCandidateURL) {
-			writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", err.Error())
+		if !req.Force {
+			if trailerMode == config.TrailerDownloadModeBest && len(localTrailers) > 0 {
+				writeError(w, r, http.StatusConflict, "local_trailer_exists", "a local trailer already exists; pass force=true to replace it")
+				return
+			}
+			if trailerMode == config.TrailerDownloadModeAll {
+				if _, exists := localIdx.Find(id); exists {
+					writeError(w, r, http.StatusConflict, "local_trailer_exists", "this trailer already exists locally; pass force=true to replace it")
+					return
+				}
+			}
+		}
+
+		upsertItem()
+		job, enqErr := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
+			ItemID:          jfItem.Id,
+			ItemName:        jfItem.DisplayName(),
+			ItemType:        jfItem.Type,
+			ItemDateCreated: dateCreated,
+			Priority:        jobs.PriorityHigh,
+			CandidateURL:    id.NormalizedURL,
+			VideoID:         id.YouTubeID,
+			TrailerKey:      id.CanonicalKey,
+			DownloadMode:    trailerMode,
+			Force:           req.Force,
+			MaxHeight:       req.MaxHeight,
+			Languages:       req.Languages,
+			StrictLanguage:  req.StrictLanguage,
+			Source:          "manual",
+		})
+		if enqErr != nil {
+			s.writeEnqueueError(w, r, enqErr)
 			return
 		}
-		if errors.Is(err, language.ErrInvalidLanguage) {
-			writeError(w, r, http.StatusBadRequest, "invalid_language", err.Error())
-			return
-		}
-		writeError(w, r, http.StatusInternalServerError, "enqueue_failed", s.redactor.Error(err))
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"job":                   job,
+			"jobs":                  []database.JobRecord{job},
+			"count":                 1,
+			"trailer_download_mode": trailerMode,
+		})
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+	if trailerMode == config.TrailerDownloadModeBest {
+		if len(localTrailers) > 0 && !req.Force {
+			writeError(w, r, http.StatusConflict, "local_trailer_exists", "a local trailer already exists; pass force=true to replace it")
+			return
+		}
+		upsertItem()
+		job, enqErr := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
+			ItemID:          jfItem.Id,
+			ItemName:        jfItem.DisplayName(),
+			ItemType:        jfItem.Type,
+			ItemDateCreated: dateCreated,
+			Priority:        jobs.PriorityHigh,
+			DownloadMode:    config.TrailerDownloadModeBest,
+			Force:           req.Force,
+			MaxHeight:       req.MaxHeight,
+			Languages:       req.Languages,
+			StrictLanguage:  req.StrictLanguage,
+			Source:          "manual",
+		})
+		if enqErr != nil {
+			s.writeEnqueueError(w, r, enqErr)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"job":                   job,
+			"jobs":                  []database.JobRecord{job},
+			"count":                 1,
+			"trailer_download_mode": config.TrailerDownloadModeBest,
+		})
+		return
+	}
+
+	// Automatic all-mode download: queue every distinct missing Jellyfin remote trailer,
+	// or fall back to single TMDb discovery job when RemoteTrailers has no valid entries.
+	remoteCands := candidates.DeduplicateRemoteTrailers(jfItem.RemoteTrailers)
+	if len(remoteCands) == 0 {
+		if len(localTrailers) > 0 && !req.Force {
+			writeError(w, r, http.StatusConflict, "local_trailer_exists", "a local trailer already exists; pass force=true to replace it")
+			return
+		}
+		upsertItem()
+		job, enqErr := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
+			ItemID:          jfItem.Id,
+			ItemName:        jfItem.DisplayName(),
+			ItemType:        jfItem.Type,
+			ItemDateCreated: dateCreated,
+			Priority:        jobs.PriorityHigh,
+			DownloadMode:    config.TrailerDownloadModeAll,
+			Force:           req.Force,
+			MaxHeight:       req.MaxHeight,
+			Languages:       req.Languages,
+			StrictLanguage:  req.StrictLanguage,
+			Source:          "manual",
+		})
+		if enqErr != nil {
+			s.writeEnqueueError(w, r, enqErr)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"job":                   job,
+			"jobs":                  []database.JobRecord{job},
+			"count":                 1,
+			"trailer_download_mode": config.TrailerDownloadModeAll,
+		})
+		return
+	}
+
+	upsertItem()
+	var queued []database.JobRecord
+	skippedExisting := 0
+	skippedActive := 0
+	for _, rc := range remoteCands {
+		if !req.Force {
+			if _, exists := localIdx.Find(rc.Identity); exists {
+				skippedExisting++
+				continue
+			}
+		}
+		job, enqErr := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
+			ItemID:          jfItem.Id,
+			ItemName:        jfItem.DisplayName(),
+			ItemType:        jfItem.Type,
+			ItemDateCreated: dateCreated,
+			Priority:        jobs.PriorityHigh,
+			CandidateURL:    rc.Identity.NormalizedURL,
+			VideoID:         rc.Identity.YouTubeID,
+			TrailerKey:      rc.Identity.CanonicalKey,
+			TrailerName:     rc.Name,
+			DownloadMode:    config.TrailerDownloadModeAll,
+			Force:           req.Force,
+			MaxHeight:       req.MaxHeight,
+			Languages:       req.Languages,
+			StrictLanguage:  req.StrictLanguage,
+			Source:          "manual",
+		})
+		if enqErr != nil {
+			if errors.Is(enqErr, database.ErrActiveJobExists) {
+				skippedActive++
+				continue
+			}
+			s.writeEnqueueError(w, r, enqErr)
+			return
+		}
+		queued = append(queued, job)
+	}
+
+	if len(queued) == 0 {
+		if skippedActive > 0 {
+			writeError(w, r, http.StatusConflict, "active_job_exists", "active download job(s) already exist for this item")
+			return
+		}
+		writeError(w, r, http.StatusConflict, "local_trailer_exists", "all remote trailers already exist locally; pass force=true to replace them")
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"job":                    queued[0],
+		"jobs":                   queued,
+		"count":                  len(queued),
+		"skipped_existing_count": skippedExisting,
+		"skipped_active_count":   skippedActive,
+		"trailer_download_mode":  config.TrailerDownloadModeAll,
+	})
+}
+
+func (s *Server) writeEnqueueError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, database.ErrActiveJobExists) {
+		writeError(w, r, http.StatusConflict, "active_job_exists", "an active download job already exists for this item")
+		return
+	}
+	if errors.Is(err, candidates.ErrInvalidCandidateURL) {
+		writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", err.Error())
+		return
+	}
+	if errors.Is(err, language.ErrInvalidLanguage) {
+		writeError(w, r, http.StatusBadRequest, "invalid_language", err.Error())
+		return
+	}
+	writeError(w, r, http.StatusInternalServerError, "enqueue_failed", s.redactor.Error(err))
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {

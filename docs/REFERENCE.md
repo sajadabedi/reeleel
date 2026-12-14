@@ -81,7 +81,8 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 | `MAX_HEIGHT` | `1080` | Maximum video resolution (`720` or `1080`) |
 | `DOWNLOAD_DELAY` | `2m` | Minimum pause between consecutive YouTube downloads |
 | `TRAILER_DIR_NAME` | `trailers` | Subdirectory name placed next to each item's files |
-| `TRAILER_FILENAME` | `Official Trailer.mp4` | Final trailer filename |
+| `TRAILER_FILENAME` | `Official Trailer.mp4` | Base trailer filename (`best` mode filename, and fallback title label in `all` mode) |
+| `TRAILER_DOWNLOAD_MODE` | `all` | Per-item trailer mode: `all` downloads every distinct remote trailer URL listed by your media server with unique filenames; `best` downloads only the single highest-scoring trailer |
 | `TRAILER_LANGUAGES` | `en` | Ordered comma-separated preferred BCP-47 language tags and/or `original` (e.g., `de,en`, `pt-BR,en`, `original,en`) |
 | `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
 | `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/Official Trailer.mp4`); requires `TMDB_API_KEY` for automatic discovery |
@@ -99,16 +100,34 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 - **Full automatic backfill (`AUTO_DOWNLOAD_MODE=all`)**: Startup and periodic scans queue every missing trailer, newest library additions first (`DateCreated DESC`).
 - **Inventory-only mode (`AUTO_DOWNLOAD_MODE=off`)**: Indexes library items and local trailers in SQLite without queuing downloads automatically.
 - **Priority queue**: Manual downloads and webhook-triggered `ItemAdded` events jump to the front (`priority: 100`), followed by backfill items ordered newest `DateCreated` first.
-- **One-off scan command**: Run `docker exec reeleel reeleel scan --all`, `--new`, or `--inventory`; add `--limit 10` to cap queued jobs.
-- **Batch backfill API**: Call `POST /api/v1/scan` with `{"mode":"all"}` (optionally `"limit": 10`). Legacy `{"queue_missing":true}` still means full backfill. Passing `"dry_run": true` never queues jobs.
+- **One-off scan command**: Run `docker exec reeleel reeleel scan --all`, `--new`, or `--inventory`; add `--limit 10` to cap queued jobs and `--trailer-mode all|best` to override `TRAILER_DOWNLOAD_MODE` for that run.
+- **Batch backfill API**: Call `POST /api/v1/scan` with `{"mode":"all"}` (optionally `"limit": 10`, `"trailer_download_mode": "all"|"best"`). Legacy `{"queue_missing":true}` still means full backfill. Passing `"dry_run": true` never queues jobs.
 - **Manual/on-demand**: Inspect scored candidates at `GET /api/v1/items/{itemId}/candidates` and trigger `POST /api/v1/items/{itemId}/download`. Existing local trailers are preserved unless `"force": true` is explicitly set.
 - **Webhook trigger (optional)**: Configure Jellyfin's Webhook plugin to `POST /api/v1/webhooks/jellyfin` on `ItemAdded` to trigger an immediate single-item scan without waiting for `SCAN_INTERVAL`.
 
 ---
 
+## Multiple Remote Trailers (`TRAILER_DOWNLOAD_MODE`)
+
+By default (`TRAILER_DOWNLOAD_MODE=all`), Reeleel downloads **every distinct remote trailer URL** listed in Jellyfin/Emby `RemoteTrailers` for each movie or series (while keeping `CONCURRENCY=1`, `DOWNLOAD_DELAY`, `ffprobe` validation, and media server item refreshes):
+
+- **Deduplication by provider/video ID**: Duplicate URLs pointing to the same video (for example `youtube.com/watch?v=...` vs `youtu.be/...?si=...`, Vimeo `/video/<id>` vs `/<id>`, Dailymotion `dai.ly/<id>` vs `/video/<id>`, IMDb `/video/vi...`, or canonicalized direct HTTP(S) URLs) are collapsed before queuing and checked against existing local files.
+- **Unique filenames**: In `all` mode, downloads are written as `<Sanitized Trailer Title> [<provider>-<id>].mp4` (for example `Official Trailer [youtube-8g18jFHCLXk].mp4` or `Teaser [vimeo-1084537].mp4`) inside `trailers/`, falling back to the stem of `TRAILER_FILENAME` when no remote trailer title is set.
+- **Preserves existing trailers & supports rescans**: Pre-existing manual trailers (such as `Movie-trailer.mp4` or `Official Trailer.mp4`) and already-downloaded trailers (tracked in SQLite `downloaded_trailers` or recognized on disk by their `[<provider>-<id>]` filename token) are preserved untouched; rescans automatically add only missing or newly added remote trailers without re-downloading existing ones. Deleting a local trailer file repairs database drift on the next scan and re-queues only the missing file.
+- **Failure isolation**: Each distinct trailer URL runs as its own queued job (`(jellyfin_item_id, trailer_key)`), so a dead, geo-blocked, or failed URL never blocks the remaining trailers for the same item.
+- **TMDb fallback**: When `RemoteTrailers` has no valid entries and `TMDB_API_KEY` is configured, Reeleel falls back to selecting the best TMDb candidate (saved with its `[youtube-<id>]` filename token in `all` mode).
+- **Single-trailer `best` mode**: Set `TRAILER_DOWNLOAD_MODE=best` (or pass `"trailer_download_mode": "best"` per scan/API call, or `--trailer-mode best` on `reeleel scan`) to download only the single highest-scoring candidate to `TRAILER_FILENAME` and skip any item that already has a local trailer.
+- **API support**:
+  - `POST /api/v1/scan` accepts `"trailer_download_mode": "all" | "best"` and returns `trailer_download_mode` and `missing_trailers_count`.
+  - `GET /api/v1/items/{itemId}` returns `downloaded_trailers` and `active_jobs` arrays alongside `downloaded_trailer` and `active_job`.
+  - `GET /api/v1/items/{itemId}/candidates?trailer_download_mode=all|best` marks all valid Jellyfin candidates `selected: true` in `all` mode.
+  - `POST /api/v1/items/{itemId}/download` queues all missing distinct remote trailers in `all` mode (returning `jobs`, `count`, `skipped_existing_count`, `skipped_active_count`, plus `job` for compatibility) or a single trailer in `best` mode / when `candidate_url` or `video_id` is specified.
+
+---
+
 ## Language-Specific Trailers
 
-Reeleel chooses one best trailer per item according to `TRAILER_LANGUAGES` (default `en`):
+In `best` mode (and during TMDb fallback when `RemoteTrailers` is empty), Reeleel picks one highest-scoring trailer per item according to `TRAILER_LANGUAGES` (default `en`), and also uses `TRAILER_LANGUAGES` in `all` mode to pick matching YouTube multi-language audio tracks during download:
 
 - **Ordered preferences & fallbacks**: Set `TRAILER_LANGUAGES=de,en` to prefer German trailers and fall back to English (or the best available trailer) when no German match exists. Regional tags such as `pt-BR,en` prioritize `pt-BR` > `pt` > `pt-PT` > `en`.
 - **Original title language (`original`)**: Use `TRAILER_LANGUAGES=original,en` to match each movie or series's own original language, resolved from TMDb `original_language` (when `TMDB_API_KEY` is set) or media server audio stream metadata.

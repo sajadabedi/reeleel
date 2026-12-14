@@ -31,6 +31,8 @@ type DownloadRequest struct {
 	MediaDir            string
 	TrailerDirName      string
 	TrailerFilename     string
+	AllowMultiple       bool
+	TrailerToken        string
 	MaxHeight           int
 	AudioLanguages      []string
 	StrictAudioLanguage bool
@@ -215,9 +217,24 @@ func (d *Downloader) ValidateAndCommit(ctx context.Context, req DownloadRequest,
 	}
 
 	if !req.Force {
-		existing, detectErr := library.DetectLocalTrailers(req.MediaDir, req.TrailerDirName)
-		if detectErr == nil && len(existing) > 0 {
-			return nil, fmt.Errorf("%w: %s", ErrLocalTrailerExists, existing[0])
+		if req.AllowMultiple {
+			if req.TrailerToken != "" {
+				if existing, detectErr := library.DetectLocalTrailers(req.MediaDir, req.TrailerDirName); detectErr == nil {
+					for _, p := range existing {
+						if tok, ok := library.ExtractTrailerFileToken(filepath.Base(p)); ok && tok == req.TrailerToken {
+							return nil, fmt.Errorf("%w: %s", ErrLocalTrailerExists, p)
+						}
+					}
+				}
+			}
+			if _, statErr := os.Lstat(finalPath); statErr == nil {
+				return nil, fmt.Errorf("%w: %s", ErrLocalTrailerExists, finalPath)
+			}
+		} else {
+			existing, detectErr := library.DetectLocalTrailers(req.MediaDir, req.TrailerDirName)
+			if detectErr == nil && len(existing) > 0 {
+				return nil, fmt.Errorf("%w: %s", ErrLocalTrailerExists, existing[0])
+			}
 		}
 	}
 

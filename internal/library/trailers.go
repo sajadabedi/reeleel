@@ -1,11 +1,16 @@
 package library
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 )
+
+var trailerFileTokenRegex = regexp.MustCompile(`\[((?:youtube-[A-Za-z0-9_-]{11})|(?:vimeo-\d+)|(?:dailymotion-[A-Za-z0-9]+)|(?:imdb-vi\d+)|(?:url-[0-9a-f]{12}))\]$`)
 
 var supportedVideoExts = map[string]struct{}{
 	".mp4":  {},
@@ -86,6 +91,97 @@ func IsSupportedVideoExtension(ext string) bool {
 	}
 	_, ok := supportedVideoExts[strings.ToLower(ext)]
 	return ok
+}
+
+// ExtractTrailerFileToken extracts the embedded provider/video token from a trailer filename
+// (e.g., "Official Trailer [youtube-8g18jFHCLXk].mp4" -> "youtube-8g18jFHCLXk").
+func ExtractTrailerFileToken(filename string) (string, bool) {
+	base := filepath.Base(strings.TrimSpace(filename))
+	ext := filepath.Ext(base)
+	stem := strings.TrimSpace(strings.TrimSuffix(base, ext))
+	match := trailerFileTokenRegex.FindStringSubmatch(stem)
+	if len(match) != 2 {
+		return "", false
+	}
+	return match[1], true
+}
+
+// BuildTrailerFilename formats a safe destination filename. When allowMultiple is true and fileToken
+// is non-empty, it produces "<sanitized label> [<fileToken>].<ext>"; otherwise it returns defaultFilename.
+func BuildTrailerFilename(defaultFilename, trailerName, fileToken string, allowMultiple bool) string {
+	token := strings.TrimSpace(fileToken)
+	if !allowMultiple || token == "" {
+		return defaultFilename
+	}
+
+	ext := filepath.Ext(defaultFilename)
+	if ext == "" {
+		ext = ".mp4"
+	}
+	defaultStem := strings.TrimSpace(strings.TrimSuffix(defaultFilename, filepath.Ext(defaultFilename)))
+	if defaultStem == "" {
+		defaultStem = "Official Trailer"
+	}
+
+	label := sanitizeTrailerLabel(trailerName)
+	if label == "" {
+		label = sanitizeTrailerLabel(defaultStem)
+	}
+	if label == "" {
+		label = "Official Trailer"
+	}
+	return fmt.Sprintf("%s [%s]%s", label, token, ext)
+}
+
+func sanitizeTrailerLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = trailerFileTokenRegex.ReplaceAllString(s, "")
+	s = strings.NewReplacer(
+		"/", " - ",
+		"\\", " - ",
+		":", " - ",
+		"|", " - ",
+	).Replace(s)
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		switch r {
+		case '*', '?', '"', '<', '>':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", " ")
+	}
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = strings.Trim(cleaned, " .-")
+
+	runes := []rune(cleaned)
+	if len(runes) > 80 {
+		cleaned = strings.Trim(string(runes[:80]), " .-")
+	}
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	// Trim any lingering control/space boundaries if truncation split combining characters.
+	cleaned = strings.TrimFunc(cleaned, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '.' || r == '-'
+	})
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
 }
 
 func isIgnoredEntry(name string) bool {

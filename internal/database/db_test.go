@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -252,4 +253,161 @@ func TestSeasonItemsPersistenceFilteringAndStats(t *testing.T) {
 	if stats.Total != 4 || stats.Series != 1 || stats.Seasons != 3 || stats.WithTrailer != 2 || stats.Missing != 2 {
 		t.Fatalf("unexpected ItemStats: %+v", stats)
 	}
+}
+
+func TestMultiTrailerPersistenceJobsAndV4Migration(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("multiple downloaded trailers and active jobs per item", func(t *testing.T) {
+		db, err := Open(ctx, filepath.Join(t.TempDir(), "multi.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		now := time.Now().UTC()
+		_, err = db.CreateJob(ctx, JobRecord{
+			ID:             "job-yt-1",
+			JellyfinItemID: "mv-1",
+			ItemName:       "Dune",
+			ItemType:       "Movie",
+			CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			YouTubeVideoID: "8g18jFHCLXk",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			TrailerName:    "Official Trailer",
+			DownloadMode:   "all",
+			NextAttemptAt:  now,
+		})
+		if err != nil {
+			t.Fatalf("CreateJob 1 failed: %v", err)
+		}
+		_, err = db.CreateJob(ctx, JobRecord{
+			ID:             "job-vm-2",
+			JellyfinItemID: "mv-1",
+			ItemName:       "Dune",
+			ItemType:       "Movie",
+			CandidateURL:   "https://vimeo.com/1084537",
+			TrailerKey:     "vimeo:1084537",
+			TrailerName:    "Teaser Trailer",
+			DownloadMode:   "all",
+			NextAttemptAt:  now.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("expected second active job with distinct trailer_key to succeed, got %v", err)
+		}
+		_, err = db.CreateJob(ctx, JobRecord{
+			ID:             "job-dup-yt",
+			JellyfinItemID: "mv-1",
+			ItemName:       "Dune",
+			ItemType:       "Movie",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			DownloadMode:   "all",
+		})
+		if !errors.Is(err, ErrActiveJobExists) {
+			t.Fatalf("expected ErrActiveJobExists for duplicate (item, trailer_key), got %v", err)
+		}
+
+		activeList, err := db.GetActiveJobsForItem(ctx, "mv-1")
+		if err != nil || len(activeList) != 2 {
+			t.Fatalf("expected 2 active jobs, got %+v err=%v", activeList, err)
+		}
+
+		if err := db.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+			JellyfinItemID: "mv-1",
+			TrailerKey:     "youtube:8g18jFHCLXk",
+			Provider:       "youtube",
+			VideoID:        "8g18jFHCLXk",
+			YouTubeVideoID: "8g18jFHCLXk",
+			CandidateURL:   "https://www.youtube.com/watch?v=8g18jFHCLXk",
+			TrailerName:    "Official Trailer",
+			FinalMediaPath: "/data/Movies/Dune/trailers/Official Trailer [youtube-8g18jFHCLXk].mp4",
+			DownloadedAt:   now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+			JellyfinItemID: "mv-1",
+			TrailerKey:     "vimeo:1084537",
+			Provider:       "vimeo",
+			VideoID:        "1084537",
+			CandidateURL:   "https://vimeo.com/1084537",
+			TrailerName:    "Teaser Trailer",
+			FinalMediaPath: "/data/Movies/Dune/trailers/Teaser Trailer [vimeo-1084537].mp4",
+			DownloadedAt:   now.Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		list, err := db.ListDownloadedTrailers(ctx, "mv-1")
+		if err != nil || len(list) != 2 {
+			t.Fatalf("expected 2 downloaded trailers, got %+v err=%v", list, err)
+		}
+		latest, err := db.GetDownloadedTrailer(ctx, "mv-1")
+		if err != nil || latest.TrailerKey != "vimeo:1084537" {
+			t.Fatalf("expected GetDownloadedTrailer to return newest trailer, got %+v err=%v", latest, err)
+		}
+
+		if err := db.DeleteDownloadedTrailer(ctx, "mv-1", "youtube:8g18jFHCLXk"); err != nil {
+			t.Fatal(err)
+		}
+		listAfterDel, err := db.ListDownloadedTrailers(ctx, "mv-1")
+		if err != nil || len(listAfterDel) != 1 || listAfterDel[0].TrailerKey != "vimeo:1084537" {
+			t.Fatalf("expected 1 trailer remaining after delete, got %+v err=%v", listAfterDel, err)
+		}
+	})
+
+	t.Run("upgrades v4 database preserving existing downloaded trailers and jobs", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v4-upgrade.db")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(ctx, `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+`); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range migrations {
+			if m.version >= 5 {
+				continue
+			}
+			if _, err := raw.ExecContext(ctx, m.sql); err != nil {
+				t.Fatalf("seed v%d failed: %v", m.version, err)
+			}
+			if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, formatTime(time.Now().UTC())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nowStr := formatTime(time.Now().UTC())
+		if _, err := raw.ExecContext(ctx, `
+INSERT INTO downloaded_trailers (jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at)
+VALUES
+  ('mv-yt', '8g18jFHCLXk', 'https://www.youtube.com/watch?v=8g18jFHCLXk', '/data/Movies/Dune/trailers/Official Trailer.mp4', 'en', 1920, 1080, 184.0, 'h264', 'aac', 1000, ?),
+  ('mv-url', '', 'https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4', '/data/Movies/Sintel/trailers/Official Trailer.mp4', 'en', 1280, 720, 52.0, 'h264', 'aac', 500, ?);
+INSERT INTO jobs (id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id, state, next_attempt_at, created_at, updated_at)
+VALUES ('job-legacy', 'mv-yt', 'Dune', 'Movie', '', '', 'completed', ?, ?, ?);
+`, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+		_ = raw.Close()
+
+		upgraded, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open(v4) upgrade to v5 failed: %v", err)
+		}
+		defer upgraded.Close()
+
+		gotYT, err := upgraded.GetDownloadedTrailer(ctx, "mv-yt")
+		if err != nil || gotYT.TrailerKey != "youtube:8g18jFHCLXk" || gotYT.Provider != "youtube" || gotYT.VideoID != "8g18jFHCLXk" {
+			t.Fatalf("unexpected migrated YouTube trailer: %+v err=%v", gotYT, err)
+		}
+		gotURL, err := upgraded.GetDownloadedTrailer(ctx, "mv-url")
+		if err != nil || gotURL.TrailerKey != "url:https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4" || gotURL.Provider != "url" {
+			t.Fatalf("unexpected migrated generic URL trailer: %+v err=%v", gotURL, err)
+		}
+		gotJob, err := upgraded.GetJob(ctx, "job-legacy")
+		if err != nil || gotJob.DownloadMode != "best" || gotJob.TrailerKey != "" {
+			t.Fatalf("unexpected migrated job: %+v err=%v", gotJob, err)
+		}
+	})
 }

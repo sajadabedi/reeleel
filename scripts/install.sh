@@ -120,6 +120,7 @@ main() {
   local env_auto_mode="${AUTO_DOWNLOAD_MODE:-}"
   local env_auto_download="${AUTO_DOWNLOAD:-}"
   local env_max_height="${MAX_HEIGHT:-}"
+  local env_trailer_mode="${TRAILER_DOWNLOAD_MODE:-}"
   local env_trailer_langs="${TRAILER_LANGUAGES:-}"
   local env_trailer_strict="${TRAILER_LANGUAGE_STRICT:-}"
   local env_season_trailers="${SEASON_TRAILERS:-}"
@@ -163,7 +164,7 @@ main() {
   local env_server_key="${!key_var:-}"
 
   local old_host_media="" old_media_path=""
-  local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
+  local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_mode="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
@@ -171,6 +172,7 @@ main() {
     old_auto_mode="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD_MODE" || true)"
     old_auto_dl="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD" || true)"
     old_max_height="$(read_existing_env_var "$existing_env" "MAX_HEIGHT" || true)"
+    old_trailer_mode="$(read_existing_env_var "$existing_env" "TRAILER_DOWNLOAD_MODE" || true)"
     old_trailer_langs="$(read_existing_env_var "$existing_env" "TRAILER_LANGUAGES" || true)"
     old_trailer_strict="$(read_existing_env_var "$existing_env" "TRAILER_LANGUAGE_STRICT" || true)"
     old_season_trailers="$(read_existing_env_var "$existing_env" "SEASON_TRAILERS" || true)"
@@ -205,6 +207,7 @@ main() {
     esac
   fi
   local max_height="${env_max_height:-${old_max_height:-1080}}"
+  local trailer_download_mode="${env_trailer_mode:-${old_trailer_mode:-all}}"
   local trailer_languages="${env_trailer_langs:-${old_trailer_langs:-en}}"
   local trailer_language_strict="${env_trailer_strict:-${old_trailer_strict:-false}}"
   local season_trailers="${env_season_trailers:-${old_season_trailers:-false}}"
@@ -242,6 +245,10 @@ main() {
   case "$auto_download_mode" in
     new|all|off) ;;
     *) die "AUTO_DOWNLOAD_MODE must be 'new', 'all', or 'off'." ;;
+  esac
+  case "$trailer_download_mode" in
+    all|best) ;;
+    *) die "TRAILER_DOWNLOAD_MODE must be 'all' or 'best'." ;;
   esac
   case "$trailer_language_strict" in
     true|false) ;;
@@ -286,6 +293,7 @@ CONCURRENCY=1
 MAX_HEIGHT=${max_height}
 DOWNLOAD_DELAY=2m
 TRAILER_DIR_NAME=trailers
+TRAILER_DOWNLOAD_MODE=${trailer_download_mode}
 TRAILER_LANGUAGES=${trailer_languages}
 TRAILER_LANGUAGE_STRICT=${trailer_language_strict}
 SEASON_TRAILERS=${season_trailers}

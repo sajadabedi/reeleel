@@ -682,3 +682,191 @@ func TestSeasonScanningBaselineFilteringAndWebhooks(t *testing.T) {
 		}
 	})
 }
+
+func TestScannerAllModeDeduplicationAndRescans(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	showDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	for _, d := range []string{
+		filepath.Join(movieDir, "trailers"),
+		filepath.Join(showDir, "trailers"),
+		configDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-populate:
+	// 1. Legacy/manual trailer on movieDir + a token-tagged file without DB row.
+	manualMovieTrailer := filepath.Join(movieDir, "Dune (2021)-trailer.mp4")
+	if err := os.WriteFile(manualMovieTrailer, []byte("manual"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	taggedOnDiskOnly := filepath.Join(movieDir, "trailers", "Official Trailer [youtube-8g18jFHCLXk].mp4")
+	if err := os.WriteFile(taggedOnDiskOnly, []byte("yt1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Legacy untagged file on showDir tracked in downloaded_trailers.
+	legacyShowTrailer := filepath.Join(showDir, "trailers", "Official Trailer.mp4")
+	if err := os.WriteFile(legacyShowTrailer, []byte("legacy-show"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "jf-key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          ":7890",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		TZ:                  "UTC",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpsertDownloadedTrailer(ctx, database.DownloadedTrailerRecord{
+		JellyfinItemID: "sev-1",
+		TrailerKey:     "youtube:xEQP4VVuyrY",
+		Provider:       "youtube",
+		VideoID:        "xEQP4VVuyrY",
+		YouTubeVideoID: "xEQP4VVuyrY",
+		CandidateURL:   "https://www.youtube.com/watch?v=xEQP4VVuyrY",
+		FinalMediaPath: legacyShowTrailer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inv := &stubInventory{
+		items: []jellyfin.MediaItem{
+			{
+				Id:   "dune-1",
+				Name: "Dune",
+				Type: "Movie",
+				Path: filepath.Join(movieDir, "Dune (2021).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"},
+					{Name: "Official Trailer Mirror", Url: "https://youtu.be/8g18jFHCLXk"}, // duplicate
+					{Name: "Trailer 2", Url: "https://vimeo.com/1084537"},
+					{Name: "Trailer 2 Mirror", Url: "https://player.vimeo.com/video/1084537"}, // duplicate
+				},
+			},
+			{
+				Id:   "sev-1",
+				Name: "Severance",
+				Type: "Series",
+				Path: showDir,
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Season 1 Trailer", Url: "https://www.youtube.com/watch?v=xEQP4VVuyrY"}, // already in legacy DB
+					{Name: "Inside Look", Url: "https://www.youtube.com/watch?v=SECOND12345"},
+				},
+			},
+		},
+	}
+
+	q := &stubQueuer{}
+	sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+
+	// 1. Rescan in all mode adds ONLY missing trailers (vimeo:1084537 for dune-1, youtube:SECOND12345 for sev-1).
+	sum, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.MissingCount != 2 || sum.MissingTrailersCount != 2 || sum.QueuedCount != 2 || len(q.queued) != 2 {
+		t.Fatalf("expected 2 missing items / 2 missing trailers queued, got sum=%+v queued=%+v", sum, q.queued)
+	}
+	if q.queued[0].ItemID != "dune-1" || q.queued[0].TrailerKey != "vimeo:1084537" {
+		t.Fatalf("unexpected first queued job: %+v", q.queued[0])
+	}
+	if q.queued[1].ItemID != "sev-1" || q.queued[1].TrailerKey != "youtube:SECOND12345" {
+		t.Fatalf("unexpected second queued job: %+v", q.queued[1])
+	}
+
+	// 2. Override to best mode on the same items skips both since local trailers already exist.
+	q.queued = nil
+	bestSum, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, TrailerDownloadMode: config.TrailerDownloadModeBest, Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bestSum.AlreadyPresentCount != 2 || bestSum.QueuedCount != 0 || len(q.queued) != 0 {
+		t.Fatalf("expected best mode override to skip items with existing local trailers, got sum=%+v queued=%+v", bestSum, q.queued)
+	}
+
+	// 3. Record both queued trailers as downloaded on disk, then verify Jellyfin gaining a new trailer queues ONLY the new one in OnlyNew mode.
+	duneVimeoPath := filepath.Join(movieDir, "trailers", "Trailer 2 [vimeo-1084537].mp4")
+	sevSecondPath := filepath.Join(showDir, "trailers", "Inside Look [youtube-SECOND12345].mp4")
+	for _, rec := range []database.DownloadedTrailerRecord{
+		{
+			JellyfinItemID: "dune-1",
+			TrailerKey:     "vimeo:1084537",
+			Provider:       "vimeo",
+			VideoID:        "1084537",
+			CandidateURL:   "https://vimeo.com/1084537",
+			FinalMediaPath: duneVimeoPath,
+		},
+		{
+			JellyfinItemID: "sev-1",
+			TrailerKey:     "youtube:SECOND12345",
+			Provider:       "youtube",
+			VideoID:        "SECOND12345",
+			YouTubeVideoID: "SECOND12345",
+			CandidateURL:   "https://www.youtube.com/watch?v=SECOND12345",
+			FinalMediaPath: sevSecondPath,
+		},
+	} {
+		if err := os.WriteFile(rec.FinalMediaPath, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpsertDownloadedTrailer(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetScanMetadata(ctx, "baseline_completed", "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	inv.items[0].RemoteTrailers = append(inv.items[0].RemoteTrailers, jellyfin.RemoteTrailer{
+		Name: "Final Trailer",
+		Url:  "https://www.youtube.com/watch?v=THIRD123456",
+	})
+
+	q.queued = nil
+	onlyNewSum, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Source: "scheduled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onlyNewSum.AlreadyPresentCount != 1 || onlyNewSum.MissingCount != 1 || onlyNewSum.QueuedCount != 1 || len(q.queued) != 1 {
+		t.Fatalf("expected OnlyNew scan to queue newly added remote trailer on known item, got sum=%+v queued=%+v", onlyNewSum, q.queued)
+	}
+	if q.queued[0].ItemID != "dune-1" || q.queued[0].TrailerKey != "youtube:THIRD123456" {
+		t.Fatalf("unexpected newly added trailer job: %+v", q.queued[0])
+	}
+
+	// 4. Delete one of Severance's local trailers from disk -> full scan repairs DB drift and queues ONLY the deleted trailer.
+	if err := os.Remove(sevSecondPath); err != nil {
+		t.Fatal(err)
+	}
+	q.queued = nil
+	repairSum, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.queued) != 2 {
+		t.Fatalf("expected dune THIRD123456 and deleted sev SECOND12345 queued, got %+v (sum=%+v)", q.queued, repairSum)
+	}
+	sevDL, err := db.ListDownloadedTrailers(ctx, "sev-1")
+	if err != nil || len(sevDL) != 1 || sevDL[0].TrailerKey != "youtube:xEQP4VVuyrY" {
+		t.Fatalf("expected deleted trailer row pruned from downloaded_trailers, got %+v err=%v", sevDL, err)
+	}
+}

@@ -495,3 +495,74 @@ func TestDiscoverSeasonTrailersAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverAllModeSelectsAndProbesAllJellyfinCandidates(t *testing.T) {
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/3/movie/438631/videos" {
+			_ = json.NewEncoder(w).Encode(tmdbVideosResponse{
+				Results: []TMDBVideo{
+					{Name: "TMDb Only Official Trailer", Key: "TMDBONLY001", Site: "YouTube", Type: "Trailer", Official: true, ISO639_1: "en", Size: 1080},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer tmdbSrv.Close()
+
+	responses := map[string]struct {
+		stdout string
+		stderr string
+		err    error
+	}{
+		"https://www.youtube.com/watch?v=TMDBONLY001": {
+			stdout: `{"id":"TMDBONLY001","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":180,"language":"en","height":1080}`,
+		},
+	}
+	var remoteTrailers []jellyfin.RemoteTrailer
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("JFTRAILER%02d", i)
+		url := "https://www.youtube.com/watch?v=" + id
+		remoteTrailers = append(remoteTrailers, jellyfin.RemoteTrailer{
+			Name: fmt.Sprintf("Trailer %d", i),
+			Url:  url,
+		})
+		responses[url] = struct {
+			stdout string
+			stderr string
+			err    error
+		}{
+			stdout: fmt.Sprintf(`{"id":%q,"title":"Dune Trailer %d","channel":"Indie","duration":120,"language":"en","height":1080}`, id, i),
+		}
+	}
+
+	prober := NewProber(fakeProbeRunner{responses: responses}, "yt-dlp", "", config.NewRedactor())
+	tmdb := NewTMDBClient("test-key", tmdbSrv.URL+"/3", nil, config.NewRedactor("test-key"))
+	disc := NewDiscovererWithOptions(DiscovererOptions{Prober: prober, TMDB: tmdb})
+
+	res, err := disc.DiscoverWithOptions(context.Background(), jellyfin.MediaItem{
+		Id:             "jf-all",
+		Name:           "Dune",
+		Type:           "Movie",
+		ProviderIds:    map[string]string{"Tmdb": "438631"},
+		RemoteTrailers: remoteTrailers,
+	}, DiscoverOptions{TrailerDownloadMode: config.TrailerDownloadModeAll})
+	if err != nil {
+		t.Fatalf("DiscoverWithOptions failed: %v", err)
+	}
+
+	jfSelected := 0
+	for _, c := range res.Candidates {
+		if hasSource(c.Sources, "jellyfin") {
+			if c.ProbeError != "" || !c.Selected {
+				t.Fatalf("expected every Jellyfin candidate probed and selected in all mode, got %+v", c)
+			}
+			jfSelected++
+		} else if c.Selected {
+			t.Fatalf("did not expect TMDb-only candidate selected when Jellyfin RemoteTrailers present: %+v", c)
+		}
+	}
+	if jfSelected != 10 {
+		t.Fatalf("expected 10 selected Jellyfin candidates, got %d", jfSelected)
+	}
+}

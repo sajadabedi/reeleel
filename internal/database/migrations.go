@@ -116,6 +116,70 @@ ALTER TABLE items ADD COLUMN season_number INTEGER;
 CREATE INDEX IF NOT EXISTS idx_items_series_id ON items(series_id);
 `,
 	},
+	{
+		version: 5,
+		name:    "multi_trailer_downloads",
+		sql: `
+ALTER TABLE jobs ADD COLUMN trailer_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN trailer_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN download_mode TEXT NOT NULL DEFAULT 'best';
+DROP INDEX IF EXISTS idx_jobs_active_item;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_item_trailer
+	ON jobs(jellyfin_item_id, trailer_key)
+	WHERE state IN ('queued','probing','downloading','validating','refreshing');
+
+CREATE TABLE downloaded_trailers_v5 (
+	jellyfin_item_id TEXT NOT NULL,
+	trailer_key TEXT NOT NULL,
+	provider TEXT NOT NULL DEFAULT '',
+	video_id TEXT NOT NULL DEFAULT '',
+	youtube_video_id TEXT NOT NULL DEFAULT '',
+	candidate_url TEXT NOT NULL DEFAULT '',
+	trailer_name TEXT NOT NULL DEFAULT '',
+	final_media_path TEXT NOT NULL,
+	language TEXT NOT NULL DEFAULT '',
+	width INTEGER NOT NULL DEFAULT 0,
+	height INTEGER NOT NULL DEFAULT 0,
+	duration_seconds REAL NOT NULL DEFAULT 0,
+	video_codec TEXT NOT NULL DEFAULT '',
+	audio_codec TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	downloaded_at TEXT NOT NULL,
+	PRIMARY KEY (jellyfin_item_id, trailer_key)
+);
+
+INSERT INTO downloaded_trailers_v5 (
+	jellyfin_item_id, trailer_key, provider, video_id, youtube_video_id, candidate_url, trailer_name,
+	final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at
+)
+SELECT
+	jellyfin_item_id,
+	CASE
+		WHEN youtube_video_id != '' THEN 'youtube:' || youtube_video_id
+		WHEN candidate_url != '' THEN 'url:' || candidate_url
+		ELSE 'path:' || final_media_path
+	END,
+	CASE WHEN youtube_video_id != '' THEN 'youtube' ELSE 'url' END,
+	youtube_video_id,
+	youtube_video_id,
+	candidate_url,
+	'',
+	final_media_path,
+	language,
+	width,
+	height,
+	duration_seconds,
+	video_codec,
+	audio_codec,
+	size_bytes,
+	downloaded_at
+FROM downloaded_trailers;
+
+DROP TABLE downloaded_trailers;
+ALTER TABLE downloaded_trailers_v5 RENAME TO downloaded_trailers;
+CREATE INDEX IF NOT EXISTS idx_downloaded_trailers_item ON downloaded_trailers(jellyfin_item_id, downloaded_at DESC);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {
