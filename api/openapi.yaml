@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Reeleel API
-  version: 0.6.1
+  version: 0.7.0
   description: Lightweight self-hosted trailer service API for Jellyfin and Emby.
   license:
     name: MIT
