@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -438,5 +439,270 @@ func TestMigrateTrailersLimit(t *testing.T) {
 	}
 	if _, err := os.Stat(trailerB); err != nil {
 		t.Fatalf("expected second movie trailer untouched under limit=1: %v", err)
+	}
+
+	// Dry-run limit caps PlannedCount as well.
+	drySum, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: true, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drySum.PlannedCount != 1 || drySum.MovedCount != 0 {
+		t.Fatalf("expected dry-run limit=1 to plan 1 trailer, got %+v", drySum)
+	}
+}
+
+func TestMigrateTrailersEllipsesSidecarDedupeAndErrors(t *testing.T) {
+	mediaRoot, _, cfg, db := newMigrateTestSetup(t, false)
+	ctx := context.Background()
+	outsideDir := t.TempDir()
+
+	// 1. Filename with ellipses ("...") migrates cleanly.
+	hollyDir := filepath.Join(mediaRoot, "Movies", "Once Upon a Time... in Hollywood (2019)")
+	if err := os.MkdirAll(hollyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hollyMovie := filepath.Join(hollyDir, "Once Upon a Time... in Hollywood (2019).mkv")
+	hollyTrailer := filepath.Join(hollyDir, "Once Upon a Time... in Hollywood (2019)-trailer.mp4")
+	hollySub := filepath.Join(hollyDir, "Once Upon a Time... in Hollywood (2019)-trailer.en.srt")
+	for _, f := range []string{hollyMovie, hollyTrailer, hollySub} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Two inline trailers sharing the same stem + shorter/longer dot-prefix stems.
+	multiStemDir := filepath.Join(mediaRoot, "Movies", "MultiStem (2024)")
+	if err := os.MkdirAll(multiStemDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msMovie := filepath.Join(multiStemDir, "MultiStem (2024).mkv")
+	msTrailerMKV := filepath.Join(multiStemDir, "MultiStem (2024)-trailer.mkv")
+	msTrailerMP4 := filepath.Join(multiStemDir, "MultiStem (2024)-trailer.mp4")
+	msSharedSub := filepath.Join(multiStemDir, "MultiStem (2024)-trailer.en.srt")
+	msShortTrailer := filepath.Join(multiStemDir, "trailer.mp4")
+	msShortSub := filepath.Join(multiStemDir, "trailer.en.srt")
+	msLongTrailer := filepath.Join(multiStemDir, "trailer.teaser-trailer.mp4")
+	msLongSub := filepath.Join(multiStemDir, "trailer.teaser-trailer.en.srt")
+	for _, f := range []string{msMovie, msTrailerMKV, msTrailerMP4, msSharedSub, msShortTrailer, msShortSub, msLongTrailer, msLongSub} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Sidecar conflict + symlinked sidecar do not block moving the trailer itself.
+	scGuardDir := filepath.Join(mediaRoot, "Movies", "SidecarGuard (2024)")
+	if err := os.MkdirAll(filepath.Join(scGuardDir, "trailers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scMovie := filepath.Join(scGuardDir, "SidecarGuard (2024).mkv")
+	scTrailer := filepath.Join(scGuardDir, "SidecarGuard (2024)-trailer.mp4")
+	scConflictSrc := filepath.Join(scGuardDir, "SidecarGuard (2024)-trailer.en.srt")
+	scConflictDst := filepath.Join(scGuardDir, "trailers", "SidecarGuard (2024)-trailer.en.srt")
+	outsideImg := filepath.Join(outsideDir, "outside.jpg")
+	for _, f := range []string{scMovie, scTrailer, scConflictSrc, scConflictDst, outsideImg} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outsideImg, filepath.Join(scGuardDir, "SidecarGuard (2024)-trailer-poster.jpg")); err != nil {
+		t.Fatal(err)
+	}
+
+	jf := &migrateStubJF{
+		items: []jellyfin.MediaItem{
+			{Id: "holly-1", Name: "Once Upon a Time... in Hollywood", Type: "Movie", ProductionYear: 2019, Path: hollyMovie},
+			{Id: "ms-1", Name: "MultiStem", Type: "Movie", ProductionYear: 2024, Path: msMovie},
+			{Id: "scg-1", Name: "SidecarGuard", Type: "Movie", ProductionYear: 2024, Path: scMovie},
+		},
+	}
+	sc := New(cfg, db, jf, nil, cfg.NewRedactor(), nil)
+
+	// Dry-run on MultiStem must not double-count shared sidecar across .mkv and .mp4.
+	dryMS, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: true, ItemIDs: []string{"ms-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dryMS.FilesFound != 4 || dryMS.PlannedCount != 4 || dryMS.SidecarsPlannedCount != 3 {
+		t.Fatalf("expected 4 trailers and 3 unique sidecars planned, got %+v", dryMS)
+	}
+	sidecarPlans := 0
+	for _, entry := range dryMS.Entries {
+		for _, scEntry := range entry.Sidecars {
+			if scEntry.Status == "planned" {
+				sidecarPlans++
+			}
+		}
+	}
+	if sidecarPlans != 3 {
+		t.Fatalf("expected 3 planned sidecars across entries, got %d (%+v)", sidecarPlans, dryMS.Entries)
+	}
+
+	// Simulate RefreshItem error on full apply; moves must still succeed and report refresh_failed_count.
+	jf.refErr = errors.New("refresh failed")
+	applySum, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applySum.MovedCount != 6 || applySum.SidecarsMovedCount != 4 || applySum.RefreshFailedCount != 3 || applySum.RefreshedCount != 0 {
+		t.Fatalf("unexpected apply summary: %+v", applySum)
+	}
+
+	// Verify conflicting/symlinked sidecars stayed in root while trailer moved.
+	if _, err := os.Stat(scConflictSrc); err != nil {
+		t.Fatalf("conflicting sidecar should remain in root: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(scGuardDir, "SidecarGuard (2024)-trailer-poster.jpg")); err != nil {
+		t.Fatalf("symlinked sidecar should remain in root: %v", err)
+	}
+	var scGuardEntry MigrateEntry
+	for _, e := range applySum.Entries {
+		if e.ItemID == "scg-1" {
+			scGuardEntry = e
+		}
+	}
+	if scGuardEntry.Status != "moved" || len(scGuardEntry.Sidecars) != 2 {
+		t.Fatalf("expected moved SidecarGuard entry with 2 skipped sidecars, got %+v", scGuardEntry)
+	}
+	statuses := map[string]string{}
+	for _, scEntry := range scGuardEntry.Sidecars {
+		statuses[filepath.Base(scEntry.SourcePath)] = scEntry.Status
+	}
+	if statuses["SidecarGuard (2024)-trailer.en.srt"] != "skipped_conflict" ||
+		statuses["SidecarGuard (2024)-trailer-poster.jpg"] != "skipped_symlink" {
+		t.Fatalf("unexpected sidecar statuses: %+v", statuses)
+	}
+}
+
+func TestMigrateTrailersTargetedIDsAndSharedDirHardening(t *testing.T) {
+	mediaRoot, _, cfg, db := newMigrateTestSetup(t, false)
+	ctx := context.Background()
+
+	// 1. Multi-version movie: targeting one version updates/refreshes both, and active job on sibling skips.
+	duneDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	if err := os.MkdirAll(duneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dune1080 := filepath.Join(duneDir, "Dune (2021) - 1080p.mkv")
+	dune4k := filepath.Join(duneDir, "Dune (2021) - 4K.mkv")
+	duneTrailer := filepath.Join(duneDir, "Dune (2021)-trailer.mp4")
+	for _, f := range []string{dune1080, dune4k, duneTrailer} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Series + Season sharing path (SeasonTrailers=false): targeting Season must skip as ineligible without marking Series shared.
+	showDir := filepath.Join(mediaRoot, "Shows", "Fleabag (2016)")
+	if err := os.MkdirAll(showDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	showTrailer := filepath.Join(showDir, "trailer.mp4")
+	if err := os.WriteFile(showTrailer, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Pairwise shared-dir detection when items[0] lacks provider IDs and items[1]/[2] have conflicting TMDb IDs.
+	ambigDir := filepath.Join(mediaRoot, "Movies", "Ambiguous (2020)")
+	if err := os.MkdirAll(ambigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ambig1 := filepath.Join(ambigDir, "Ambiguous (2020) - A.mkv")
+	ambig2 := filepath.Join(ambigDir, "Ambiguous (2020) - B.mkv")
+	ambig3 := filepath.Join(ambigDir, "Ambiguous (2020) - C.mkv")
+	ambigTrailer := filepath.Join(ambigDir, "Ambiguous (2020)-trailer.mp4")
+	for _, f := range []string{ambig1, ambig2, ambig3, ambigTrailer} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sNum := 1
+	jf := &migrateStubJF{
+		items: []jellyfin.MediaItem{
+			{Id: "dune-1080", Name: "Dune", Type: "Movie", ProductionYear: 2021, Path: dune1080, ProviderIds: map[string]string{"Tmdb": "438631"}},
+			{Id: "dune-4k", Name: "Dune", Type: "Movie", ProductionYear: 2021, Path: dune4k, ProviderIds: map[string]string{"Tmdb": "438631"}},
+			{Id: "show-1", Name: "Fleabag", Type: "Series", ProductionYear: 2016, Path: showDir},
+			{Id: "season-1", Name: "Season 1", Type: "Season", SeriesId: "show-1", IndexNumber: &sNum, Path: showDir},
+			{Id: "ambig-1", Name: "Ambiguous", Type: "Movie", ProductionYear: 2020, Path: ambig1},
+			{Id: "ambig-2", Name: "Ambiguous", Type: "Movie", ProductionYear: 2020, Path: ambig2, ProviderIds: map[string]string{"Tmdb": "111"}},
+			{Id: "ambig-3", Name: "Ambiguous", Type: "Movie", ProductionYear: 2020, Path: ambig3, ProviderIds: map[string]string{"Tmdb": "222"}},
+		},
+	}
+	sc := New(cfg, db, jf, nil, cfg.NewRedactor(), nil)
+
+	// Active job on sibling dune-4k blocks migrating targeted dune-1080.
+	if _, err := db.CreateJob(ctx, database.JobRecord{
+		ID:             "sibling-active",
+		JellyfinItemID: "dune-4k",
+		ItemName:       "Dune",
+		ItemType:       "Movie",
+		State:          database.JobStateDownloading,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sibBlocked, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: false, ItemIDs: []string{"dune-1080"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sibBlocked.SkippedActiveJob != 1 || sibBlocked.MovedCount != 0 {
+		t.Fatalf("expected active job on sibling to skip targeted move, got %+v", sibBlocked)
+	}
+
+	// Cancel job, then targeted migration of dune-1080 moves once and refreshes both dune-1080 and dune-4k.
+	if _, err := db.CancelJob(ctx, "sibling-active"); err != nil {
+		t.Fatal(err)
+	}
+	sibMoved, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: false, ItemIDs: []string{"dune-1080"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sibMoved.MovedCount != 1 || !reflect.DeepEqual(jf.RefreshedIDs(), []string{"dune-1080", "dune-4k"}) {
+		t.Fatalf("expected 1 move and both versions refreshed, got sum=%+v refreshed=%v", sibMoved, jf.RefreshedIDs())
+	}
+
+	// Targeting Season when SeasonTrailers=false skips as ineligible without causing Series shared_dir.
+	seasonSkip, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: false, ItemIDs: []string{"season-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seasonSkip.TotalItems != 1 || seasonSkip.SkippedInvalidPath != 1 || seasonSkip.MovedCount != 0 {
+		t.Fatalf("expected ineligible season skipped, got %+v", seasonSkip)
+	}
+
+	// Ambiguous folder with conflicting TMDb IDs on items[1] and items[2] skips as shared_dir.
+	ambigSkip, err := sc.MigrateTrailers(ctx, MigrateOptions{DryRun: false, ItemIDs: []string{"ambig-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ambigSkip.SkippedSharedDir != 1 || ambigSkip.MovedCount != 0 {
+		t.Fatalf("expected pairwise shared_dir detection, got %+v", ambigSkip)
+	}
+
+	// Two Seasons without SeriesId / SeriesProviderIds but different SeriesName are distinct.
+	if !isSharedDistinctDir([]jellyfin.MediaItem{
+		{Id: "s1", Name: "Season 1", Type: "Season", SeriesName: "Show A", IndexNumber: &sNum},
+		{Id: "s2", Name: "Season 1", Type: "Season", SeriesName: "Show B", IndexNumber: &sNum},
+	}) {
+		t.Fatal("expected Seasons with different SeriesName and empty SeriesId to be distinct")
+	}
+
+	// mergeMovedLocalTrailers preserves existing trailers and updates moved paths without wiping to [].
+	if err := db.UpsertItem(ctx, database.ItemRecord{
+		JellyfinID:      "merge-1",
+		Name:            "Merge",
+		Type:            "Movie",
+		Path:            "/data/Movies/Merge/Merge.mkv",
+		MediaDir:        "/data/Movies/Merge",
+		HasLocalTrailer: true,
+		LocalTrailers:   []string{"/data/Movies/Merge/Merge-trailer.mp4", "/data/Movies/Merge/trailers/Existing.mp4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	merged, ok := mergeMovedLocalTrailers(ctx, db, "merge-1", [][2]string{
+		{"/data/Movies/Merge/Merge-trailer.mp4", "/data/Movies/Merge/trailers/Merge-trailer.mp4"},
+	})
+	wantMerged := []string{"/data/Movies/Merge/trailers/Existing.mp4", "/data/Movies/Merge/trailers/Merge-trailer.mp4"}
+	if !ok || !reflect.DeepEqual(merged, wantMerged) {
+		t.Fatalf("unexpected mergeMovedLocalTrailers result: ok=%v got=%v want=%v", ok, merged, wantMerged)
 	}
 }

@@ -205,3 +205,52 @@ func TestDetectInlineTrailersAndSidecars(t *testing.T) {
 		t.Fatalf("DetectTrailerSidecars mismatch:\n got: %v\nwant: %v", gotSidecars, wantSidecars)
 	}
 }
+
+func TestDetectTrailerSidecarsLongerStemExclusionAndExactImages(t *testing.T) {
+	tmp := t.TempDir()
+	movieDir := filepath.Join(tmp, "Trailer Collision (2024)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	shortTrailer := filepath.Join(movieDir, "trailer.mp4")
+	longTrailer := filepath.Join(movieDir, "trailer.teaser-trailer.mp4")
+	for _, f := range []string{
+		shortTrailer,
+		longTrailer,
+		filepath.Join(movieDir, "trailer.en.srt"),
+		filepath.Join(movieDir, "trailer.jpg"),
+		filepath.Join(movieDir, "trailer-fanart.jpg"),
+		filepath.Join(movieDir, "trailer.teaser-trailer.en.srt"),
+		filepath.Join(movieDir, "trailer.teaser-trailer-thumb.jpg"),
+	} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotShort, err := DetectTrailerSidecars(movieDir, shortTrailer)
+	if err != nil {
+		t.Fatalf("DetectTrailerSidecars(short) error: %v", err)
+	}
+	wantShort := []string{
+		filepath.Join(movieDir, "trailer-fanart.jpg"),
+		filepath.Join(movieDir, "trailer.en.srt"),
+		filepath.Join(movieDir, "trailer.jpg"),
+	}
+	if !reflect.DeepEqual(gotShort, wantShort) {
+		t.Fatalf("short trailer claimed wrong sidecars:\n got: %v\nwant: %v", gotShort, wantShort)
+	}
+
+	gotLong, err := DetectTrailerSidecars(movieDir, longTrailer)
+	if err != nil {
+		t.Fatalf("DetectTrailerSidecars(long) error: %v", err)
+	}
+	wantLong := []string{
+		filepath.Join(movieDir, "trailer.teaser-trailer-thumb.jpg"),
+		filepath.Join(movieDir, "trailer.teaser-trailer.en.srt"),
+	}
+	if !reflect.DeepEqual(gotLong, wantLong) {
+		t.Fatalf("long trailer sidecars mismatch:\n got: %v\nwant: %v", gotLong, wantLong)
+	}
+}

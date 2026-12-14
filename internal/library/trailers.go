@@ -124,10 +124,8 @@ func DetectInlineTrailers(mediaDir string) ([]string, error) {
 			continue
 		}
 		fullPath := filepath.Join(mediaDir, name)
-		if entry.Type()&os.ModeSymlink != 0 {
-			if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
-				continue
-			}
+		if isSymlinkDir(fullPath, entry) {
+			continue
 		}
 		if isTrailerFile(name) {
 			found = append(found, fullPath)
@@ -139,7 +137,7 @@ func DetectInlineTrailers(mediaDir string) ([]string, error) {
 }
 
 // DetectTrailerSidecars finds non-video sidecar files (subtitles, metadata, images) in mediaDir
-// belonging specifically to trailerPath without matching main feature sidecars.
+// belonging specifically to trailerPath without matching main feature sidecars or longer inline trailer stems.
 func DetectTrailerSidecars(mediaDir, trailerPath string) ([]string, error) {
 	base := filepath.Base(trailerPath)
 	ext := filepath.Ext(base)
@@ -153,6 +151,21 @@ func DetectTrailerSidecars(mediaDir, trailerPath string) ([]string, error) {
 		return nil, err
 	}
 
+	var longerTrailerStems []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == base || isIgnoredEntry(name) || entry.IsDir() {
+			continue
+		}
+		if isSymlinkDir(filepath.Join(mediaDir, name), entry) || !isTrailerFile(name) {
+			continue
+		}
+		otherStem := strings.TrimSuffix(name, filepath.Ext(name))
+		if len(otherStem) > len(stem) && !strings.EqualFold(otherStem, stem) {
+			longerTrailerStems = append(longerTrailerStems, otherStem)
+		}
+	}
+
 	var found []string
 	for _, entry := range entries {
 		name := entry.Name()
@@ -160,12 +173,7 @@ func DetectTrailerSidecars(mediaDir, trailerPath string) ([]string, error) {
 			continue
 		}
 		fullPath := filepath.Join(mediaDir, name)
-		if entry.Type()&os.ModeSymlink != 0 {
-			if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
-				continue
-			}
-		}
-		if isSupportedVideoFile(name) {
+		if isSymlinkDir(fullPath, entry) || isSupportedVideoFile(name) {
 			continue
 		}
 		entryExt := filepath.Ext(name)
@@ -175,13 +183,31 @@ func DetectTrailerSidecars(mediaDir, trailerPath string) ([]string, error) {
 		}
 		entryStem := strings.TrimSuffix(name, entryExt)
 		_, isImage := supportedImageSidecarExts[lowerExt]
-		if matchesSidecarStem(entryStem, stem, isImage) {
+		if !matchesSidecarStem(entryStem, stem, isImage) {
+			continue
+		}
+		claimedByLonger := false
+		for _, otherStem := range longerTrailerStems {
+			if matchesSidecarStem(entryStem, otherStem, isImage) {
+				claimedByLonger = true
+				break
+			}
+		}
+		if !claimedByLonger {
 			found = append(found, fullPath)
 		}
 	}
 
 	sort.Strings(found)
 	return found, nil
+}
+
+func isSymlinkDir(fullPath string, entry os.DirEntry) bool {
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(fullPath)
+	return err == nil && info.IsDir()
 }
 
 func matchesSidecarStem(entryStem, stem string, isImage bool) bool {

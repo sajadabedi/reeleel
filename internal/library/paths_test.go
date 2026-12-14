@@ -244,4 +244,82 @@ func TestValidateInlineTrailerMoveAndCaseReuse(t *testing.T) {
 			t.Fatalf("expected ErrPathOutsideRoot for outside source, got %v", err)
 		}
 	})
+
+	t.Run("allows existing filename with ellipses while keeping ValidateTrailerDestination strict", func(t *testing.T) {
+		ellipsisDir := filepath.Join(mediaRoot, "Movies", "Once Upon a Time... in Hollywood (2019)")
+		if err := os.MkdirAll(ellipsisDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ellipsisTrailer := filepath.Join(ellipsisDir, "Once Upon a Time... in Hollywood (2019)-trailer.mp4")
+		if err := os.WriteFile(ellipsisTrailer, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		trailerDir, dstPath, err := ValidateInlineTrailerMove(
+			mediaRoot, ellipsisDir, ellipsisTrailer, "trailers", "Once Upon a Time... in Hollywood (2019)-trailer.mp4",
+		)
+		if err != nil {
+			t.Fatalf("expected ellipses filename to pass ValidateInlineTrailerMove, got %v", err)
+		}
+		if _, _, err := ValidateExistingTrailerDestination(mediaRoot, ellipsisDir, filepath.Base(trailerDir), filepath.Base(dstPath)); err != nil {
+			t.Fatalf("expected ValidateExistingTrailerDestination to allow ellipses filename, got %v", err)
+		}
+		if _, _, err := ValidateTrailerDestination(mediaRoot, ellipsisDir, "trailers", "Once Upon a Time... in Hollywood (2019)-trailer.mp4"); !errors.Is(err, ErrPathOutsideRoot) {
+			t.Fatalf("expected ValidateTrailerDestination to remain strict against .., got %v", err)
+		}
+		if _, _, err := ValidateInlineTrailerMove(mediaRoot, ellipsisDir, ellipsisTrailer, "../escape", "Once Upon a Time... in Hollywood (2019)-trailer.mp4"); !errors.Is(err, ErrPathOutsideRoot) {
+			t.Fatalf("expected invalid trailerDirName rejected, got %v", err)
+		}
+	})
+
+	t.Run("detects conflict in sibling case-matching Trailers directory", func(t *testing.T) {
+		sibMovieDir := filepath.Join(mediaRoot, "Movies", "Sibling (2024)")
+		sibCustomDir := filepath.Join(sibMovieDir, "custom")
+		sibTrailersDir := filepath.Join(sibMovieDir, "Trailers")
+		for _, d := range []string{sibCustomDir, sibTrailersDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sibSrc := filepath.Join(sibMovieDir, "Sibling (2024)-trailer.mp4")
+		sibExisting := filepath.Join(sibTrailersDir, "Sibling (2024)-trailer.mp4")
+		for _, f := range []string{sibSrc, sibExisting} {
+			if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, _, err := ValidateInlineTrailerMove(mediaRoot, sibMovieDir, sibSrc, "custom", "Sibling (2024)-trailer.mp4")
+		if !errors.Is(err, ErrDestinationExists) {
+			t.Fatalf("expected ErrDestinationExists from sibling Trailers dir, got %v", err)
+		}
+	})
+
+	t.Run("VerifyPreRename catches late destination conflict and symlink swap", func(t *testing.T) {
+		preDir := filepath.Join(mediaRoot, "Movies", "PreCheck (2024)")
+		preTrailers := filepath.Join(preDir, "trailers")
+		if err := os.MkdirAll(preTrailers, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		preSrc := filepath.Join(preDir, "PreCheck (2024)-trailer.mp4")
+		preDst := filepath.Join(preTrailers, "PreCheck (2024)-trailer.mp4")
+		if err := os.WriteFile(preSrc, []byte("src"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPreRename(preSrc, preDst); err != nil {
+			t.Fatalf("expected VerifyPreRename to succeed before conflict, got %v", err)
+		}
+		if err := os.WriteFile(preDst, []byte("dst"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPreRename(preSrc, preDst); !errors.Is(err, ErrDestinationExists) {
+			t.Fatalf("expected ErrDestinationExists on late dst creation, got %v", err)
+		}
+		_ = os.Remove(preDst)
+		_ = os.Remove(preSrc)
+		if err := os.Symlink(filepath.Join(outsideDir, "secret.mkv"), preSrc); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPreRename(preSrc, preDst); !errors.Is(err, ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape after source swapped to symlink, got %v", err)
+		}
+	})
 }

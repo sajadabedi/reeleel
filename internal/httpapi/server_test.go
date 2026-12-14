@@ -1108,4 +1108,128 @@ func TestHTTPAPIMigrateTrailers(t *testing.T) {
 			t.Fatalf("expected trailer moved to trailers/: %v", statErr)
 		}
 	}
+
+	// 6. Empty body defaults dry_run=false, and limit/item_ids filter accurately.
+	alphaDir := filepath.Join(mediaRoot, "Movies", "Alpha (2020)")
+	betaDir := filepath.Join(mediaRoot, "Movies", "Beta (2021)")
+	for _, d := range []string{alphaDir, betaDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alphaFile := filepath.Join(alphaDir, "Alpha (2020).mkv")
+	alphaTrailer := filepath.Join(alphaDir, "Alpha (2020)-trailer.mp4")
+	betaFile := filepath.Join(betaDir, "Beta (2021).mkv")
+	betaTrailer := filepath.Join(betaDir, "Beta (2021)-trailer.mp4")
+	for _, f := range []string{alphaFile, alphaTrailer, betaFile, betaTrailer} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swJF := &switchableAPIJF{
+		serverName: "MockFin",
+		version:    "10.10.0",
+		items: []jellyfin.MediaItem{
+			{Id: "alpha-1", Name: "Alpha", Type: "Movie", ProductionYear: 2020, Path: alphaFile},
+			{Id: "beta-1", Name: "Beta", Type: "Movie", ProductionYear: 2021, Path: betaFile},
+		},
+	}
+	sc2 := scanner.New(cfg, db, swJF, mgr, red, nil)
+	srv2 := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         swJF,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc2,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = srv2.Shutdown(context.Background()) }()
+	h2 := srv2.Handler()
+
+	// Dry-run with limit=1 over HTTP caps PlannedCount at 1.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true,"limit":1}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for limit=1 dry-run, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.MigrateSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if !sum.DryRun || sum.PlannedCount != 1 || sum.MovedCount != 0 {
+			t.Fatalf("expected dry_run=true and PlannedCount=1, got %+v", sum)
+		}
+	}
+
+	// Omitting dry_run + item_ids moves only beta-1 (defaults dry_run=false).
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"item_ids":["beta-1"]}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for targeted empty dry_run, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.MigrateSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if sum.DryRun || sum.MovedCount != 1 {
+			t.Fatalf("expected dry_run=false and 1 move for beta-1, got %+v", sum)
+		}
+		if _, err := os.Stat(alphaTrailer); err != nil {
+			t.Fatalf("expected alpha trailer untouched when item_ids=[beta-1]: %v", err)
+		}
+	}
+
+	// Empty request body {} defaults dry_run=false and moves remaining alpha-1.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for {} body, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var sum scanner.MigrateSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		if sum.DryRun || sum.MovedCount != 1 {
+			t.Fatalf("expected {} body to apply remaining alpha-1 move, got %+v", sum)
+		}
+	}
+
+	// Upstream Jellyfin ListMediaItems failure returns 502 migrate_failed with redacted secret.
+	swJF.err = &jellyfin.APIError{
+		Server:     "jellyfin",
+		StatusCode: http.StatusUnauthorized,
+		Method:     http.MethodGet,
+		Path:       "/Items",
+		Body:       "bad key jf-secret",
+	}
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trailers/migrate", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 when upstream list fails, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "jf-secret") {
+			t.Fatalf("502 migrate_failed leaked secret: %s", rec.Body.String())
+		}
+		var env apiErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Error.Code != "migrate_failed" {
+			t.Fatalf("expected migrate_failed error code, got %q", env.Error.Code)
+		}
+	}
 }

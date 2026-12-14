@@ -527,6 +527,8 @@ components:
       properties:
         dry_run:
           type: boolean
+          default: false
+          description: Preview eligible moves without modifying files, SQLite records, or media server state; defaults to false when omitted
         limit:
           type: integer
           minimum: 0

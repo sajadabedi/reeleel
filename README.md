@@ -25,18 +25,15 @@
 
 ---
 
-Reeleel scans your Jellyfin or Emby library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. It runs on a Raspberry Pi, mini PC, or NAS.
+Reeleel scans your Jellyfin or Emby library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. Built for Raspberry Pis, mini PCs, and NAS boxes.
 
 ## Why Reeleel
 
-- **Lightweight:** Single Go service with embedded SQLite and near-zero idle usage.
-- **No transcoding:** Stream-copies trailers straight to `.mp4` on a schedule (or via Jellyfin webhook).
-- **Safe by default:** Baselines your library first, preserves existing local trailers, and never touches your media.
-- **All remote trailers or best pick:** Downloads every distinct remote trailer URL listed by your media server (`TRAILER_DOWNLOAD_MODE=all`, default) with unique filenames, or picks the single best trailer (`best`).
-- **Language-aware:** Picks preferred trailer languages and YouTube audio tracks via `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md)).
-- **Native layout:** Saves trailers inside `trailers/` beside your media (e.g. `Official Trailer [youtube-...].mp4`) and refreshes titles automatically.
-
----
+- **Lightweight:** Single Go binary with embedded SQLite and near-zero idle usage.
+- **No transcoding:** Stream-copies 1080p trailers to `.mp4` on a schedule or via Jellyfin webhook.
+- **Safe by default:** Baselines your existing library first, preserves local trailers, and never modifies your media.
+- **Flexible & language-aware:** Downloads all remote trailers or only the top pick, preferring `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md#language-specific-trailers)).
+- **Native layout:** Saves trailers inside `trailers/` beside your media and refreshes titles automatically.
 
 ## Quick start
 
@@ -54,11 +51,7 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my media server a
 curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.7.0/scripts/install.sh | bash
 ```
 
-Checks your system, prompts for your media server (Jellyfin or Emby), URL, API key, and media folder, and starts Reeleel in the background with safe defaults.
-
 ### Option 3: Docker Compose
-
-Create a `docker-compose.yml` with your media server details and media folder:
 
 ```yaml
 services:
@@ -78,62 +71,39 @@ services:
       - "127.0.0.1:7890:7890"
 ```
 
-Then run `docker compose up -d`. For Emby, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)). By default, Reeleel inventories your existing library without backfilling it, then automatically downloads 1080p trailers for titles added afterward with polite pacing.
+Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
 
 > [!TIP]
-> Make sure the container path on the right side of your media volume (`/data` above) matches the folder path your media server sees inside its own container.
-
-Running on Unraid? See the [Unraid notes](docs/REFERENCE.md#unraid) and ready-to-use [Docker template](unraid/reeleel.xml).
-
----
+> Ensure the container path on the right side of your media volume (`/data`) matches what Jellyfin or Emby sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
 
 ## Getting an API key
 
-### Jellyfin
-
-1. Open Jellyfin as an administrator.
-2. Go to **Dashboard** → **API Keys**.
-3. Click **+** to create a key, name it `Reeleel`, and save.
-4. Paste that key into `JELLYFIN_API_KEY` (or when the installer prompts for it).
-
-### Emby
-
-1. Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) from the server dashboard and set `EMBY_URL` and `EMBY_API_KEY` (or select `emby` when the installer prompts for it).
-2. Reeleel checks Emby for new titles on its scan schedule; Emby may pick up saved trailers on its next library scan.
-3. Set `TMDB_API_KEY` to discover trailers for titles with no trailer link in Emby, and `SEASON_TRAILERS=true` for per-season trailers.
-
----
+- **Jellyfin:** Open **Dashboard** → **API Keys**, click **+**, name it `Reeleel`, and paste the key into `JELLYFIN_API_KEY`.
+- **Emby:** Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) from the server dashboard and set `EMBY_URL` and `EMBY_API_KEY`.
 
 ## How it works
 
-1. **Builds a safe baseline:** The first scan records your current library without queueing hundreds of old titles.
-2. **Watches automatically:** Scans shortly after startup and every 30 minutes. Jellyfin can also trigger scans via webhook.
-3. **Downloads & validates:** Fetches one 1080p trailer at a time, validates streams with `ffprobe`, deduplicates by provider/video ID, and adds missing trailers without overwriting existing ones.
-4. **Refreshes the title:** Moves the finished file into place atomically and asks the media server to refresh the title.
-
-### Auto-download modes
+Reeleel baselines your library on its first scan, checks for new titles every 30 minutes (or on demand via Jellyfin webhook), downloads one 1080p trailer at a time with a 2-minute YouTube delay, validates streams with `ffprobe`, and atomically moves finished files into place before refreshing the title.
 
 Set `AUTO_DOWNLOAD_MODE` to control automatic behavior (default: `new`):
 
 | Mode | Behavior |
 | --- | --- |
-| `new` | Baseline existing library, then download trailers only for newly discovered titles *(default)* |
+| `new` | Baseline existing library, then download trailers only for newly added titles *(default)* |
 | `all` | Automatically backfill every title missing a trailer (newest additions first) |
 | `off` | Keep inventory updated without queuing automatic downloads |
 
-You can also trigger one-off scans against the running container:
+Run one-off scans or migrate legacy inline trailers anytime:
 
 ```bash
 docker exec reeleel reeleel scan --all
 docker exec reeleel reeleel scan --all --limit 10
-docker exec reeleel reeleel scan --all --trailer-mode best
 docker exec reeleel reeleel scan --new
-docker exec reeleel reeleel scan --inventory
+docker exec reeleel reeleel migrate --dry-run
+docker exec reeleel reeleel migrate --apply
 ```
 
-### Where trailers are saved
-
-Trailers are placed next to each item's files in a `trailers/` folder, which Jellyfin and Emby recognize natively. By default (`TRAILER_DOWNLOAD_MODE=all`), Reeleel downloads all distinct remote trailer URLs listed for each item using unique filenames while preserving any existing local trailers:
+Trailers are saved inside a `trailers/` folder next to each item's media:
 
 ```text
 Your Content Folder/
@@ -143,24 +113,14 @@ Your Content Folder/
     Teaser Trailer [vimeo-1084537].mp4
 ```
 
-Set `TRAILER_DOWNLOAD_MODE=best` to download only a single highest-scoring `Official Trailer.mp4` per item ([reference](docs/REFERENCE.md#multiple-remote-trailers-trailer_download_mode)). To also download trailers per TV season (`Season 01/trailers/...`), set `SEASON_TRAILERS=true` with a `TMDB_API_KEY` ([reference](docs/REFERENCE.md#per-season-trailers)).
-
-Already have inline `*-trailer` files (e.g., from Trailarr)? Reeleel detects them as-is without touching them, or you can move them into `trailers/` on demand with `reeleel migrate --dry-run` / `--apply` ([reference](docs/REFERENCE.md#migrating-existing-inline-trailers)).
-
----
-
-## YouTube rate limits & cookies
-
-Reeleel downloads one trailer at a time and pauses 2 minutes between YouTube downloads (with automatic cooldown on rate limits) so large libraries fill in gently.
+By default (`TRAILER_DOWNLOAD_MODE=all`), Reeleel saves every distinct remote trailer URL listed by your server with unique filenames; set `TRAILER_DOWNLOAD_MODE=best` for a single `Official Trailer.mp4` ([reference](docs/REFERENCE.md#multiple-remote-trailers-trailer_download_mode)), and `SEASON_TRAILERS=true` with `TMDB_API_KEY` for per-season TV trailers ([reference](docs/REFERENCE.md#per-season-trailers)). Existing inline `*-trailer` files (e.g., from Trailarr) are left untouched by default and can be moved into `trailers/` with `reeleel migrate` ([reference](docs/REFERENCE.md#migrating-existing-inline-trailers)).
 
 > [!WARNING]
-> If you choose to supply YouTube cookies for trickier downloads, **never use cookies from your main personal Google account**—use a dedicated throwaway account instead.
-
----
+> If you supply YouTube cookies for tricky downloads, **never use your main personal Google account**—use a disposable account ([cookies & rate-limit guide](docs/REFERENCE.md#cookies--youtube-rate-limit-guidance)).
 
 ## Technical reference
 
-Full documentation—all environment variables, manual candidate selection, the HTTP API ([OpenAPI 3.1](api/openapi.yaml)), Jellyfin webhooks, Docker networking, backups, and troubleshooting—lives in **[docs/REFERENCE.md](docs/REFERENCE.md)**.
+Full configuration variables, candidate selection, HTTP API ([OpenAPI 3.1](api/openapi.yaml)), webhooks, Docker networking, backups, and troubleshooting live in **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 ## License
 

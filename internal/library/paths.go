@@ -97,10 +97,24 @@ func ResolveMediaDir(mediaRoot, itemType, itemPath string) (string, error) {
 // ValidateTrailerDestination ensures trailerDir and finalPath lie safely within mediaRoot
 // and refuses to traverse symlinks outside mediaRoot when writing.
 func ValidateTrailerDestination(mediaRoot, mediaDir, trailerDirName, filename string) (string, string, error) {
+	return validateTrailerDirAndDest(mediaRoot, mediaDir, trailerDirName, filename, false)
+}
+
+// ValidateExistingTrailerDestination ensures trailerDir and finalPath lie safely within mediaRoot
+// for an existing on-disk filename (which may legitimately contain ".." such as ellipses "...").
+func ValidateExistingTrailerDestination(mediaRoot, mediaDir, trailerDirName, filename string) (string, string, error) {
+	return validateTrailerDirAndDest(mediaRoot, mediaDir, trailerDirName, filename, true)
+}
+
+func validateTrailerDirAndDest(mediaRoot, mediaDir, trailerDirName, filename string, allowDotDot bool) (string, string, error) {
 	if err := validateComponent(trailerDirName, "trailer directory name"); err != nil {
 		return "", "", err
 	}
-	if err := validateComponent(filename, "trailer filename"); err != nil {
+	if allowDotDot {
+		if err := validateExistingFilename(filename, "trailer filename"); err != nil {
+			return "", "", err
+		}
+	} else if err := validateComponent(filename, "trailer filename"); err != nil {
 		return "", "", err
 	}
 
@@ -217,19 +231,12 @@ func ValidateInlineTrailerMove(mediaRoot, mediaDir, srcPath, trailerDirName, dst
 		return "", "", fmt.Errorf("%w: source %q is not directly inside %q", ErrPathOutsideRoot, srcPath, resolvedDir)
 	}
 
-	linfo, err := os.Lstat(cleanSrc)
-	if err != nil {
-		return "", "", fmt.Errorf("stat source %q: %w", cleanSrc, err)
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", fmt.Errorf("%w: source %q is a symlink", ErrSymlinkEscape, cleanSrc)
-	}
-	if !linfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("source %q is not a regular file", cleanSrc)
+	if err := verifyRegularSource(cleanSrc); err != nil {
+		return "", "", err
 	}
 
 	effectiveDirName := ResolveExistingTrailerDirName(resolvedDir, trailerDirName)
-	trailerDir, dstPath, err := ValidateTrailerDestination(mediaRoot, resolvedDir, effectiveDirName, dstFilename)
+	trailerDir, dstPath, err := validateTrailerDirAndDest(mediaRoot, resolvedDir, effectiveDirName, dstFilename, true)
 	if err != nil {
 		return "", "", err
 	}
@@ -240,7 +247,52 @@ func ValidateInlineTrailerMove(mediaRoot, mediaDir, srcPath, trailerDirName, dst
 		return "", "", fmt.Errorf("stat destination %q: %w", dstPath, statErr)
 	}
 
+	if entries, readErr := os.ReadDir(resolvedDir); readErr == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == effectiveDirName || !entry.IsDir() {
+				continue
+			}
+			if strings.EqualFold(name, trailerDirName) || strings.EqualFold(name, "trailers") {
+				siblingDst := filepath.Join(resolvedDir, name, dstFilename)
+				if _, statErr := os.Lstat(siblingDst); statErr == nil {
+					return trailerDir, dstPath, fmt.Errorf("%w: %s", ErrDestinationExists, siblingDst)
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return "", "", fmt.Errorf("stat destination %q: %w", siblingDst, statErr)
+				}
+			}
+		}
+	}
+
 	return trailerDir, dstPath, nil
+}
+
+// VerifyPreRename re-checks immediately before os.Rename that srcPath is still a regular
+// non-symlink file and dstPath still does not exist.
+func VerifyPreRename(srcPath, dstPath string) error {
+	if err := verifyRegularSource(filepath.Clean(srcPath)); err != nil {
+		return err
+	}
+	if _, statErr := os.Lstat(dstPath); statErr == nil {
+		return fmt.Errorf("%w: %s", ErrDestinationExists, dstPath)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat destination %q: %w", dstPath, statErr)
+	}
+	return nil
+}
+
+func verifyRegularSource(cleanSrc string) error {
+	linfo, err := os.Lstat(cleanSrc)
+	if err != nil {
+		return fmt.Errorf("stat source %q: %w", cleanSrc, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: source %q is a symlink", ErrSymlinkEscape, cleanSrc)
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", cleanSrc)
+	}
+	return nil
 }
 
 func normalizeItemType(itemType string) (string, error) {
@@ -257,7 +309,14 @@ func normalizeItemType(itemType string) (string, error) {
 }
 
 func validateComponent(val, label string) error {
-	if val == "" || val == "." || val == ".." || strings.ContainsAny(val, `/\`) || strings.Contains(val, "..") {
+	if val == "" || val == "." || val == ".." || strings.ContainsAny(val, `/\`) || strings.Contains(val, "..") || strings.ContainsRune(val, '\x00') {
+		return fmt.Errorf("%w: invalid %s %q", ErrPathOutsideRoot, label, val)
+	}
+	return nil
+}
+
+func validateExistingFilename(val, label string) error {
+	if val == "" || val == "." || val == ".." || strings.ContainsAny(val, `/\`) || strings.ContainsRune(val, '\x00') {
 		return fmt.Errorf("%w: invalid %s %q", ErrPathOutsideRoot, label, val)
 	}
 	return nil

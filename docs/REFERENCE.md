@@ -159,9 +159,9 @@ docker exec reeleel reeleel migrate --dry-run
 docker exec reeleel reeleel migrate --apply
 ```
 
-Optional flags: `--limit N` to cap the number of moved trailer files per run, and repeatable `--item-id <ITEM_ID>` to restrict migration to specific items.
+Optional flags: `--limit N` to cap the number of moved trailer files per run (recommended for large libraries in batches), and repeatable `--item-id <ITEM_ID>` to restrict migration to specific items. You can also call `POST /api/v1/trailers/migrate` directly (`dry_run` defaults to `false` when omitted).
 
-- **What moves**: Root-level inline trailer videos matching the [Local Trailer Detection Rules](#local-trailer-detection-rules) (`*-trailer.<ext>`, `*.trailer.<ext>`, `*_trailer.<ext>`, `* trailer.<ext>`, `trailer.<ext>`) and their same-stem non-video sidecars (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.sup`, `.nfo`, `.bif`, and `-thumb`/`-poster`/`-fanart` images) are atomically renamed into `<mediaDir>/<TRAILER_DIR_NAME>/` with their original filenames preserved. Existing `Trailers/` directory casing is reused if present.
+- **What moves**: Root-level inline trailer videos matching the [Local Trailer Detection Rules](#local-trailer-detection-rules) (`*-trailer.<ext>`, `*.trailer.<ext>`, `*_trailer.<ext>`, `* trailer.<ext>`, `trailer.<ext>`) and their same-stem non-video sidecars (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.sup`, `.nfo`, `.bif`, and `.jpg`/`.jpeg`/`.png`/`.webp`/`.tbn` images including exact-stem, dotted, and `-thumb`/`-poster`/`-fanart` variants) are atomically renamed into `<mediaDir>/<TRAILER_DIR_NAME>/` with their original filenames preserved. Existing `Trailers/` directory casing is reused if present.
 - **Safety guards**: Never overwrites an existing file at the destination (`skipped_conflict`), skips flat directories shared by multiple distinct titles (`skipped_shared_dir`, while allowing multi-version movies in one folder), skips symlinks (`skipped_symlink`), and skips items with active download jobs (`skipped_active_job`).
 - **Sync & refresh**: Updates SQLite local trailer records and asks Jellyfin/Emby to refresh each affected item so stale root paths are cleared.
 
@@ -224,12 +224,20 @@ curl -fsS -X POST \
   "${BASE}/api/v1/scan"
 ```
 
-Preview or apply inline trailer migration into `trailers/`:
+Preview or apply inline trailer migration into `trailers/` (`dry_run` defaults to `false` if omitted; use `"limit"` to batch large libraries):
 ```bash
+# Preview only
 curl -fsS -X POST \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"dry_run":true}' \
+  "${BASE}/api/v1/trailers/migrate"
+
+# Apply moves
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"dry_run":false,"limit":50}' \
   "${BASE}/api/v1/trailers/migrate"
 ```
 
