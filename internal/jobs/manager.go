@@ -386,6 +386,7 @@ func (m *Manager) ResumeYouTube(ctx context.Context) RuntimeStatus {
 
 func (m *Manager) clearBackoff(ctx context.Context, cookiesFP string) {
 	now := m.nowFn()
+	m.persistMu.Lock()
 	m.mu.Lock()
 	m.youtubeBlocked = false
 	m.youtubeBlockReason = ""
@@ -394,12 +395,14 @@ func (m *Manager) clearBackoff(ctx context.Context, cookiesFP string) {
 	m.rateLimitStreak = 0
 	m.cooldownUntil = time.Time{}
 	m.blockedCookiesFP = cookiesFP
+	st := m.backoffSnapshotLocked(false)
 	m.mu.Unlock()
 
-	m.persistBackoff(ctx)
+	m.writeBackoffMetadata(ctx, st)
 	if err := m.db.ReleaseDeferredYouTubeJobs(ctx, now); err != nil && ctx.Err() == nil {
 		m.logger.Warn("failed releasing deferred youtube jobs", "err", m.redactor.Error(err))
 	}
+	m.persistMu.Unlock()
 	m.wake()
 }
 
@@ -916,6 +919,7 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 	}
 
 	if class == downloader.ErrorClassBotBlocked {
+		m.persistMu.Lock()
 		m.mu.Lock()
 		m.rateLimitStreak++
 		cd := m.retry.BotBlockCooldown(m.rateLimitStreak)
@@ -925,7 +929,6 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 		} else {
 			until = m.cooldownUntil
 		}
-		m.youtubeBlocked = true
 		m.youtubeBlockReason = string(downloader.ErrorClassBotBlocked)
 		if m.youtubeBlockedAt.IsZero() {
 			m.youtubeBlockedAt = now
@@ -934,19 +937,26 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 		m.blockedCookiesFP = cookiesFingerprint(m.cfg.CookiesFile)
 		m.lastCookiesCheck = now
 		streak := m.rateLimitStreak
+		st := m.backoffSnapshotLocked(true)
 		m.mu.Unlock()
-
-		m.persistBackoff(parentCtx)
-		m.logger.Warn("youtube bot check detected; pausing youtube queue", "cooldown", cd.String(), "streak", streak, "job_id", job.ID)
 
 		if requeueErr := m.db.RequeueJobDeferred(parentCtx, job.ID, until, redactedMsg, string(class)); requeueErr != nil {
 			m.logger.Error("failed deferring bot-blocked job", "job_id", job.ID, "err", m.redactor.Error(requeueErr))
 		}
+		m.writeBackoffMetadata(parentCtx, st)
+
+		m.mu.Lock()
+		m.youtubeBlocked = true
+		m.mu.Unlock()
+		m.persistMu.Unlock()
+
+		m.logger.Warn("youtube bot check detected; pausing youtube queue", "cooldown", cd.String(), "streak", streak, "job_id", job.ID)
 		return
 	}
 
 	var minNextAt time.Time
 	if class == downloader.ErrorClassRateLimited {
+		m.persistMu.Lock()
 		m.mu.Lock()
 		m.rateLimitStreak++
 		cd := RateLimitCooldown(m.rateLimitStreak)
@@ -959,9 +969,12 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 		m.youtubeLastError = redactedMsg
 		m.blockedCookiesFP = cookiesFingerprint(m.cfg.CookiesFile)
 		m.lastCookiesCheck = now
+		st := m.backoffSnapshotLocked(m.youtubeBlocked)
 		m.mu.Unlock()
 
-		m.persistBackoff(parentCtx)
+		m.writeBackoffMetadata(parentCtx, st)
+		m.persistMu.Unlock()
+
 		m.logger.Warn("youtube rate limit detected; activating cooldown", "cooldown", cd.String(), "job_id", job.ID)
 		minNextAt = until
 	}
@@ -1049,13 +1062,9 @@ func (m *Manager) loadPersistedBackoff(ctx context.Context) {
 	)
 }
 
-func (m *Manager) persistBackoff(ctx context.Context) {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
-
-	m.mu.Lock()
+func (m *Manager) backoffSnapshotLocked(blocked bool) persistedYouTubeBackoff {
 	st := persistedYouTubeBackoff{
-		Blocked:              m.youtubeBlocked,
+		Blocked:              blocked,
 		Reason:               m.youtubeBlockReason,
 		Streak:               m.rateLimitStreak,
 		LastError:            m.youtubeLastError,
@@ -1070,8 +1079,10 @@ func (m *Manager) persistBackoff(ctx context.Context) {
 		t := m.cooldownUntil
 		st.CooldownUntil = &t
 	}
-	m.mu.Unlock()
+	return st
+}
 
+func (m *Manager) writeBackoffMetadata(ctx context.Context, st persistedYouTubeBackoff) {
 	encoded, err := json.Marshal(st)
 	if err != nil {
 		return

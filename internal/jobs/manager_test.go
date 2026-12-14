@@ -851,7 +851,7 @@ func TestManagerBotBlockGlobalPauseCanaryAndVimeoBypass(t *testing.T) {
 		Redactor:   red,
 		PollEvery:  10 * time.Millisecond,
 		RetryPolicy: &RetryPolicy{
-			BotBlockCooldownFn: func(_ int) time.Duration { return 180 * time.Millisecond },
+			BotBlockCooldownFn: func(_ int) time.Duration { return 400 * time.Millisecond },
 		},
 	})
 	if err := mgr.Start(ctx); err != nil {
@@ -1038,7 +1038,7 @@ func TestManagerDiscoveryBotBlockDoesNotPermanentFail(t *testing.T) {
 		Redactor:   red,
 		PollEvery:  10 * time.Millisecond,
 		RetryPolicy: &RetryPolicy{
-			BotBlockCooldownFn: func(_ int) time.Duration { return 150 * time.Millisecond },
+			BotBlockCooldownFn: func(_ int) time.Duration { return 300 * time.Millisecond },
 		},
 	})
 	if err := mgr.Start(ctx); err != nil {
