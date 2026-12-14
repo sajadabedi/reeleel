@@ -68,6 +68,7 @@ func TestRunScanCommandTrailerModeFlag(t *testing.T) {
 	}{
 		{args: []string{"--all", "--trailer-mode", "all"}, want: "all"},
 		{args: []string{"--all", "--trailer-mode=BEST"}, want: "best"},
+		{args: []string{"--all", "--trailer-mode=  BEST "}, want: "best"},
 	} {
 		gotBody = nil
 		if code := runScanCommand(tc.args); code != 0 {
@@ -81,9 +82,23 @@ func TestRunScanCommandTrailerModeFlag(t *testing.T) {
 	for _, badArgs := range [][]string{
 		{"--all", "--trailer-mode"},
 		{"--all", "--trailer-mode=invalid"},
+		{"--all", "--limit"},
+		{"--all", "--limit=0"},
+		{"--all", "--limit=-1"},
+		{"--all", "--bogus"},
 	} {
 		if code := runScanCommand(badArgs); code != 2 {
 			t.Fatalf("bad args %v: expected exit 2, got %d", badArgs, code)
 		}
+	}
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":"invalid_query"}}`))
+	}))
+	defer errSrv.Close()
+	t.Setenv("LISTEN_ADDR", errSrv.Listener.Addr().String())
+	if code := runScanCommand([]string{"--all"}); code != 1 {
+		t.Fatalf("expected exit 1 on HTTP 400 error response, got %d", code)
 	}
 }

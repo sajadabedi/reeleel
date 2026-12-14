@@ -231,7 +231,7 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 			}
 		} else {
 			for _, v := range videos {
-				id, normErr := IdentifyTrailer(v.Key)
+				id, normErr := IdentifyTrailer("https://www.youtube.com/watch?v=" + strings.TrimSpace(v.Key))
 				if normErr != nil {
 					continue
 				}
@@ -306,8 +306,17 @@ func (d *Discoverer) DiscoverWithOptions(ctx context.Context, item jellyfin.Medi
 	}
 	ranked := RankCandidates(mctx, list)
 	if allMode {
+		hasSelectedJellyfin := false
 		for i := range ranked {
-			ranked[i].Selected = !ranked[i].Rejected && hasSource(ranked[i].Sources, "jellyfin")
+			if !ranked[i].Rejected && hasSource(ranked[i].Sources, "jellyfin") {
+				hasSelectedJellyfin = true
+				break
+			}
+		}
+		if hasSelectedJellyfin {
+			for i := range ranked {
+				ranked[i].Selected = !ranked[i].Rejected && hasSource(ranked[i].Sources, "jellyfin")
+			}
 		}
 	}
 	return DiscoveryResult{

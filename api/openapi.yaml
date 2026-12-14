@@ -115,6 +115,8 @@ paths:
                       $ref: "#/components/schemas/ItemRecord"
                   count:
                     type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
   /api/v1/items/{itemId}:
@@ -167,6 +169,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/BadGateway"
   /api/v1/items/{itemId}/download:
     post:
       summary: Queue a trailer download job for an item
@@ -213,6 +217,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "502":
+          $ref: "#/components/responses/BadGateway"
   /api/v1/jobs:
     get:
       summary: List trailer download jobs
@@ -251,6 +259,8 @@ paths:
                       $ref: "#/components/schemas/JobRecord"
                   count:
                     type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
   /api/v1/jobs/{jobId}:
@@ -376,6 +386,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    UnprocessableEntity:
+      description: Item media path cannot be resolved safely
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     BadGateway:
       description: Upstream media server request failed
       content:
@@ -423,7 +439,7 @@ components:
           description: Legacy override; true means full backfill and false means inventory only
         mode:
           type: string
-          enum: [new, all, inventory]
+          enum: [new, all, inventory, off]
           description: Scan behavior; cannot be combined with queue_missing
         trailer_download_mode:
           type: string
@@ -435,6 +451,7 @@ components:
             type: string
         limit:
           type: integer
+          minimum: 0
     ScanSummary:
       type: object
       properties:
@@ -531,12 +548,31 @@ components:
           type: string
         season_number:
           type: integer
+        provider_ids:
+          type: object
+          additionalProperties:
+            type: string
+        remote_trailers:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              url:
+                type: string
         has_local_trailer:
           type: boolean
         local_trailers:
           type: array
           items:
             type: string
+        last_scanned_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     DownloadedTrailerRecord:
       type: object
       properties:
@@ -579,15 +615,17 @@ components:
         item:
           $ref: "#/components/schemas/ItemRecord"
         downloaded_trailer:
-          $ref: "#/components/schemas/DownloadedTrailerRecord"
-          nullable: true
+          anyOf:
+            - $ref: "#/components/schemas/DownloadedTrailerRecord"
+            - type: "null"
         downloaded_trailers:
           type: array
           items:
             $ref: "#/components/schemas/DownloadedTrailerRecord"
         active_job:
-          $ref: "#/components/schemas/JobRecord"
-          nullable: true
+          anyOf:
+            - $ref: "#/components/schemas/JobRecord"
+            - type: "null"
         active_jobs:
           type: array
           items:
@@ -603,12 +641,32 @@ components:
           type: string
         trailer_key:
           type: string
+        sources:
+          type: array
+          items:
+            type: string
+        remote_name:
+          type: string
+        tmdb_type:
+          type: string
+        tmdb_official:
+          type: boolean
+        tmdb_language:
+          type: string
+        tmdb_size:
+          type: integer
         title:
           type: string
         channel:
           type: string
+        uploader:
+          type: string
         duration:
           type: number
+        thumbnail:
+          type: string
+        availability:
+          type: string
         language:
           type: string
         audio_languages:
@@ -622,8 +680,16 @@ components:
           enum: [native, audio_track]
         selected_audio_language:
           type: string
+        is_live:
+          type: boolean
+        live_status:
+          type: string
+        extractor:
+          type: string
         max_height:
           type: integer
+        probe_error:
+          type: string
         score:
           type: integer
         rejected:
@@ -714,13 +780,27 @@ components:
           type: integer
         max_attempts:
           type: integer
+        next_attempt_at:
+          type: string
+          format: date-time
         last_error:
           type: string
         last_error_class:
           type: string
         final_media_path:
           type: string
+        source:
+          type: string
         created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        updated_at:
           type: string
           format: date-time
     StatusResponse:

@@ -508,7 +508,10 @@ func TestHTTPAPIMultiTrailerEndpoints(t *testing.T) {
 		return rec
 	}
 
-	// Validate invalid trailer_download_mode errors on /scan, /candidates, and /download.
+	// Validate invalid limit and trailer_download_mode errors on /scan, /candidates, and /download.
+	if rec := doReq(http.MethodPost, "/api/v1/scan", `{"mode":"all","limit":-1}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_query"`) {
+		t.Fatalf("expected 400 invalid_query on /scan with negative limit, got %d: %s", rec.Code, rec.Body.String())
+	}
 	if rec := doReq(http.MethodPost, "/api/v1/scan", `{"mode":"all","trailer_download_mode":"nope"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_trailer_mode"`) {
 		t.Fatalf("expected 400 invalid_trailer_mode on /scan, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -525,6 +528,9 @@ func TestHTTPAPIMultiTrailerEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("candidates expected 200, got %d: %s", rec.Code, rec.Body.String())
 		}
+		if !strings.Contains(rec.Body.String(), `"resolved_languages":[`) {
+			t.Fatalf("expected non-null resolved_languages array in candidates JSON, got %s", rec.Body.String())
+		}
 		var payload struct {
 			TrailerDownloadMode string                 `json:"trailer_download_mode"`
 			Candidates          []candidates.Candidate `json:"candidates"`
@@ -539,6 +545,17 @@ func TestHTTPAPIMultiTrailerEndpoints(t *testing.T) {
 			if !c.Selected {
 				t.Fatalf("expected every Jellyfin candidate selected in all mode, got %+v", c)
 			}
+		}
+	}
+
+	// GET /candidates with empty resolved languages must emit [] rather than null.
+	{
+		rec := doReq(http.MethodGet, "/api/v1/items/dune-1/candidates?languages=original", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("candidates languages=original expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"resolved_languages":[]`) {
+			t.Fatalf("expected resolved_languages:[] rather than null, got %s", rec.Body.String())
 		}
 	}
 
@@ -623,6 +640,63 @@ func TestHTTPAPIMultiTrailerEndpoints(t *testing.T) {
 		}
 		if sum.TrailerDownloadMode != "best" || sum.AlreadyPresentCount != 1 || sum.QueuedCount != 0 {
 			t.Fatalf("unexpected best-mode scan summary: %+v", sum)
+		}
+	}
+
+	// Conflicting candidate_url and video_id must be rejected with 400 invalid_candidate_url.
+	if rec := doReq(http.MethodPost, "/api/v1/items/dune-1/download", `{"candidate_url":"https://vimeo.com/1084537","video_id":"8g18jFHCLXk","force":true}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_candidate_url"`) {
+		t.Fatalf("expected 400 invalid_candidate_url for conflicting inputs, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Matching candidate_url and video_id succeeds and inherits TrailerName from RemoteTrailers.
+	{
+		rec := doReq(http.MethodPost, "/api/v1/items/dune-1/download", `{"candidate_url":"https://www.youtube.com/watch?v=8g18jFHCLXk","video_id":"8g18jFHCLXk","force":true}`)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for matching candidate_url/video_id, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Job database.JobRecord `json:"job"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Job.TrailerName != "Official Trailer" {
+			t.Fatalf("expected inherited TrailerName %q, got %q", "Official Trailer", payload.Job.TrailerName)
+		}
+	}
+
+	// GET /api/v1/items/dune-1 with multiple downloaded_trailers and active_jobs picks latest downloaded_trailer and first active_job.
+	if err := db.UpsertDownloadedTrailer(ctx, database.DownloadedTrailerRecord{
+		JellyfinItemID: "dune-1",
+		TrailerKey:     "vimeo:1084537",
+		Provider:       "vimeo",
+		VideoID:        "1084537",
+		CandidateURL:   "https://vimeo.com/1084537",
+		TrailerName:    "Teaser",
+		FinalMediaPath: filepath.Join(resolvedMovieDir, "trailers", "Teaser [vimeo-1084537].mp4"),
+		DownloadedAt:   time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	{
+		rec := doReq(http.MethodGet, "/api/v1/items/dune-1", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET item expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail struct {
+			DownloadedTrailer  *database.DownloadedTrailerRecord  `json:"downloaded_trailer"`
+			DownloadedTrailers []database.DownloadedTrailerRecord `json:"downloaded_trailers"`
+			ActiveJob          *database.JobRecord                `json:"active_job"`
+			ActiveJobs         []database.JobRecord               `json:"active_jobs"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if len(detail.DownloadedTrailers) != 2 || detail.DownloadedTrailer == nil || detail.DownloadedTrailer.TrailerKey != "vimeo:1084537" {
+			t.Fatalf("expected latest downloaded_trailer vimeo:1084537 among 2 rows, got %+v (list=%+v)", detail.DownloadedTrailer, detail.DownloadedTrailers)
+		}
+		if len(detail.ActiveJobs) != 2 || detail.ActiveJob == nil || detail.ActiveJob.ID != detail.ActiveJobs[0].ID {
+			t.Fatalf("expected active_job to match active_jobs[0], got active=%+v list=%+v", detail.ActiveJob, detail.ActiveJobs)
 		}
 	}
 }

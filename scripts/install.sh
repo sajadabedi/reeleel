@@ -20,6 +20,10 @@ has_tty() {
   [[ "${NONINTERACTIVE:-0}" != "1" ]] && (: </dev/tty) 2>/dev/null
 }
 
+normalize_flag() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'
+}
+
 read_existing_env_var() {
   local file="$1"
   local key="$2"
@@ -130,6 +134,16 @@ main() {
   local env_tz="${TZ:-}"
   local env_puid="${PUID:-}"
   local env_pgid="${PGID:-}"
+  local env_scan_interval="${SCAN_INTERVAL:-}"
+  local env_startup_delay="${STARTUP_SCAN_DELAY:-}"
+  local env_concurrency="${CONCURRENCY:-}"
+  local env_download_delay="${DOWNLOAD_DELAY:-}"
+  local env_trailer_dir="${TRAILER_DIR_NAME:-}"
+  local env_log_level="${LOG_LEVEL:-}"
+  local env_webhook_secret="${WEBHOOK_SECRET:-}"
+  local env_trailer_filename="${TRAILER_FILENAME:-}"
+  local env_command_timeout="${COMMAND_TIMEOUT:-}"
+  local env_probe_timeout="${PROBE_TIMEOUT:-}"
   local env_service_token="${SERVICE_API_TOKEN:-}"
   local env_image_repo="${IMAGE_REPO:-$DEFAULT_IMAGE_REPO}"
   local env_image_tag="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -165,6 +179,7 @@ main() {
 
   local old_host_media="" old_media_path=""
   local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_mode="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
+  local old_puid="" old_pgid="" old_scan_interval="" old_startup_delay="" old_concurrency="" old_download_delay="" old_trailer_dir="" old_log_level="" old_webhook_secret="" old_trailer_filename="" old_command_timeout="" old_probe_timeout=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
@@ -181,6 +196,18 @@ main() {
     old_port="$(read_existing_env_var "$existing_env" "LISTEN_PORT" || true)"
     old_tz="$(read_existing_env_var "$existing_env" "TZ" || true)"
     old_token="$(read_existing_env_var "$existing_env" "SERVICE_API_TOKEN" || true)"
+    old_puid="$(read_existing_env_var "$existing_env" "PUID" || true)"
+    old_pgid="$(read_existing_env_var "$existing_env" "PGID" || true)"
+    old_scan_interval="$(read_existing_env_var "$existing_env" "SCAN_INTERVAL" || true)"
+    old_startup_delay="$(read_existing_env_var "$existing_env" "STARTUP_SCAN_DELAY" || true)"
+    old_concurrency="$(read_existing_env_var "$existing_env" "CONCURRENCY" || true)"
+    old_download_delay="$(read_existing_env_var "$existing_env" "DOWNLOAD_DELAY" || true)"
+    old_trailer_dir="$(read_existing_env_var "$existing_env" "TRAILER_DIR_NAME" || true)"
+    old_log_level="$(read_existing_env_var "$existing_env" "LOG_LEVEL" || true)"
+    old_webhook_secret="$(read_existing_env_var "$existing_env" "WEBHOOK_SECRET" || true)"
+    old_trailer_filename="$(read_existing_env_var "$existing_env" "TRAILER_FILENAME" || true)"
+    old_command_timeout="$(read_existing_env_var "$existing_env" "COMMAND_TIMEOUT" || true)"
+    old_probe_timeout="$(read_existing_env_var "$existing_env" "PROBE_TIMEOUT" || true)"
   fi
 
   local server_url="${env_server_url:-$(read_existing_env_var "$existing_env" "$url_var" || true)}"
@@ -199,6 +226,7 @@ main() {
     fi
   fi
   if [[ -z "$auto_download_mode" ]]; then
+    legacy_auto_download="$(normalize_flag "$legacy_auto_download")"
     case "$legacy_auto_download" in
       true) auto_download_mode="all" ;;
       false) auto_download_mode="off" ;;
@@ -206,11 +234,15 @@ main() {
       *) die "AUTO_DOWNLOAD must be 'true' or 'false'." ;;
     esac
   fi
+  auto_download_mode="$(normalize_flag "$auto_download_mode")"
   local max_height="${env_max_height:-${old_max_height:-1080}}"
-  local trailer_download_mode="${env_trailer_mode:-${old_trailer_mode:-all}}"
+  local trailer_download_mode
+  trailer_download_mode="$(normalize_flag "${env_trailer_mode:-${old_trailer_mode:-all}}")"
   local trailer_languages="${env_trailer_langs:-${old_trailer_langs:-en}}"
-  local trailer_language_strict="${env_trailer_strict:-${old_trailer_strict:-false}}"
-  local season_trailers="${env_season_trailers:-${old_season_trailers:-false}}"
+  local trailer_language_strict
+  trailer_language_strict="$(normalize_flag "${env_trailer_strict:-${old_trailer_strict:-false}}")"
+  local season_trailers
+  season_trailers="$(normalize_flag "${env_season_trailers:-${old_season_trailers:-false}}")"
   local tmdb_api_key="${env_tmdb_key:-${old_tmdb:-}}"
   local docker_network="${env_docker_net:-${old_net:-}}"
   local listen_port="${env_listen_port:-${old_port:-7890}}"
@@ -218,8 +250,18 @@ main() {
   detected_tz="$(detect_timezone)"
   local tz_val="${env_tz:-${old_tz:-$detected_tz}}"
   local puid pgid
-  puid="${env_puid:-$(id -u)}"
-  pgid="${env_pgid:-$(id -g)}"
+  puid="${env_puid:-${old_puid:-$(id -u)}}"
+  pgid="${env_pgid:-${old_pgid:-$(id -g)}}"
+  local scan_interval="${env_scan_interval:-${old_scan_interval:-30m}}"
+  local startup_scan_delay="${env_startup_delay:-${old_startup_delay:-30s}}"
+  local concurrency="${env_concurrency:-${old_concurrency:-1}}"
+  local download_delay="${env_download_delay:-${old_download_delay:-2m}}"
+  local trailer_dir_name="${env_trailer_dir:-${old_trailer_dir:-trailers}}"
+  local log_level="${env_log_level:-${old_log_level:-info}}"
+  local webhook_secret="${env_webhook_secret:-${old_webhook_secret:-}}"
+  local trailer_filename="${env_trailer_filename:-${old_trailer_filename:-}}"
+  local command_timeout="${env_command_timeout:-${old_command_timeout:-}}"
+  local probe_timeout="${env_probe_timeout:-${old_probe_timeout:-}}"
   local service_token="${env_service_token:-${old_token:-}}"
 
   if has_tty; then
@@ -237,6 +279,8 @@ main() {
     [[ -n "$env_max_height" ]] || max_height="$(prompt_value "Maximum trailer height (720 or 1080)" "$max_height")"
     [[ -n "$env_docker_net" ]] || docker_network="$(prompt_value "External Docker network name if $server_label uses container DNS (optional)" "$docker_network")"
   fi
+
+  auto_download_mode="$(normalize_flag "$auto_download_mode")"
 
   [[ -n "$server_url" ]] || die "$url_var is required."
   [[ -n "$server_key" ]] || die "$key_var is required."
@@ -287,22 +331,34 @@ LISTEN_PORT=${listen_port}
 SERVICE_API_TOKEN=${service_token}
 TMDB_API_KEY=${tmdb_api_key}
 AUTO_DOWNLOAD_MODE=${auto_download_mode}
-SCAN_INTERVAL=30m
-STARTUP_SCAN_DELAY=30s
-CONCURRENCY=1
+SCAN_INTERVAL=${scan_interval}
+STARTUP_SCAN_DELAY=${startup_scan_delay}
+CONCURRENCY=${concurrency}
 MAX_HEIGHT=${max_height}
-DOWNLOAD_DELAY=2m
-TRAILER_DIR_NAME=trailers
+DOWNLOAD_DELAY=${download_delay}
+TRAILER_DIR_NAME=${trailer_dir_name}
 TRAILER_DOWNLOAD_MODE=${trailer_download_mode}
 TRAILER_LANGUAGES=${trailer_languages}
 TRAILER_LANGUAGE_STRICT=${trailer_language_strict}
 SEASON_TRAILERS=${season_trailers}
-LOG_LEVEL=info
+LOG_LEVEL=${log_level}
 TZ=${tz_val}
 DOCKER_NETWORK=${docker_network}
 IMAGE_REPO=${env_image_repo}
 IMAGE_TAG=${env_image_tag}
 EOF
+    if [[ -n "$webhook_secret" ]]; then
+      printf 'WEBHOOK_SECRET=%s\n' "$webhook_secret" >>"$env_tmp"
+    fi
+    if [[ -n "$trailer_filename" ]]; then
+      printf 'TRAILER_FILENAME=%s\n' "$trailer_filename" >>"$env_tmp"
+    fi
+    if [[ -n "$command_timeout" ]]; then
+      printf 'COMMAND_TIMEOUT=%s\n' "$command_timeout" >>"$env_tmp"
+    fi
+    if [[ -n "$probe_timeout" ]]; then
+      printf 'PROBE_TIMEOUT=%s\n' "$probe_timeout" >>"$env_tmp"
+    fi
   )
   chmod 600 "$env_tmp"
   mv "$env_tmp" "${install_dir}/.env"

@@ -736,6 +736,9 @@ func TestMultiTrailerAllModeIntegration(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	if counts[database.JobStateCompleted] != 5 || counts[database.JobStateFailed] != 2 {
+		t.Fatalf("expected 5 completed and 2 failed jobs after rescan, got %+v", counts)
+	}
 	if _, statErr := os.Stat(deletedPath); statErr != nil {
 		t.Fatalf("expected deleted trailer %q restored after rescan: %v", deletedPath, statErr)
 	}

@@ -311,20 +311,18 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 
 		hasLocal := len(localTrailers) > 0
-		var localIdx jobs.LocalTrailerIndex
-		if trailerMode == config.TrailerDownloadModeAll {
-			reconciled, recErr := jobs.ReconcileDownloadedTrailers(ctx, s.db, item.Id, localTrailers)
-			if recErr != nil {
-				s.logger.Warn("failed reconciling downloaded trailers", "item_id", item.Id, "err", s.redactor.Error(recErr))
-			} else {
-				localIdx = reconciled
-			}
+		localIdx, recErr := jobs.ReconcileDownloadedTrailers(ctx, s.db, item.Id, localTrailers)
+		if recErr != nil {
+			s.logger.Warn("failed reconciling downloaded trailers", "item_id", item.Id, "err", s.redactor.Error(recErr))
+			continue
 		}
 
 		wasKnown := true
+		var prevItem *database.ItemRecord
 		prevRemoteKeys := make(map[string]struct{})
-		if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil {
-			prevItem, getErr := s.db.GetItem(ctx, item.Id)
+		if opts.OnlyNew && !itemBaselineOnly {
+			var getErr error
+			prevItem, getErr = s.db.GetItem(ctx, item.Id)
 			if errors.Is(getErr, database.ErrNotFound) {
 				wasKnown = false
 			} else if getErr != nil {
@@ -365,56 +363,68 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 					continue
 				}
 
-				if opts.OnlyNew && !itemBaselineOnly && summary.QueueMissing && s.queuer != nil && !wasKnown && opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
-					summary.MissingCount++
-					summary.MissingTrailersCount += len(missingCands)
-					continue
-				}
-				if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
-					s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
-					continue
-				}
-
 				summary.MissingCount++
 				summary.MissingTrailersCount += len(missingCands)
 				if !summary.QueueMissing || s.queuer == nil {
+					if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+						s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+					}
+					continue
+				}
+
+				if opts.OnlyNew && itemBaselineOnly {
+					if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+						s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+						continue
+					}
+					summary.SkippedNotNew++
 					continue
 				}
 
 				toQueue := missingCands
-				if opts.OnlyNew {
-					if itemBaselineOnly {
+				if opts.OnlyNew && wasKnown {
+					var newlyAdded []candidates.RemoteTrailerCandidate
+					for _, rc := range missingCands {
+						if _, seen := prevRemoteKeys[rc.Identity.CanonicalKey]; !seen {
+							newlyAdded = append(newlyAdded, rc)
+						}
+					}
+					if len(newlyAdded) == 0 {
+						if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+							s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+							continue
+						}
 						summary.SkippedNotNew++
 						continue
 					}
-					if wasKnown {
-						var newlyAdded []candidates.RemoteTrailerCandidate
-						if hasLocal {
-							for _, rc := range missingCands {
-								if _, seen := prevRemoteKeys[rc.Identity.CanonicalKey]; !seen {
-									newlyAdded = append(newlyAdded, rc)
-								}
-							}
-						}
-						if len(newlyAdded) == 0 {
-							summary.SkippedNotNew++
-							continue
-						}
-						toQueue = newlyAdded
-					}
+					toQueue = newlyAdded
 				}
 
-				if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
-					continue
-				}
 				if _, dupDir := queuedDirs[mediaDir]; dupDir {
+					if opts.OnlyNew && !wasKnown {
+						continue
+					}
+					if opts.OnlyNew && prevItem != nil {
+						rec.RemoteTrailers = prevItem.RemoteTrailers
+					}
+					if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+						s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
+						continue
+					}
 					summary.SkippedDuplicateDir++
 					continue
 				}
 
 				dirTouched := false
-				for _, rc := range toQueue {
+				queuedForItem := 0
+				deferredKeys := make(map[string]struct{})
+				for idx, rc := range toQueue {
 					if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
+						if opts.OnlyNew {
+							for _, rem := range toQueue[idx:] {
+								deferredKeys[rem.Identity.CanonicalKey] = struct{}{}
+							}
+						}
 						break
 					}
 					_, qErr := s.queuer.Enqueue(ctx, jobs.EnqueueRequest{
@@ -443,10 +453,21 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 						continue
 					}
 					dirTouched = true
+					queuedForItem++
 					summary.QueuedCount++
 				}
 				if dirTouched {
 					queuedDirs[mediaDir] = struct{}{}
+				}
+
+				if opts.OnlyNew && len(deferredKeys) > 0 {
+					if !wasKnown && queuedForItem == 0 {
+						continue
+					}
+					rec.RemoteTrailers = filterOutRemoteKeys(rec.RemoteTrailers, deferredKeys)
+				}
+				if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
+					s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
 				}
 				continue
 			}
@@ -684,4 +705,20 @@ func hasPotentialCandidate(item jellyfin.MediaItem, tmdbEnabled bool) bool {
 		return item.IndexNumber != nil && *item.IndexNumber > 0
 	}
 	return true
+}
+
+func filterOutRemoteKeys(trailers []database.RemoteTrailerRecord, skipKeys map[string]struct{}) []database.RemoteTrailerRecord {
+	if len(skipKeys) == 0 || len(trailers) == 0 {
+		return trailers
+	}
+	kept := make([]database.RemoteTrailerRecord, 0, len(trailers))
+	for _, rt := range trailers {
+		if id, err := candidates.IdentifyTrailer(rt.Url); err == nil {
+			if _, skip := skipKeys[id.CanonicalKey]; skip {
+				continue
+			}
+		}
+		kept = append(kept, rt)
+	}
+	return kept
 }

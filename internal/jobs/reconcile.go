@@ -42,6 +42,15 @@ func ReconcileDownloadedTrailers(ctx context.Context, db *database.DB, itemID st
 		PathByToken: make(map[string]string),
 	}
 
+	// Index disk filename tokens first so callers retain disk-token visibility even if DB queries fail.
+	for _, p := range localTrailers {
+		if tok, ok := library.ExtractTrailerFileToken(filepath.Base(p)); ok {
+			if _, exists := idx.PathByToken[tok]; !exists {
+				idx.PathByToken[tok] = p
+			}
+		}
+	}
+
 	if db != nil {
 		records, err := db.ListDownloadedTrailers(ctx, itemID)
 		if err != nil {
@@ -76,12 +85,5 @@ func ReconcileDownloadedTrailers(ctx context.Context, db *database.DB, itemID st
 		}
 	}
 
-	for _, p := range localTrailers {
-		if tok, ok := library.ExtractTrailerFileToken(filepath.Base(p)); ok {
-			if _, exists := idx.PathByToken[tok]; !exists {
-				idx.PathByToken[tok] = p
-			}
-		}
-	}
 	return idx, nil
 }

@@ -103,11 +103,16 @@ func ExtractTrailerFileToken(filename string) (string, bool) {
 	if len(match) != 2 {
 		return "", false
 	}
-	return match[1], true
+	tok := match[1]
+	if !strings.HasPrefix(tok, "youtube-") {
+		tok = strings.ToLower(tok)
+	}
+	return tok, true
 }
 
 // BuildTrailerFilename formats a safe destination filename. When allowMultiple is true and fileToken
-// is non-empty, it produces "<sanitized label> [<fileToken>].<ext>"; otherwise it returns defaultFilename.
+// is non-empty, it produces "<sanitized label> [<fileToken>].<ext>" capped to 255 UTF-8 bytes;
+// otherwise it returns defaultFilename.
 func BuildTrailerFilename(defaultFilename, trailerName, fileToken string, allowMultiple bool) string {
 	token := strings.TrimSpace(fileToken)
 	if !allowMultiple || token == "" {
@@ -123,17 +128,24 @@ func BuildTrailerFilename(defaultFilename, trailerName, fileToken string, allowM
 		defaultStem = "Official Trailer"
 	}
 
-	label := sanitizeTrailerLabel(trailerName)
+	// Reserve room for any extension swap (e.g. .mpeg/.webm) so the final filename stays <= 255 bytes.
+	maxExtBytes := max(len(ext), 5)
+	maxLabelBytes := min(180, 255-len(" [")-len(token)-len("]")-maxExtBytes)
+	if maxLabelBytes < 1 {
+		maxLabelBytes = 1
+	}
+
+	label := sanitizeTrailerLabel(trailerName, maxLabelBytes)
 	if label == "" {
-		label = sanitizeTrailerLabel(defaultStem)
+		label = sanitizeTrailerLabel(defaultStem, maxLabelBytes)
 	}
 	if label == "" {
-		label = "Official Trailer"
+		label = sanitizeTrailerLabel("Trailer", maxLabelBytes)
 	}
 	return fmt.Sprintf("%s [%s]%s", label, token, ext)
 }
 
-func sanitizeTrailerLabel(raw string) string {
+func sanitizeTrailerLabel(raw string, maxBytes int) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -167,14 +179,20 @@ func sanitizeTrailerLabel(raw string) string {
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
 	cleaned = strings.Trim(cleaned, " .-")
 
-	runes := []rune(cleaned)
-	if len(runes) > 80 {
-		cleaned = strings.Trim(string(runes[:80]), " .-")
+	var trunc strings.Builder
+	runeCount := 0
+	for _, r := range cleaned {
+		if runeCount >= 80 {
+			break
+		}
+		rBytes := len(string(r))
+		if maxBytes > 0 && trunc.Len()+rBytes > maxBytes {
+			break
+		}
+		trunc.WriteRune(r)
+		runeCount++
 	}
-	if cleaned == "" || cleaned == "." || cleaned == ".." {
-		return ""
-	}
-	// Trim any lingering control/space boundaries if truncation split combining characters.
+	cleaned = trunc.String()
 	cleaned = strings.TrimFunc(cleaned, func(r rune) bool {
 		return unicode.IsSpace(r) || r == '.' || r == '-'
 	})

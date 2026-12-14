@@ -565,4 +565,38 @@ func TestDiscoverAllModeSelectsAndProbesAllJellyfinCandidates(t *testing.T) {
 	if jfSelected != 10 {
 		t.Fatalf("expected 10 selected Jellyfin candidates, got %d", jfSelected)
 	}
+
+	t.Run("all mode preserves TMDb fallback selection when all Jellyfin candidates are rejected", func(t *testing.T) {
+		discFallback := NewDiscovererWithOptions(DiscovererOptions{
+			Prober: NewProber(fakeProbeRunner{
+				responses: map[string]struct {
+					stdout string
+					stderr string
+					err    error
+				}{
+					"https://www.youtube.com/watch?v=BADREACTION": {
+						stdout: `{"id":"BADREACTION","title":"Dune Trailer Reaction","channel":"Reactor","duration":180,"language":"en","height":1080}`,
+					},
+					"https://www.youtube.com/watch?v=TMDBONLY001": {
+						stdout: `{"id":"TMDBONLY001","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":180,"language":"en","height":1080}`,
+					},
+				},
+			}, "yt-dlp", "", config.NewRedactor()),
+			TMDB: tmdb,
+		})
+		res, err := discFallback.DiscoverWithOptions(context.Background(), jellyfin.MediaItem{
+			Id:             "jf-all-fallback",
+			Name:           "Dune",
+			Type:           "Movie",
+			ProviderIds:    map[string]string{"Tmdb": "438631"},
+			RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Reaction", Url: "https://www.youtube.com/watch?v=BADREACTION"}},
+		}, DiscoverOptions{TrailerDownloadMode: config.TrailerDownloadModeAll})
+		if err != nil {
+			t.Fatal(err)
+		}
+		best, err := SelectBest(res.Candidates)
+		if err != nil || best.VideoID != "TMDBONLY001" {
+			t.Fatalf("expected TMDb fallback candidate selected when all Jellyfin candidates rejected, got best=%+v err=%v", best, err)
+		}
+	})
 }

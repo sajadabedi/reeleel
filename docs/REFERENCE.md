@@ -85,7 +85,7 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 | `TRAILER_DOWNLOAD_MODE` | `all` | Per-item trailer mode: `all` downloads every distinct remote trailer URL listed by your media server with unique filenames; `best` downloads only the single highest-scoring trailer |
 | `TRAILER_LANGUAGES` | `en` | Ordered comma-separated preferred BCP-47 language tags and/or `original` (e.g., `de,en`, `pt-BR,en`, `original,en`) |
 | `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
-| `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/Official Trailer.mp4`); requires `TMDB_API_KEY` for automatic discovery |
+| `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/<Title> [<provider>-<id>].mp4` in `all` mode, or `TRAILER_FILENAME` in `best` mode); requires `TMDB_API_KEY` for automatic discovery |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
 | `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
@@ -118,10 +118,10 @@ By default (`TRAILER_DOWNLOAD_MODE=all`), Reeleel downloads **every distinct rem
 - **TMDb fallback**: When `RemoteTrailers` has no valid entries and `TMDB_API_KEY` is configured, Reeleel falls back to selecting the best TMDb candidate (saved with its `[youtube-<id>]` filename token in `all` mode).
 - **Single-trailer `best` mode**: Set `TRAILER_DOWNLOAD_MODE=best` (or pass `"trailer_download_mode": "best"` per scan/API call, or `--trailer-mode best` on `reeleel scan`) to download only the single highest-scoring candidate to `TRAILER_FILENAME` and skip any item that already has a local trailer.
 - **API support**:
-  - `POST /api/v1/scan` accepts `"trailer_download_mode": "all" | "best"` and returns `trailer_download_mode` and `missing_trailers_count`.
+  - `POST /api/v1/scan` accepts `"trailer_download_mode": "all" | "best"` and returns `trailer_download_mode` and `missing_trailers_count`. In `all` mode, missing valid Jellyfin `RemoteTrailers` are queued directly without `yt-dlp` pre-probing or scoring (using `TRAILER_LANGUAGES` during download to choose YouTube multi-language audio tracks, or for TMDb fallback when `RemoteTrailers` is empty).
   - `GET /api/v1/items/{itemId}` returns `downloaded_trailers` and `active_jobs` arrays alongside `downloaded_trailer` and `active_job`.
-  - `GET /api/v1/items/{itemId}/candidates?trailer_download_mode=all|best` marks all valid Jellyfin candidates `selected: true` in `all` mode.
-  - `POST /api/v1/items/{itemId}/download` queues all missing distinct remote trailers in `all` mode (returning `jobs`, `count`, `skipped_existing_count`, `skipped_active_count`, plus `job` for compatibility) or a single trailer in `best` mode / when `candidate_url` or `video_id` is specified.
+  - `GET /api/v1/items/{itemId}/candidates?trailer_download_mode=all|best` probes and scores candidates, marking all non-rejected Jellyfin candidates `selected: true` in `all` mode (falling back to the top TMDb candidate if all Jellyfin links are rejected).
+  - `POST /api/v1/items/{itemId}/download` queues all missing distinct remote trailers directly in `all` mode (returning `jobs`, `count`, `skipped_existing_count`, `skipped_active_count`, plus `job` for compatibility) or a single trailer in `best` mode / when `candidate_url` or `video_id` is specified.
 
 ---
 
@@ -143,7 +143,7 @@ In `best` mode (and during TMDb fallback when `RemoteTrailers` is empty), Reelee
 
 Set `SEASON_TRAILERS=true` alongside `TMDB_API_KEY` to download and organize trailers per TV season:
 
-- **Storage & media server support**: Each season trailer is saved inside the season's folder at `<SeriesDir>/Season XX/trailers/Official Trailer.mp4`, which Jellyfin and Emby index natively as season trailers.
+- **Storage & media server support**: Each season trailer is saved inside the season's folder at `<SeriesDir>/Season XX/trailers/` (named `<Title> [<provider>-<id>].mp4` in `all` mode or `TRAILER_FILENAME`, default `Official Trailer.mp4`, in `best` mode), which Jellyfin and Emby index natively as season trailers.
 - **TMDb discovery**: Media server metadata plugins usually do not populate `RemoteTrailers` on `Season` items, so Reeleel inherits the parent series's TMDb ID and queries `/tv/{series_id}/season/{season_number}/videos` (falling back to season-named videos on `/tv/{series_id}/videos` when season-level videos are absent).
 - **Requirements & exclusions**: Only seasons backed by a real folder on disk (`LocationType != Virtual`) with a positive season number are auto-scanned; virtual seasons and `Season 0` (`Specials`) are skipped automatically.
 - **Safe `AUTO_DOWNLOAD_MODE=new` rollout**: Enabling `SEASON_TRAILERS=true` on an existing `new`-mode library records a separate `season_baseline_completed` checkpoint on the first scan so old seasons are inventoried without flooding YouTube. Use `reeleel scan --all` (or `AUTO_DOWNLOAD_MODE=all`) to backfill missing seasons.
@@ -198,7 +198,7 @@ curl -fsS -X POST \
   "${BASE}/api/v1/items/<ITEM_ID>/download"
 ```
 
-Batch backfill (first 5 missing items):
+Batch backfill (cap at 5 queued trailer download jobs; caps items in `best` mode):
 ```bash
 curl -fsS -X POST \
   -H "Authorization: Bearer ${TOKEN}" \

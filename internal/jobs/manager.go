@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -215,9 +216,7 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 			return database.JobRecord{}, err
 		}
 		candidateURL = id.NormalizedURL
-		if videoID == "" {
-			videoID = id.YouTubeID
-		}
+		videoID = id.YouTubeID
 		if trailerKey == "" {
 			trailerKey = id.CanonicalKey
 		}
@@ -239,13 +238,6 @@ func (m *Manager) Enqueue(ctx context.Context, req EnqueueRequest) (database.Job
 	}
 	if downloadMode != config.TrailerDownloadModeAll && downloadMode != config.TrailerDownloadModeBest {
 		return database.JobRecord{}, fmt.Errorf("trailer_download_mode must be one of all, best; got %q", downloadMode)
-	}
-	if downloadMode == config.TrailerDownloadModeBest {
-		if active, activeErr := m.db.GetActiveJobForItem(ctx, req.ItemID); activeErr == nil && active != nil {
-			return database.JobRecord{}, database.ErrActiveJobExists
-		} else if activeErr != nil && !errors.Is(activeErr, database.ErrNotFound) {
-			return database.JobRecord{}, activeErr
-		}
 	}
 
 	maxHeight := req.MaxHeight
@@ -411,13 +403,16 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 
 	// Re-check local trailers and reconcile DB provenance with disk state.
 	existing, detectErr := library.DetectLocalTrailers(mediaDir, m.cfg.TrailerDirName)
-	var localIdx LocalTrailerIndex
-	if detectErr == nil {
-		if reconciled, rErr := ReconcileDownloadedTrailers(jobCtx, m.db, itemRec.JellyfinID, existing); rErr == nil {
-			localIdx = reconciled
-		}
+	if detectErr != nil {
+		m.handleJobFailure(parentCtx, job, detectErr, "")
+		return
 	}
-	if detectErr == nil && len(existing) > 0 && !job.Force {
+	localIdx, rErr := ReconcileDownloadedTrailers(jobCtx, m.db, itemRec.JellyfinID, existing)
+	if rErr != nil {
+		m.handleJobFailure(parentCtx, job, rErr, "")
+		return
+	}
+	if len(existing) > 0 && !job.Force {
 		if !allowMultiple || job.CandidateURL == "" {
 			_ = m.db.UpdateItemLocalTrailers(jobCtx, itemRec.JellyfinID, existing)
 			if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateCompleted, "", "", existing[0]); err != nil {
@@ -553,6 +548,7 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		return
 	}
 
+	oldPath, hadOld := localIdx.Find(trailerID)
 	res, err := m.downloader.ValidateAndCommit(jobCtx, dlReq, staged)
 	if err != nil {
 		if errors.Is(err, downloader.ErrLocalTrailerExists) {
@@ -586,6 +582,15 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		m.rateLimitStreak = 0
 		m.cooldownUntil = time.Time{}
 		m.mu.Unlock()
+	}
+
+	if job.Force && allowMultiple && hadOld && filepath.Clean(oldPath) != filepath.Clean(res.FinalPath) {
+		if isSafeRegularFileInDir(mediaDir, oldPath) {
+			if rmErr := os.Remove(oldPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				log.Warn("failed to remove superseded trailer file", "path", oldPath, "err", rmErr)
+			}
+		}
+		_ = m.db.DeleteDownloadedTrailersByPath(jobCtx, itemRec.JellyfinID, oldPath)
 	}
 
 	if err := m.db.UpdateJobState(jobCtx, job.ID, database.JobStateRefreshing, candidateURL, videoID, res.FinalPath); err != nil {
@@ -812,4 +817,30 @@ func newJobID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return "job_" + hex.EncodeToString(b[:])
+}
+
+func isSafeRegularFileInDir(mediaDir, target string) bool {
+	cleanBase := filepath.Clean(strings.TrimSpace(mediaDir))
+	cleanTarget := filepath.Clean(strings.TrimSpace(target))
+	if cleanBase == "." || cleanBase == "" || cleanTarget == "." || cleanTarget == "" {
+		return false
+	}
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	info, err := os.Lstat(cleanTarget)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	evalBase, err := filepath.EvalSymlinks(cleanBase)
+	if err != nil {
+		return false
+	}
+	evalDir, err := filepath.EvalSymlinks(filepath.Dir(cleanTarget))
+	if err != nil {
+		return false
+	}
+	evalRel, err := filepath.Rel(evalBase, evalDir)
+	return err == nil && evalRel != ".." && !strings.HasPrefix(evalRel, ".."+string(filepath.Separator))
 }

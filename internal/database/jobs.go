@@ -112,6 +112,46 @@ func (d *DB) CreateJob(ctx context.Context, job JobRecord) (JobRecord, error) {
 		return JobRecord{}, err
 	}
 
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return JobRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if !job.State.IsTerminal() {
+		rows, qErr := tx.QueryContext(ctx, `
+SELECT trailer_key, download_mode
+FROM jobs
+WHERE jellyfin_item_id = ?
+  AND state IN ('queued','probing','downloading','validating','refreshing');`, job.JellyfinItemID)
+		if qErr != nil {
+			return JobRecord{}, qErr
+		}
+		conflict := false
+		for rows.Next() {
+			var existingKey, existingMode string
+			if scanErr := rows.Scan(&existingKey, &existingMode); scanErr != nil {
+				_ = rows.Close()
+				return JobRecord{}, scanErr
+			}
+			if job.DownloadMode == "best" || existingMode == "best" ||
+				job.TrailerKey == "" || existingKey == "" ||
+				existingKey == job.TrailerKey {
+				conflict = true
+				break
+			}
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return JobRecord{}, closeErr
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return JobRecord{}, rowsErr
+		}
+		if conflict {
+			return JobRecord{}, ErrActiveJobExists
+		}
+	}
+
 	const q = `
 INSERT INTO jobs (
 	id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id, trailer_key, trailer_name, download_mode,
@@ -120,7 +160,7 @@ INSERT INTO jobs (
 	created_at, started_at, completed_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?);`
 
-	_, err = d.sql.ExecContext(ctx, q,
+	_, err = tx.ExecContext(ctx, q,
 		job.ID, job.JellyfinItemID, job.ItemName, job.ItemType, job.CandidateURL, job.YouTubeVideoID, job.TrailerKey, job.TrailerName, job.DownloadMode,
 		string(job.State), job.Priority, job.ItemDateCreated, forceInt, job.MaxHeight, string(langsBytes), strictInt, job.AttemptCount, job.MaxAttempts, formatTime(job.NextAttemptAt),
 		job.LastError, job.LastErrorClass, job.FinalMediaPath, job.Source,
@@ -130,6 +170,9 @@ INSERT INTO jobs (
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return JobRecord{}, ErrActiveJobExists
 		}
+		return JobRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return JobRecord{}, err
 	}
 	return job, nil

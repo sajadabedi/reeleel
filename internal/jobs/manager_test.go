@@ -386,12 +386,6 @@ func TestManagerAllModeMultiTrailerPacingFailureIsolationAndPreservation(t *test
 	}
 
 	var mu sync.Mutex
-	curTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return curTime
-	}
 
 	cfg := config.Config{
 		JellyfinURL:         "http://localhost:8096",
@@ -450,7 +444,6 @@ func TestManagerAllModeMultiTrailerPacingFailureIsolationAndPreservation(t *test
 				if strings.Contains(target, "youtube.com") {
 					mu.Lock()
 					ytDownloadStarts = append(ytDownloadStarts, time.Now())
-					// Advance simulated clock past DownloadDelay? No, use real wall clock by updating curTime via time.Now inside test!
 					mu.Unlock()
 				}
 				if strings.Contains(target, "BROKENVIDEO") {
@@ -472,8 +465,6 @@ func TestManagerAllModeMultiTrailerPacingFailureIsolationAndPreservation(t *test
 			return nil, nil, errors.New("unexpected")
 		},
 	}
-	_ = nowFn
-
 	red := config.NewRedactor()
 	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
 	mgr := NewManager(ManagerOptions{
@@ -606,5 +597,135 @@ func TestManagerAllModeMultiTrailerPacingFailureIsolationAndPreservation(t *test
 	jf.mu.Unlock()
 	if refreshCount != 3 {
 		t.Fatalf("expected 3 Jellyfin refreshes (one per downloaded trailer), got %d", refreshCount)
+	}
+}
+
+func TestManagerForceReplaceRemovesSupersededFileAndStaleProvenance(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "VimeoMovie (2022)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedMovieDir, _ := filepath.EvalSymlinks(movieDir)
+	trailerDir := filepath.Join(resolvedMovieDir, "trailers")
+	if err := os.MkdirAll(trailerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an existing v0.5.1 Official Trailer.mp4 migrated under url:https://vimeo.com/1084537
+	// alongside an unrelated manual trailer that must stay preserved.
+	legacyFile := filepath.Join(trailerDir, "Official Trailer.mp4")
+	manualFile := filepath.Join(resolvedMovieDir, "VimeoMovie (2022)-trailer.mp4")
+	if err := os.WriteFile(legacyFile, []byte("legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manualFile, []byte("manual"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		ListenAddr:          ":7890",
+		Concurrency:         1,
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		CommandTimeout:      time.Minute,
+		ProbeTimeout:        10 * time.Second,
+		TZ:                  "UTC",
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.UpsertDownloadedTrailer(ctx, database.DownloadedTrailerRecord{
+		JellyfinItemID: "mv-vm",
+		TrailerKey:     "url:https://vimeo.com/1084537",
+		Provider:       "url",
+		CandidateURL:   "https://vimeo.com/1084537",
+		FinalMediaPath: legacyFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"mv-vm": {
+				Id:   "mv-vm",
+				Name: "VimeoMovie",
+				Type: "Movie",
+				Path: filepath.Join(movieDir, "VimeoMovie (2022).mkv"),
+			},
+		},
+	}
+
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						staged := strings.ReplaceAll(args[i+1], "%(ext)s", "mp4")
+						_ = os.WriteFile(staged, []byte("new-bytes"), 0o644)
+						return []byte(staged + "\n"), nil, nil
+					}
+				}
+			}
+			if name == "ffprobe" {
+				return []byte(`{"format":{"duration":"90.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+
+	red := config.NewRedactor()
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := NewManager(ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   jf,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  10 * time.Millisecond,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	job, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID:       "mv-vm",
+		ItemName:     "VimeoMovie",
+		ItemType:     "Movie",
+		CandidateURL: "https://player.vimeo.com/video/1084537",
+		TrailerName:  "Vimeo Trailer",
+		DownloadMode: config.TrailerDownloadModeAll,
+		Force:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForJobState(t, db, job.ID, database.JobStateCompleted)
+	if filepath.Base(done.FinalMediaPath) != "Vimeo Trailer [vimeo-1084537].mp4" {
+		t.Fatalf("unexpected replaced path: %q", done.FinalMediaPath)
+	}
+	if _, err := os.Stat(legacyFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected superseded legacy file removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(manualFile); err != nil {
+		t.Fatalf("expected manual sibling trailer preserved, err=%v", err)
+	}
+	rows, err := db.ListDownloadedTrailers(ctx, "mv-vm")
+	if err != nil || len(rows) != 1 || rows[0].TrailerKey != "vimeo:1084537" {
+		t.Fatalf("expected only new vimeo:1084537 provenance row remaining, got %+v err=%v", rows, err)
 	}
 }

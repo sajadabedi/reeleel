@@ -356,6 +356,22 @@ func (d *DB) UpsertDownloadedTrailer(ctx context.Context, rec DownloadedTrailerR
 		rec.VideoID = rec.YouTubeVideoID
 	}
 
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if rec.FinalMediaPath != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM downloaded_trailers WHERE jellyfin_item_id = ? AND final_media_path = ? AND trailer_key != ?;`,
+			rec.JellyfinItemID, rec.FinalMediaPath, rec.TrailerKey,
+		); err != nil {
+			return err
+		}
+	}
+
 	const q = `
 INSERT INTO downloaded_trailers (
 	jellyfin_item_id, trailer_key, provider, video_id, youtube_video_id, candidate_url, trailer_name,
@@ -376,12 +392,14 @@ ON CONFLICT(jellyfin_item_id, trailer_key) DO UPDATE SET
 	audio_codec = excluded.audio_codec,
 	size_bytes = excluded.size_bytes,
 	downloaded_at = excluded.downloaded_at;`
-	_, err := d.sql.ExecContext(ctx, q,
+	if _, err := tx.ExecContext(ctx, q,
 		rec.JellyfinItemID, rec.TrailerKey, rec.Provider, rec.VideoID, rec.YouTubeVideoID, rec.CandidateURL, rec.TrailerName,
 		rec.FinalMediaPath, rec.Language, rec.Width, rec.Height, rec.DurationSeconds, rec.VideoCodec, rec.AudioCodec,
 		rec.SizeBytes, formatTime(rec.DownloadedAt),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetDownloadedTrailer fetches the most recent provenance record for an item if one exists.
@@ -434,6 +452,16 @@ func (d *DB) DeleteDownloadedTrailer(ctx context.Context, jellyfinID, trailerKey
 		ctx,
 		`DELETE FROM downloaded_trailers WHERE jellyfin_item_id = ? AND trailer_key = ?`,
 		jellyfinID, trailerKey,
+	)
+	return err
+}
+
+// DeleteDownloadedTrailersByPath deletes any downloaded trailer provenance rows for jellyfinID pointing to finalMediaPath.
+func (d *DB) DeleteDownloadedTrailersByPath(ctx context.Context, jellyfinID, finalMediaPath string) error {
+	_, err := d.sql.ExecContext(
+		ctx,
+		`DELETE FROM downloaded_trailers WHERE jellyfin_item_id = ? AND final_media_path = ?`,
+		jellyfinID, finalMediaPath,
 	)
 	return err
 }

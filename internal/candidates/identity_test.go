@@ -72,6 +72,19 @@ func TestIdentifyTrailerProvidersAndNormalization(t *testing.T) {
 		if unlistedPath.CanonicalKey != "vimeo:1084537" || unlistedPath.NormalizedURL != "https://vimeo.com/1084537/abc123def" {
 			t.Fatalf("expected unlisted path hash preserved: %+v", unlistedPath)
 		}
+
+		for _, raw := range []string{
+			"https://player.vimeo.com/video/1084537/abc123def",
+			"https://vimeo.com/manage/videos/1084537/abc123def",
+		} {
+			got, err := IdentifyTrailer(raw)
+			if err != nil {
+				t.Fatalf("IdentifyTrailer(%q) failed: %v", raw, err)
+			}
+			if got.CanonicalKey != "vimeo:1084537" || got.NormalizedURL != "https://vimeo.com/1084537/abc123def" {
+				t.Fatalf("IdentifyTrailer(%q) expected unlisted hash preserved, got %+v", raw, got)
+			}
+		}
 	})
 
 	t.Run("dailymotion URL variants", func(t *testing.T) {
@@ -130,6 +143,18 @@ func TestIdentifyTrailerProvidersAndNormalization(t *testing.T) {
 		if c.CanonicalKey == a.CanonicalKey || c.FileToken == a.FileToken {
 			t.Fatalf("expected distinct generic URLs to have distinct identities, got %+v vs %+v", a, c)
 		}
+
+		encA, err := IdentifyTrailer("https://example.com/a%2Fb/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		encB, err := IdentifyTrailer("https://example.com/a%2Fb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if encA.CanonicalKey != encB.CanonicalKey || encA.FileToken != encB.FileToken {
+			t.Fatalf("expected percent-encoded trailing slash canonicalized identically: %+v vs %+v", encA, encB)
+		}
 	})
 
 	t.Run("rejects invalid inputs", func(t *testing.T) {
@@ -147,7 +172,7 @@ func TestDeduplicateRemoteTrailers(t *testing.T) {
 		{Name: "Official Trailer", Url: "https://www.youtube.com/watch?v=8g18jFHCLXk"},
 		{Name: "Bad URL", Url: "ftp://example.com/bad.mp4"},
 		{Name: "Teaser Trailer", Url: "https://player.vimeo.com/video/1084537"},
-		{Name: "Teaser Mirror", Url: "https://vimeo.com/channels/staffpicks/1084537"},
+		{Name: "Teaser Mirror", Url: "https://vimeo.com/manage/videos/1084537/unlisted99"},
 		{Name: "Direct Clip", Url: "https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4"},
 	}
 
@@ -158,8 +183,8 @@ func TestDeduplicateRemoteTrailers(t *testing.T) {
 	if got[0].Identity.CanonicalKey != "youtube:8g18jFHCLXk" || got[0].Name != "Official Trailer" {
 		t.Fatalf("expected first candidate to merge non-empty name from duplicate, got %+v", got[0])
 	}
-	if got[1].Identity.CanonicalKey != "vimeo:1084537" || got[1].Name != "Teaser Trailer" {
-		t.Fatalf("expected second candidate to keep first non-empty name, got %+v", got[1])
+	if got[1].Identity.CanonicalKey != "vimeo:1084537" || got[1].Name != "Teaser Trailer" || got[1].Identity.NormalizedURL != "https://vimeo.com/1084537/unlisted99" {
+		t.Fatalf("expected second candidate to keep first non-empty name and upgrade to unlisted hash URL, got %+v", got[1])
 	}
 	if got[2].Identity.Provider != "url" || got[2].Name != "Direct Clip" {
 		t.Fatalf("expected third generic URL candidate, got %+v", got[2])

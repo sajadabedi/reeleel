@@ -59,7 +59,15 @@ func TestNormalizeCandidateInput(t *testing.T) {
 		t.Fatalf("unexpected direct URL result: (%q, %q)", urlOut, idOut)
 	}
 
-	for _, bad := range []string{"", "file:///etc/passwd", "-evil-flag", "https://example.com/with spaces", "http:///missing-host"} {
+	urlOut, idOut, err = NormalizeCandidateInput("-tJYN-eG1zk")
+	if err != nil {
+		t.Fatalf("unexpected error for leading-dash 11-char YouTube ID: %v", err)
+	}
+	if urlOut != "https://www.youtube.com/watch?v=-tJYN-eG1zk" || idOut != "-tJYN-eG1zk" {
+		t.Fatalf("got (%q, %q)", urlOut, idOut)
+	}
+
+	for _, bad := range []string{"", "file:///etc/passwd", "-evil-flag", "--flag12345", "https://example.com/with spaces", "http:///missing-host"} {
 		if _, _, err := NormalizeCandidateInput(bad); !errors.Is(err, ErrInvalidCandidateURL) {
 			t.Fatalf("expected ErrInvalidCandidateURL for %q, got %v", bad, err)
 		}

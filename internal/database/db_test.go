@@ -307,6 +307,70 @@ func TestMultiTrailerPersistenceJobsAndV4Migration(t *testing.T) {
 			t.Fatalf("expected ErrActiveJobExists for duplicate (item, trailer_key), got %v", err)
 		}
 
+		// Cross-mode conflicts: active all-mode jobs block both best-mode and discovery (empty trailer_key) jobs.
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-best-blocked",
+			JellyfinItemID: "mv-1",
+			ItemName:       "Dune",
+			ItemType:       "Movie",
+			TrailerKey:     "youtube:NEW12345678",
+			DownloadMode:   "best",
+		}); !errors.Is(err, ErrActiveJobExists) {
+			t.Fatalf("expected active all-mode job to block best-mode job, got %v", err)
+		}
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-disc-blocked",
+			JellyfinItemID: "mv-1",
+			ItemName:       "Dune",
+			ItemType:       "Movie",
+			TrailerKey:     "",
+			DownloadMode:   "all",
+		}); !errors.Is(err, ErrActiveJobExists) {
+			t.Fatalf("expected active explicit all-mode job to block discovery job, got %v", err)
+		}
+
+		// Active best-mode job (or empty-key discovery job) blocks explicit all-mode jobs on another item.
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-best-active",
+			JellyfinItemID: "mv-best",
+			ItemName:       "Arrival",
+			ItemType:       "Movie",
+			TrailerKey:     "youtube:tFMo3UJ4B4g",
+			DownloadMode:   "best",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-all-blocked-by-best",
+			JellyfinItemID: "mv-best",
+			ItemName:       "Arrival",
+			ItemType:       "Movie",
+			TrailerKey:     "vimeo:999999",
+			DownloadMode:   "all",
+		}); !errors.Is(err, ErrActiveJobExists) {
+			t.Fatalf("expected active best-mode job to block all-mode job, got %v", err)
+		}
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-disc-active",
+			JellyfinItemID: "mv-disc",
+			ItemName:       "Blade Runner",
+			ItemType:       "Movie",
+			TrailerKey:     "",
+			DownloadMode:   "all",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CreateJob(ctx, JobRecord{
+			ID:             "job-all-blocked-by-disc",
+			JellyfinItemID: "mv-disc",
+			ItemName:       "Blade Runner",
+			ItemType:       "Movie",
+			TrailerKey:     "youtube:gCcx85zbxz4",
+			DownloadMode:   "all",
+		}); !errors.Is(err, ErrActiveJobExists) {
+			t.Fatalf("expected active discovery job to block explicit all-mode job, got %v", err)
+		}
+
 		activeList, err := db.GetActiveJobsForItem(ctx, "mv-1")
 		if err != nil || len(activeList) != 2 {
 			t.Fatalf("expected 2 active jobs, got %+v err=%v", activeList, err)
@@ -354,6 +418,30 @@ func TestMultiTrailerPersistenceJobsAndV4Migration(t *testing.T) {
 		if err != nil || len(listAfterDel) != 1 || listAfterDel[0].TrailerKey != "vimeo:1084537" {
 			t.Fatalf("expected 1 trailer remaining after delete, got %+v err=%v", listAfterDel, err)
 		}
+
+		// Overwriting the same final_media_path with a different trailer_key replaces the ghost row.
+		if err := db.UpsertDownloadedTrailer(ctx, DownloadedTrailerRecord{
+			JellyfinItemID: "mv-1",
+			TrailerKey:     "youtube:REPLACEMENT1",
+			Provider:       "youtube",
+			VideoID:        "REPLACEMENT1",
+			YouTubeVideoID: "REPLACEMENT1",
+			CandidateURL:   "https://www.youtube.com/watch?v=REPLACEMENT1",
+			FinalMediaPath: "/data/Movies/Dune/trailers/Teaser Trailer [vimeo-1084537].mp4",
+			DownloadedAt:   now.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		listAfterOverwrite, err := db.ListDownloadedTrailers(ctx, "mv-1")
+		if err != nil || len(listAfterOverwrite) != 1 || listAfterOverwrite[0].TrailerKey != "youtube:REPLACEMENT1" {
+			t.Fatalf("expected overwritten path to delete stale trailer_key row, got %+v err=%v", listAfterOverwrite, err)
+		}
+		if err := db.DeleteDownloadedTrailersByPath(ctx, "mv-1", "/data/Movies/Dune/trailers/Teaser Trailer [vimeo-1084537].mp4"); err != nil {
+			t.Fatal(err)
+		}
+		if listAfterPathDel, err := db.ListDownloadedTrailers(ctx, "mv-1"); err != nil || len(listAfterPathDel) != 0 {
+			t.Fatalf("expected DeleteDownloadedTrailersByPath to remove row, got %+v err=%v", listAfterPathDel, err)
+		}
 	})
 
 	t.Run("upgrades v4 database preserving existing downloaded trailers and jobs", func(t *testing.T) {
@@ -383,10 +471,13 @@ CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
 INSERT INTO downloaded_trailers (jellyfin_item_id, youtube_video_id, candidate_url, final_media_path, language, width, height, duration_seconds, video_codec, audio_codec, size_bytes, downloaded_at)
 VALUES
   ('mv-yt', '8g18jFHCLXk', 'https://www.youtube.com/watch?v=8g18jFHCLXk', '/data/Movies/Dune/trailers/Official Trailer.mp4', 'en', 1920, 1080, 184.0, 'h264', 'aac', 1000, ?),
+  ('mv-vimeo', '', 'https://vimeo.com/1084537', '/data/Movies/VimeoMovie/trailers/Official Trailer.mp4', 'en', 1920, 1080, 120.0, 'h264', 'aac', 900, ?),
   ('mv-url', '', 'https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4', '/data/Movies/Sintel/trailers/Official Trailer.mp4', 'en', 1280, 720, 52.0, 'h264', 'aac', 500, ?);
 INSERT INTO jobs (id, jellyfin_item_id, item_name, item_type, candidate_url, youtube_video_id, state, next_attempt_at, created_at, updated_at)
-VALUES ('job-legacy', 'mv-yt', 'Dune', 'Movie', '', '', 'completed', ?, ?, ?);
-`, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+VALUES
+  ('job-legacy', 'mv-yt', 'Dune', 'Movie', '', '', 'completed', ?, ?, ?),
+  ('job-active', 'mv-vimeo', 'VimeoMovie', 'Movie', 'https://vimeo.com/1084537', '', 'downloading', ?, ?, ?);
+`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
 			t.Fatal(err)
 		}
 		_ = raw.Close()
@@ -401,6 +492,10 @@ VALUES ('job-legacy', 'mv-yt', 'Dune', 'Movie', '', '', 'completed', ?, ?, ?);
 		if err != nil || gotYT.TrailerKey != "youtube:8g18jFHCLXk" || gotYT.Provider != "youtube" || gotYT.VideoID != "8g18jFHCLXk" {
 			t.Fatalf("unexpected migrated YouTube trailer: %+v err=%v", gotYT, err)
 		}
+		gotVimeo, err := upgraded.GetDownloadedTrailer(ctx, "mv-vimeo")
+		if err != nil || gotVimeo.TrailerKey != "url:https://vimeo.com/1084537" || gotVimeo.Provider != "url" {
+			t.Fatalf("unexpected migrated Vimeo trailer: %+v err=%v", gotVimeo, err)
+		}
 		gotURL, err := upgraded.GetDownloadedTrailer(ctx, "mv-url")
 		if err != nil || gotURL.TrailerKey != "url:https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4" || gotURL.Provider != "url" {
 			t.Fatalf("unexpected migrated generic URL trailer: %+v err=%v", gotURL, err)
@@ -408,6 +503,10 @@ VALUES ('job-legacy', 'mv-yt', 'Dune', 'Movie', '', '', 'completed', ?, ?, ?);
 		gotJob, err := upgraded.GetJob(ctx, "job-legacy")
 		if err != nil || gotJob.DownloadMode != "best" || gotJob.TrailerKey != "" {
 			t.Fatalf("unexpected migrated job: %+v err=%v", gotJob, err)
+		}
+		recovered, err := upgraded.RecoverInterruptedJobs(ctx)
+		if err != nil || len(recovered) != 1 || recovered[0].ID != "job-active" || recovered[0].DownloadMode != "best" {
+			t.Fatalf("expected active v4 job recovered cleanly after v5 upgrade, got %+v err=%v", recovered, err)
 		}
 	})
 }

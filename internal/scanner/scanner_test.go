@@ -869,4 +869,122 @@ func TestScannerAllModeDeduplicationAndRescans(t *testing.T) {
 	if err != nil || len(sevDL) != 1 || sevDL[0].TrailerKey != "youtube:xEQP4VVuyrY" {
 		t.Fatalf("expected deleted trailer row pruned from downloaded_trailers, got %+v err=%v", sevDL, err)
 	}
+
+	// 5. Deleting Severance's remaining trailer and running a best-mode scan also prunes its stale downloaded_trailers row.
+	if err := os.Remove(legacyShowTrailer); err != nil {
+		t.Fatal(err)
+	}
+	q.queued = nil
+	if _, err := sc.RunScan(ctx, ScanOptions{QueueMissing: false, TrailerDownloadMode: config.TrailerDownloadModeBest, Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	sevDL, err = db.ListDownloadedTrailers(ctx, "sev-1")
+	if err != nil || len(sevDL) != 0 {
+		t.Fatalf("expected best-mode scan to prune deleted trailer row from downloaded_trailers, got %+v err=%v", sevDL, err)
+	}
+}
+
+func TestScannerOnlyNewLimitAndPendingRemoteTrailerDeferral(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	for _, name := range []string{"Existing", "MultiNew", "KnownPending"} {
+		if err := os.MkdirAll(filepath.Join(mediaRoot, "Movies", name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Config{
+		JellyfinURL:         "http://localhost:8096",
+		JellyfinAPIKey:      "jf-key",
+		MediaPath:           mediaRoot,
+		ConfigPath:          configDir,
+		AutoDownloadMode:    "new",
+		MaxHeight:           1080,
+		TrailerDirName:      "trailers",
+		TrailerFilename:     "Official Trailer.mp4",
+		TrailerDownloadMode: config.TrailerDownloadModeAll,
+		TZ:                  "UTC",
+	}
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	inv := &stubInventory{
+		items: []jellyfin.MediaItem{
+			{
+				Id:   "base-1",
+				Name: "Existing",
+				Type: "Movie",
+				Path: filepath.Join(mediaRoot, "Movies", "Existing", "Existing.mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Base Trailer", Url: "https://www.youtube.com/watch?v=BASE0000001"},
+				},
+			},
+			{
+				Id:   "known-pending",
+				Name: "KnownPending",
+				Type: "Movie",
+				Path: filepath.Join(mediaRoot, "Movies", "KnownPending", "KnownPending.mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{
+					{Name: "Trailer 1", Url: "https://www.youtube.com/watch?v=KP000000001"},
+				},
+			},
+		},
+	}
+	q := &stubQueuer{}
+	sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+
+	// 1. Baseline existing library.
+	if _, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Source: "startup"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Add a brand-new multi-trailer movie AND add a second trailer to known-pending (which still has hasLocal == false).
+	inv.items = append(inv.items, jellyfin.MediaItem{
+		Id:   "multi-new",
+		Name: "MultiNew",
+		Type: "Movie",
+		Path: filepath.Join(mediaRoot, "Movies", "MultiNew", "MultiNew.mkv"),
+		RemoteTrailers: []jellyfin.RemoteTrailer{
+			{Name: "Trailer 1", Url: "https://www.youtube.com/watch?v=MN000000001"},
+			{Name: "Trailer 2", Url: "https://www.youtube.com/watch?v=MN000000002"},
+		},
+	})
+	inv.items[1].RemoteTrailers = append(inv.items[1].RemoteTrailers, jellyfin.RemoteTrailer{
+		Name: "New Trailer 2",
+		Url:  "https://www.youtube.com/watch?v=KP000000002",
+	})
+
+	// Limit=1 queues only known-pending's newly added trailer; multi-new is deferred completely (not upserted).
+	q.queued = nil
+	s1, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Limit: 1, Source: "scheduled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "known-pending" || q.queued[0].TrailerKey != "youtube:KP000000002" {
+		t.Fatalf("expected known-pending's newly added trailer queued even when hasLocal=false, got sum=%+v queued=%+v", s1, q.queued)
+	}
+
+	// Next scan with Limit=1 queues MultiNew's first trailer and defers its second trailer.
+	q.queued = nil
+	s2, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Limit: 1, Source: "scheduled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "multi-new" || q.queued[0].TrailerKey != "youtube:MN000000001" {
+		t.Fatalf("expected MultiNew trailer 1 queued, got sum=%+v queued=%+v", s2, q.queued)
+	}
+
+	// Third scan with Limit=1 still sees MultiNew's deferred trailer 2 as unqueued and queues it!
+	q.queued = nil
+	s3, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, OnlyNew: true, Limit: 1, Source: "scheduled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "multi-new" || q.queued[0].TrailerKey != "youtube:MN000000002" {
+		t.Fatalf("expected deferred MultiNew trailer 2 queued on next OnlyNew scan, got sum=%+v queued=%+v", s3, q.queued)
+	}
 }

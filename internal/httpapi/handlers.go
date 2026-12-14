@@ -157,6 +157,10 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_trailer_mode", "trailer_download_mode must be one of all, best")
 		return
 	}
+	if req.Limit < 0 {
+		writeError(w, r, http.StatusBadRequest, "invalid_query", "limit must be a non-negative integer")
+		return
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode != "" && req.QueueMissing != nil {
@@ -258,21 +262,41 @@ func (s *Server) handleGetItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var downloaded *database.DownloadedTrailerRecord
-	if rec, dlErr := s.db.GetDownloadedTrailer(r.Context(), itemID); dlErr == nil {
-		downloaded = rec
+	downloadedList, dlErr := s.db.ListDownloadedTrailers(r.Context(), itemID)
+	if dlErr != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(dlErr))
+		return
 	}
-	downloadedList, _ := s.db.ListDownloadedTrailers(r.Context(), itemID)
 	if downloadedList == nil {
 		downloadedList = []database.DownloadedTrailerRecord{}
 	}
-	var activeJob *database.JobRecord
-	if j, jErr := s.db.GetActiveJobForItem(r.Context(), itemID); jErr == nil {
-		activeJob = j
+	var downloaded *database.DownloadedTrailerRecord
+	if len(downloadedList) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(downloadedList); i++ {
+			cur := downloadedList[i]
+			best := downloadedList[bestIdx]
+			if cur.DownloadedAt.After(best.DownloadedAt) ||
+				(cur.DownloadedAt.Equal(best.DownloadedAt) && cur.FinalMediaPath < best.FinalMediaPath) {
+				bestIdx = i
+			}
+		}
+		latest := downloadedList[bestIdx]
+		downloaded = &latest
 	}
-	activeJobs, _ := s.db.GetActiveJobsForItem(r.Context(), itemID)
+
+	activeJobs, jobErr := s.db.GetActiveJobsForItem(r.Context(), itemID)
+	if jobErr != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(jobErr))
+		return
+	}
 	if activeJobs == nil {
 		activeJobs = []database.JobRecord{}
+	}
+	var activeJob *database.JobRecord
+	if len(activeJobs) > 0 {
+		first := activeJobs[0]
+		activeJob = &first
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -337,12 +361,16 @@ func (s *Server) handleListCandidates(w http.ResponseWriter, r *http.Request) {
 	if ranked == nil {
 		ranked = []candidates.Candidate{}
 	}
+	resolvedLangs := res.ResolvedLanguages
+	if resolvedLangs == nil {
+		resolvedLangs = []string{}
+	}
 
 	payload := map[string]any{
 		"item_id":               jfItem.Id,
 		"item_name":             jfItem.DisplayName(),
 		"trailer_download_mode": trailerMode,
-		"resolved_languages":    res.ResolvedLanguages,
+		"resolved_languages":    resolvedLangs,
 		"strict_language":       res.StrictLanguage,
 		"candidates":            ranked,
 		"count":                 len(ranked),
@@ -412,10 +440,15 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	localTrailers, _ := library.DetectLocalTrailers(mediaDir, s.cfg.TrailerDirName)
-	var localIdx jobs.LocalTrailerIndex
-	if trailerMode == config.TrailerDownloadModeAll {
-		localIdx, _ = jobs.ReconcileDownloadedTrailers(r.Context(), s.db, jfItem.Id, localTrailers)
+	localTrailers, err := library.DetectLocalTrailers(mediaDir, s.cfg.TrailerDirName)
+	if err != nil {
+		writeError(w, r, http.StatusUnprocessableEntity, "invalid_media_path", err.Error())
+		return
+	}
+	localIdx, err := jobs.ReconcileDownloadedTrailers(r.Context(), s.db, jfItem.Id, localTrailers)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "db_error", s.redactor.Error(err))
+		return
 	}
 
 	dateCreated := jellyfin.NormalizeTimestamp(jfItem.DateCreated)
@@ -443,12 +476,25 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		_ = s.db.UpsertItem(r.Context(), dbRec)
 	}
 
-	explicitInput := cmp.Or(strings.TrimSpace(req.CandidateURL), strings.TrimSpace(req.VideoID))
+	trimmedURL := strings.TrimSpace(req.CandidateURL)
+	trimmedVideoID := strings.TrimSpace(req.VideoID)
+	explicitInput := cmp.Or(trimmedURL, trimmedVideoID)
 	if explicitInput != "" {
 		id, idErr := candidates.IdentifyTrailer(explicitInput)
 		if idErr != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", idErr.Error())
 			return
+		}
+		if trimmedURL != "" && trimmedVideoID != "" {
+			vidID, vidErr := candidates.IdentifyTrailer(trimmedVideoID)
+			if vidErr != nil {
+				writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", vidErr.Error())
+				return
+			}
+			if vidID.CanonicalKey != id.CanonicalKey {
+				writeError(w, r, http.StatusBadRequest, "invalid_candidate_url", "candidate_url and video_id refer to different trailers")
+				return
+			}
 		}
 		if !req.Force {
 			if trailerMode == config.TrailerDownloadModeBest && len(localTrailers) > 0 {
@@ -463,6 +509,17 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		var trailerName string
+		for _, rt := range jfItem.RemoteTrailers {
+			rtID, rtErr := candidates.IdentifyTrailer(rt.Url)
+			if rtErr == nil && rtID.CanonicalKey == id.CanonicalKey {
+				if name := strings.TrimSpace(rt.Name); name != "" {
+					trailerName = name
+					break
+				}
+			}
+		}
+
 		upsertItem()
 		job, enqErr := s.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
 			ItemID:          jfItem.Id,
@@ -473,6 +530,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 			CandidateURL:    id.NormalizedURL,
 			VideoID:         id.YouTubeID,
 			TrailerKey:      id.CanonicalKey,
+			TrailerName:     trailerName,
 			DownloadMode:    trailerMode,
 			Force:           req.Force,
 			MaxHeight:       req.MaxHeight,

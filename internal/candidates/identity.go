@@ -14,7 +14,7 @@ import (
 
 var (
 	digitsOnlyRegex  = regexp.MustCompile(`^\d+$`)
-	dailymotionRegex = regexp.MustCompile(`^[a-z0-9]+$`)
+	dailymotionRegex = regexp.MustCompile(`^[a-z0-9]{1,32}$`)
 	imdbVideoRegex   = regexp.MustCompile(`^vi\d+$`)
 )
 
@@ -117,6 +117,13 @@ func DeduplicateRemoteTrailers(trailers []jellyfin.RemoteTrailer) []RemoteTraile
 			if out[idx].Name == "" && name != "" {
 				out[idx].Name = name
 			}
+			if id.Provider == "vimeo" {
+				bareVimeoURL := "https://vimeo.com/" + id.VideoID
+				if out[idx].Identity.NormalizedURL == bareVimeoURL && id.NormalizedURL != bareVimeoURL {
+					out[idx].Identity.NormalizedURL = id.NormalizedURL
+					out[idx].RawURL = strings.TrimSpace(rt.Url)
+				}
+			}
 			continue
 		}
 		indexByKey[id.CanonicalKey] = len(out)
@@ -145,10 +152,16 @@ func extractVimeoIdentity(host string, parts []string, u *url.URL) (videoID stri
 		}
 	case len(parts) >= 2 && parts[0] == "video" && digitsOnlyRegex.MatchString(parts[1]):
 		videoID = parts[1]
+		if len(parts) >= 3 && parts[2] != "" {
+			unlistedSeg = parts[2]
+		}
 	case len(parts) >= 3 && (parts[0] == "channels" || parts[0] == "ondemand") && digitsOnlyRegex.MatchString(parts[2]):
 		videoID = parts[2]
 	case len(parts) >= 3 && parts[0] == "manage" && parts[1] == "videos" && digitsOnlyRegex.MatchString(parts[2]):
 		videoID = parts[2]
+		if len(parts) >= 4 && parts[3] != "" {
+			unlistedSeg = parts[3]
+		}
 	default:
 		return "", "", false
 	}
@@ -235,6 +248,7 @@ func canonicalizeGenericURL(u *url.URL) string {
 		}
 		clone.Path = trimmed
 	}
+	clone.RawPath = ""
 
 	q := clone.Query()
 	for key := range q {

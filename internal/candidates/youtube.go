@@ -66,12 +66,11 @@ func NormalizeCandidateInput(input string) (normalizedURL string, videoID string
 	if strings.ContainsAny(trimmed, " \t\r\n") {
 		return "", "", fmt.Errorf("%w: whitespace not allowed", ErrInvalidCandidateURL)
 	}
+	if youtubeIDRegex.MatchString(trimmed) && !strings.HasPrefix(trimmed, "--") {
+		return "https://www.youtube.com/watch?v=" + trimmed, trimmed, nil
+	}
 	if strings.HasPrefix(trimmed, "-") {
 		return "", "", fmt.Errorf("%w: input cannot start with '-'", ErrInvalidCandidateURL)
-	}
-
-	if youtubeIDRegex.MatchString(trimmed) {
-		return "https://www.youtube.com/watch?v=" + trimmed, trimmed, nil
 	}
 
 	u, parseErr := url.Parse(trimmed)

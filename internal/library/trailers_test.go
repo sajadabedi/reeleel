@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -64,6 +65,7 @@ func TestExtractAndBuildTrailerFilename(t *testing.T) {
 			{"Official Trailer [youtube-8g18jFHCLXk].mp4", "youtube-8g18jFHCLXk"},
 			{"Teaser [vimeo-1084537].mkv", "vimeo-1084537"},
 			{"Trailer [dailymotion-x8abcde].webm", "dailymotion-x8abcde"},
+			{"Trailer [dailymotion-X8ABCDE].webm", "dailymotion-x8abcde"},
 			{"IMDb Clip [imdb-vi123456789].mp4", "imdb-vi123456789"},
 			{"Direct [url-0123456789ab].mp4", "url-0123456789ab"},
 		}
@@ -121,6 +123,22 @@ func TestExtractAndBuildTrailerFilename(t *testing.T) {
 		}
 		if tok, ok := ExtractTrailerFileToken(gotLong); !ok || tok != "youtube-abcdefghijk" {
 			t.Fatalf("expected truncated filename %q to preserve token, got (%q, %v)", gotLong, tok, ok)
+		}
+
+		// Multi-byte CJK/emoji titles must remain <= 255 UTF-8 bytes even with .mpeg/.webm room.
+		cjkTitle := strings.Repeat("進撃の巨人公式予告編", 10) // 100 CJK runes = 300 bytes
+		gotCJK := BuildTrailerFilename("Official Trailer.mp4", cjkTitle, "youtube-abcdefghijk", true)
+		if len(gotCJK) > 255 {
+			t.Fatalf("expected CJK filename <= 255 bytes, got %d bytes: %q", len(gotCJK), gotCJK)
+		}
+		if tok, ok := ExtractTrailerFileToken(gotCJK); !ok || tok != "youtube-abcdefghijk" {
+			t.Fatalf("expected truncated CJK filename %q to preserve token, got (%q, %v)", gotCJK, tok, ok)
+		}
+
+		emojiTitle := strings.Repeat("🎬", 80) // 80 4-byte emoji = 320 bytes
+		gotEmoji := BuildTrailerFilename("Official Trailer.mp4", emojiTitle, "dailymotion-x8abcde", true)
+		if len(gotEmoji) > 255 {
+			t.Fatalf("expected emoji filename <= 255 bytes, got %d bytes: %q", len(gotEmoji), gotEmoji)
 		}
 	})
 }
