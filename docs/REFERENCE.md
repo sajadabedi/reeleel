@@ -26,7 +26,7 @@ Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using e
 ### Interactive
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
 ```
 
 ### Noninteractive
@@ -40,7 +40,7 @@ MEDIA_PATH="/data" \
 AUTO_DOWNLOAD_MODE="new" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
-bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.0/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh)
 ```
 
 For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
@@ -59,6 +59,32 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 
 ---
 
+## Windows path mapping
+
+If Jellyfin runs directly on Windows and Reeleel runs in Docker Desktop using Linux containers, mount the media folder read-write and tell Reeleel how to translate the paths Jellyfin reports. Jellyfin can stay installed on Windows.
+
+For a library under `D:\Media` on the same PC, use these settings in the example Compose file's `.env` with a build that includes path mapping. Keep your API key configured.
+
+```dotenv
+JELLYFIN_URL=http://host.docker.internal:8096
+HOST_MEDIA_PATH=D:/Media
+MEDIA_PATH=/data
+MEDIA_PATH_MAPPINGS=D:/Media=/data
+```
+
+Recreate the container with `docker compose up -d` and run a scan. Reeleel will look for trailers for `D:\Media\Movies\Example\Example.mkv` in `/data/Movies/Example/trailers`. For Emby, use the Emby URL and key instead.
+
+Separate multiple mappings with a semicolon. For example, with `MEDIA_PATH=/data` and `MEDIA_PATH_MAPPINGS=D:/Movies=/data/movies;E:/TV=/data/tv`, replace the single media mount with these two entries and keep the config mount.
+
+```yaml
+volumes:
+  - "D:/Movies:/data/movies:rw"
+  - "E:/TV:/data/tv:rw"
+  - ./config:/config
+```
+
+Windows prefixes accept either slash style and match whole folders case-insensitively. The longest match wins. UNC paths such as `//nas/media=/data` work when the share is already mounted into the container. Every destination must be at or below `MEDIA_PATH`. Mapping only translates names, so Docker still needs write access to the files. Leave the setting empty when paths already match.
+
 ## Configuration Reference
 
 | Variable | Default | Description |
@@ -67,7 +93,8 @@ If `JELLYFIN_URL` or `EMBY_URL` uses a Docker service hostname such as `http://j
 | `JELLYFIN_API_KEY` | *(required for Jellyfin)* | Jellyfin API key |
 | `EMBY_URL` | *(required for Emby)* | Base URL of Emby (`http://` or `https://`). Include any reverse-proxy path. A trailing `/emby` is optional. |
 | `EMBY_API_KEY` | *(required for Emby)* | Emby API key from the server dashboard. Set either the Jellyfin pair or the Emby pair. |
-| `MEDIA_PATH` | `/data` | Container path matching the media server's view of the library |
+| `MEDIA_PATH` | `/data` | Root of the mounted media inside Reeleel |
+| `MEDIA_PATH_MAPPINGS` | *(optional)* | [Windows path mapping](#windows-path-mapping) for native Jellyfin or Emby |
 | `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` for Jellyfin or `trailers-emby.db` for Emby, and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |

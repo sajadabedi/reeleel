@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sajadabedi/reeleel/internal/language"
+	"github.com/sajadabedi/reeleel/internal/library"
 )
 
 const (
@@ -32,6 +33,7 @@ type Config struct {
 	EmbyAPIKey         string
 
 	MediaPath             string
+	MediaPathMappings     library.PathMappings
 	ConfigPath            string
 	ListenAddr            string
 	ServiceAPIToken       string
@@ -212,6 +214,10 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 	}
 
 	var err error
+	cfg.MediaPathMappings, err = library.ParsePathMappings(cfg.MediaPath, getenv("MEDIA_PATH_MAPPINGS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("MEDIA_PATH_MAPPINGS: %w", err)
+	}
 	modeRaw := strings.ToLower(strings.TrimSpace(getenv("AUTO_DOWNLOAD_MODE")))
 	if modeRaw == "" {
 		legacyRaw := strings.TrimSpace(getenv("AUTO_DOWNLOAD"))

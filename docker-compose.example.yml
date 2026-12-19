@@ -1,6 +1,6 @@
 services:
   reeleel:
-    image: ${REELEEL_IMAGE:-ghcr.io/sajadabedi/reeleel:v0.8.0}
+    image: ${REELEEL_IMAGE:-ghcr.io/sajadabedi/reeleel:v0.8.1}
     container_name: reeleel
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
@@ -10,6 +10,7 @@ services:
       EMBY_URL: ${EMBY_URL:-}
       EMBY_API_KEY: ${EMBY_API_KEY:-}
       MEDIA_PATH: ${MEDIA_PATH:-/data}
+      MEDIA_PATH_MAPPINGS: ${MEDIA_PATH_MAPPINGS:-}
       CONFIG_PATH: /config
       LISTEN_ADDR: :7890
       SERVICE_API_TOKEN: ${SERVICE_API_TOKEN:-}

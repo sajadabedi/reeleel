@@ -296,7 +296,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		item = s.enrichSeasonItem(ctx, item, seriesByID)
 		itemBaselineOnly := baselineOnly || (seasonBaselineOnly && strings.EqualFold(strings.TrimSpace(item.Type), "Season"))
 
-		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
+		mediaDir, pathErr := s.cfg.MediaPathMappings.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
 		if pathErr != nil {
 			summary.SkippedInvalidPath++
 			s.logger.Debug("skipping item with invalid/inaccessible path", "item_id", item.Id, "item", item.DisplayName(), "err", pathErr.Error())

@@ -831,7 +831,7 @@ func (m *Manager) resolveItemAndDir(ctx context.Context, itemID string) (databas
 		}
 	}
 
-	mediaDir, err := library.ResolveMediaDir(m.cfg.MediaPath, rec.Type, rec.Path)
+	mediaDir, err := m.cfg.MediaPathMappings.ResolveMediaDir(m.cfg.MediaPath, rec.Type, rec.Path)
 	if err != nil {
 		return database.ItemRecord{}, jellyfin.MediaItem{}, "", err
 	}

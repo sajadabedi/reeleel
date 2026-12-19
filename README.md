@@ -48,7 +48,7 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my media server a
 ### Option 2: One-line installer
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
 ```
 
 ### Option 3: Docker Compose
@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.0/scripts/i
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.8.0
+    image: ghcr.io/sajadabedi/reeleel:v0.8.1
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"
@@ -74,7 +74,7 @@ services:
 Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
 
 > [!TIP]
-> Ensure the container path on the right side of your media volume (`/data`) matches what Jellyfin or Emby sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
+> For native Windows Jellyfin or Emby, see [Windows path mapping](docs/REFERENCE.md#windows-path-mapping). For two containers, ensure the container path on the right side of your media volume (`/data`) matches what Jellyfin or Emby sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
 
 ## Getting an API key
 

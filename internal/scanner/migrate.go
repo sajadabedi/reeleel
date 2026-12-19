@@ -193,7 +193,7 @@ func (s *Scanner) MigrateTrailers(ctx context.Context, opts MigrateOptions) (*Mi
 	var groupOrder []*migrateDirGroup
 
 	for _, item := range eligibleAll {
-		mediaDir, pathErr := library.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
+		mediaDir, pathErr := s.cfg.MediaPathMappings.ResolveMediaDir(s.cfg.MediaPath, item.Type, item.Path)
 		if pathErr != nil {
 			if _, targeted := targetSet[item.Id]; targeted {
 				summary.SkippedInvalidPath++

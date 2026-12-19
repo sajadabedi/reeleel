@@ -546,7 +546,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mediaDir, err := library.ResolveMediaDir(s.cfg.MediaPath, jfItem.Type, jfItem.Path)
+	mediaDir, err := s.cfg.MediaPathMappings.ResolveMediaDir(s.cfg.MediaPath, jfItem.Type, jfItem.Path)
 	if err != nil {
 		writeError(w, r, http.StatusUnprocessableEntity, "invalid_media_path", err.Error())
 		return

@@ -988,3 +988,39 @@ func TestScannerOnlyNewLimitAndPendingRemoteTrailerDeferral(t *testing.T) {
 		t.Fatalf("expected deferred MultiNew trailer 2 queued on next OnlyNew scan, got sum=%+v queued=%+v", s3, q.queued)
 	}
 }
+
+func TestScanWindowsLibrary(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "Example")
+	if err := os.MkdirAll(filepath.Join(dir, "trailers"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "trailers", "Official Trailer.mp4"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFromEnv(func(key string) string {
+		return map[string]string{"JELLYFIN_URL": "http://localhost:8096", "JELLYFIN_API_KEY": "test", "CONFIG_PATH": root, "MEDIA_PATH": root, "MEDIA_PATH_MAPPINGS": "D:/Media=" + root}[key]
+	}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	item := jellyfin.MediaItem{Id: "example", Name: "Example", Type: "Movie", Path: `D:\Media\Example\movie.mkv`}
+	sc := New(cfg, db, stubInventory{items: []jellyfin.MediaItem{item}}, &stubQueuer{}, cfg.NewRedactor(), nil)
+	sum, err := sc.RunScan(ctx, ScanOptions{Source: "test"})
+	if err != nil || sum.AlreadyPresentCount != 1 {
+		t.Fatalf("scan: %+v, %v", sum, err)
+	}
+	rec, err := db.GetItem(ctx, item.Id)
+	if err != nil || rec == nil || rec.Path != item.Path || rec.MediaDir != dir {
+		t.Fatalf("stored item: %+v, %v", rec, err)
+	}
+}

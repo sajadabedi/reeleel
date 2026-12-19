@@ -3,12 +3,12 @@ set -euo pipefail
 
 # Reeleel idempotent installer & upgrader
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.0/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
-DEFAULT_IMAGE_TAG="v0.8.0"
+DEFAULT_IMAGE_TAG="v0.8.1"
 DEFAULT_INSTALL_DIR="${HOME}/docker/reeleel"
 
 log_info() { printf '[info] %s\n' "$*"; }
@@ -177,13 +177,14 @@ main() {
   local env_server_url="${!url_var:-}"
   local env_server_key="${!key_var:-}"
 
-  local old_host_media="" old_media_path=""
+  local old_host_media="" old_media_path="" old_mappings=""
   local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_mode="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
   local old_puid="" old_pgid="" old_scan_interval="" old_startup_delay="" old_concurrency="" old_download_delay="" old_trailer_dir="" old_log_level="" old_webhook_secret="" old_trailer_filename="" old_command_timeout="" old_probe_timeout=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
     old_media_path="$(read_existing_env_var "$existing_env" "MEDIA_PATH" || true)"
+    old_mappings="$(read_existing_env_var "$existing_env" "MEDIA_PATH_MAPPINGS" || true)"
     old_auto_mode="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD_MODE" || true)"
     old_auto_dl="$(read_existing_env_var "$existing_env" "AUTO_DOWNLOAD" || true)"
     old_max_height="$(read_existing_env_var "$existing_env" "MAX_HEIGHT" || true)"
@@ -274,7 +275,7 @@ main() {
       server_key="${entered_key:-$server_key}"
     fi
     [[ -n "$env_host_media" ]] || host_media_path="$(prompt_value "Host media path" "$host_media_path")"
-    [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path (must match $server_label's view)" "$media_path")"
+    [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path" "$media_path")"
     [[ -n "$env_auto_mode" || -n "$env_auto_download" ]] || auto_download_mode="$(prompt_value "Automatic trailer mode (new/all/off)" "$auto_download_mode")"
     [[ -n "$env_max_height" ]] || max_height="$(prompt_value "Maximum trailer height (720 or 1080)" "$max_height")"
     [[ -n "$env_docker_net" ]] || docker_network="$(prompt_value "External Docker network name if $server_label uses container DNS (optional)" "$docker_network")"
@@ -325,6 +326,7 @@ ${url_var}=${server_url}
 ${key_var}=${server_key}
 HOST_MEDIA_PATH=${host_media_path}
 MEDIA_PATH=${media_path}
+MEDIA_PATH_MAPPINGS=${MEDIA_PATH_MAPPINGS-${old_mappings}}
 PUID=${puid}
 PGID=${pgid}
 LISTEN_PORT=${listen_port}
