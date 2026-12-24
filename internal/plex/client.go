@@ -264,7 +264,11 @@ func (c *Client) GetItem(ctx context.Context, itemID string) (*jellyfin.MediaIte
 	case "season":
 		var parentShowDir string
 		if parentKey := strings.TrimSpace(m.ParentRatingKey); parentKey != "" {
-			if parentMeta, pErr := c.fetchMetadata(ctx, parentKey); pErr == nil && parentMeta != nil {
+			parentMeta, err := c.fetchMetadata(ctx, parentKey)
+			if err != nil && !errors.Is(err, jellyfin.ErrNotFound) {
+				return nil, err
+			}
+			if parentMeta != nil {
 				parentShowDir = c.mapShow(ctx, *parentMeta, nil).Path
 			}
 		}
@@ -471,7 +475,7 @@ func (c *Client) mapSeason(ctx context.Context, m plexMetadata, parentShowDir st
 	item.IndexNumber = m.Index
 	item.LocationType = "Virtual"
 
-	if m.Index == nil || *m.Index <= 0 || item.Id == "" {
+	if parentShowDir == "" || m.Index == nil || *m.Index <= 0 || item.Id == "" {
 		return item, nil
 	}
 
@@ -487,7 +491,7 @@ func (c *Client) mapSeason(ctx context.Context, m plexMetadata, parentShowDir st
 		return item, nil
 	}
 	seasonDir := library.ParentDir(firstPartFile(ep.Media))
-	if seasonDir == "" || (parentShowDir != "" && library.SameDir(seasonDir, parentShowDir)) {
+	if seasonDir == "" || library.SameDir(seasonDir, parentShowDir) {
 		return item, nil
 	}
 
