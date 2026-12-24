@@ -47,7 +47,7 @@ type Client struct {
 
 	profileMu      sync.Mutex
 	profileID      string
-	viewerDisabled bool
+	profileRetryAt time.Time
 }
 
 // NewClient creates a configured Silo API v2 client.
@@ -568,7 +568,6 @@ func (c *Client) buildSeriesAndSeasons(ctx context.Context, row adminCatalogItem
 			}
 		}
 
-		seasonNum := num
 		sItem := jellyfin.MediaItem{
 			Id:           id,
 			Name:         title,
@@ -576,7 +575,7 @@ func (c *Client) buildSeriesAndSeasons(ctx context.Context, row adminCatalogItem
 			DateCreated:  item.DateCreated,
 			SeriesId:     item.Id,
 			SeriesName:   item.Name,
-			IndexNumber:  &seasonNum,
+			IndexNumber:  &num,
 			LocationType: "Virtual",
 		}
 		seasonDir := library.ParentDir(f.FilePath)
@@ -700,6 +699,7 @@ func extractCatalogAudioLanguage(topTracks []audioTrack, versions []catalogVersi
 func (c *Client) listAdminCatalogItems(ctx context.Context, itemType string) ([]adminCatalogItem, error) {
 	var all []adminCatalogItem
 	cursor := ""
+	seen := make(map[string]bool)
 
 	for {
 		q := url.Values{}
@@ -720,9 +720,10 @@ func (c *Client) listAdminCatalogItems(ctx context.Context, itemType string) ([]
 			break
 		}
 		next := strings.TrimSpace(page.Page.NextCursor)
-		if next == "" || next == cursor || len(page.Items) == 0 {
+		if next == "" || seen[next] || len(page.Items) == 0 {
 			return nil, fmt.Errorf("silo /api/v2/admin/catalog/items returned incomplete pagination cursor")
 		}
+		seen[next] = true
 		cursor = next
 	}
 	return all, nil
@@ -731,6 +732,7 @@ func (c *Client) listAdminCatalogItems(ctx context.Context, itemType string) ([]
 func (c *Client) listAdminItemFiles(ctx context.Context, itemID string, limitOne bool) ([]adminItemFile, error) {
 	var all []adminItemFile
 	cursor := ""
+	seen := make(map[string]bool)
 	limit := c.pageSize
 	if limitOne {
 		limit = 1
@@ -754,9 +756,10 @@ func (c *Client) listAdminItemFiles(ctx context.Context, itemID string, limitOne
 			break
 		}
 		next := strings.TrimSpace(page.Page.NextCursor)
-		if next == "" || next == cursor || len(page.Items) == 0 {
+		if next == "" || seen[next] || len(page.Items) == 0 {
 			return nil, fmt.Errorf("silo %s returned incomplete pagination cursor", path)
 		}
+		seen[next] = true
 		cursor = next
 	}
 	return all, nil
@@ -772,7 +775,7 @@ func (c *Client) fetchViewerItem(ctx context.Context, itemID string) (*catalogIt
 
 func (c *Client) resolveProfileID(ctx context.Context) (string, bool) {
 	c.profileMu.Lock()
-	if c.viewerDisabled {
+	if time.Now().Before(c.profileRetryAt) {
 		c.profileMu.Unlock()
 		return "", false
 	}
@@ -788,7 +791,7 @@ func (c *Client) resolveProfileID(ctx context.Context) (string, bool) {
 		var apiErr *jellyfin.APIError
 		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
 			c.profileMu.Lock()
-			c.viewerDisabled = true
+			c.profileRetryAt = time.Now().Add(5 * time.Minute)
 			c.profileMu.Unlock()
 		}
 		return "", false
@@ -812,7 +815,7 @@ func (c *Client) resolveProfileID(ctx context.Context) (string, bool) {
 	c.profileMu.Lock()
 	defer c.profileMu.Unlock()
 	if picked == "" {
-		c.viewerDisabled = true
+		c.profileRetryAt = time.Now().Add(5 * time.Minute)
 		return "", false
 	}
 	c.profileID = picked

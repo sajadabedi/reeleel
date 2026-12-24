@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
@@ -403,9 +404,10 @@ func TestSiloGuardsAndFallbacks(t *testing.T) {
 		}{
 			{"empty", ""},
 			{"stalled", "c1"},
+			{"cycle", "c2"},
 		} {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Get("cursor") == "" {
+				if r.URL.Query().Get("cursor") != "c1" {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"items": []map[string]any{{"content_id": "m1", "type": "movie", "title": "One"}},
 						"page":  map[string]any{"has_more": true, "next_cursor": "c1"},
@@ -418,7 +420,9 @@ func TestSiloGuardsAndFallbacks(t *testing.T) {
 				})
 			}))
 			client := NewClient(Options{BaseURL: srv.URL, APIKey: "k"})
-			_, err := client.ListMediaItems(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := client.ListMediaItems(ctx)
+			cancel()
 			srv.Close()
 			if err == nil || !strings.Contains(err.Error(), "incomplete pagination cursor") {
 				t.Fatalf("%s: expected pagination cursor error, got %v", tc.name, err)
@@ -426,33 +430,58 @@ func TestSiloGuardsAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("files 500 propagates from ListMediaItems and GetItem", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/v2/profiles":
-				w.WriteHeader(http.StatusForbidden)
-			case "/api/v2/admin/catalog/items":
-				if r.URL.Query().Get("type") == "series" || r.URL.Query().Get("content_ids") == "s1" {
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"items": []map[string]any{{"content_id": "s1", "type": "series", "title": "Show"}},
-						"page":  map[string]any{"has_more": false},
-					})
-					return
+	for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run("files "+http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/profiles":
+					w.WriteHeader(http.StatusForbidden)
+				case "/api/v2/admin/catalog/items":
+					if r.URL.Query().Get("type") == "series" || r.URL.Query().Get("content_ids") == "s1" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"items": []map[string]any{{"content_id": "s1", "type": "series", "title": "Show"}},
+							"page":  map[string]any{"has_more": false},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}, "page": map[string]any{"has_more": false}})
+				case "/api/v2/admin/items/s1/files":
+					w.WriteHeader(status)
+				default:
+					w.WriteHeader(http.StatusNotFound)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}, "page": map[string]any{"has_more": false}})
-			case "/api/v2/admin/items/s1/files":
-				w.WriteHeader(http.StatusInternalServerError)
-			default:
-				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+			client := NewClient(Options{BaseURL: srv.URL, APIKey: "k", IncludeSeasons: true})
+			var apiErr *jellyfin.APIError
+			if _, err := client.ListMediaItems(context.Background()); !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Fatalf("ListMediaItems expected HTTP %d, got %v", status, err)
 			}
+			if _, err := client.GetItem(context.Background(), "s1-S01"); !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Fatalf("GetItem(season) expected HTTP %d, got %v", status, err)
+			}
+		})
+
+	}
+
+	t.Run("empty profiles recover after retry interval", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				io.WriteString(w, `{"items":[]}`)
+				return
+			}
+			io.WriteString(w, `{"items":[{"id":"available"}]}`)
 		}))
 		defer srv.Close()
-		client := NewClient(Options{BaseURL: srv.URL, APIKey: "k", IncludeSeasons: true})
-		if _, err := client.ListMediaItems(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
-			t.Fatalf("ListMediaItems expected HTTP 500, got %v", err)
+		client := NewClient(Options{BaseURL: srv.URL, APIKey: "k"})
+		if _, ok := client.resolveProfileID(context.Background()); ok || client.profileRetryAt.IsZero() {
+			t.Fatal("expected a temporary pause after an empty profile list")
 		}
-		if _, err := client.GetItem(context.Background(), "s1-S01"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
-			t.Fatalf("GetItem(season) expected HTTP 500, got %v", err)
+		client.profileRetryAt = time.Time{}
+		if id, ok := client.resolveProfileID(context.Background()); !ok || id != "available" {
+			t.Fatal("expected profile discovery to recover")
 		}
 	})
 
