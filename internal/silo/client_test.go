@@ -308,11 +308,17 @@ func TestViewerForbiddenGracefulDegradationGetItemSeriesLangAndRefresh(t *testin
 				},
 				"page": map[string]any{"has_more": false},
 			})
-		case "/api/v2/catalog/items/series-1/episodes":
+		case "/api/v2/catalog/items/series-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []map[string]any{
-					{"content_id": "ep-1", "effective_audio_language": "de-DE"},
-				},
+				"content_id":      "series-1",
+				"play_content_id": "ep-1",
+				"type":            "series",
+			})
+		case "/api/v2/catalog/items/ep-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content_id": "ep-1",
+				"type":       "episode",
+				"versions":   []map[string]any{{"effective_audio_language": "de-DE"}},
 			})
 		case "/api/v2/catalog/items/movie-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -552,6 +558,85 @@ func TestSiloGuardsAndFallbacks(t *testing.T) {
 		}
 		if len(paths) != 2 || paths[1] != "/api/v2/admin/items/series-1/refresh-metadata" {
 			t.Fatalf("unexpected refresh paths: %v", paths)
+		}
+	})
+
+	t.Run("GetSeriesAudioLanguage falls back to season episodes without limit param", func(t *testing.T) {
+		var sawLimitParam bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/profiles":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{{"id": "p-1", "is_primary": true}}})
+			case "/api/v2/catalog/items/series-2":
+				_ = json.NewEncoder(w).Encode(map[string]any{"content_id": "series-2", "type": "series"})
+			case "/api/v2/catalog/series/series-2/seasons":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{"content_id": "season-2-0", "season_number": 0, "is_specials": true},
+						{"content_id": "season-2-1", "season_number": 1, "is_specials": false},
+					},
+				})
+			case "/api/v2/catalog/items/season-2-1/episodes":
+				if r.URL.Query().Has("limit") {
+					sawLimitParam = true
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"content_id": "ep-2-1"}},
+				})
+			case "/api/v2/catalog/items/ep-2-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"content_id": "ep-2-1",
+					"versions":   []map[string]any{{"effective_audio_language": "ja"}},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		client := NewClient(Options{BaseURL: srv.URL, APIKey: "k"})
+		lang, err := client.GetSeriesAudioLanguage(context.Background(), "series-2")
+		if err != nil || lang != "ja" {
+			t.Fatalf("GetSeriesAudioLanguage(series-2) = (%q, %v), want (ja, nil)", lang, err)
+		}
+		if sawLimitParam {
+			t.Fatal("episodes endpoint must not receive unsupported limit query parameter")
+		}
+	})
+
+	t.Run("HTTP 429 retries after Retry-After header", func(t *testing.T) {
+		var attempts int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v2/admin/catalog/capabilities" {
+				attempts++
+				if attempts <= 2 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"status":429,"detail":"Too many requests"}`)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"item_listing": true, "item_file_paths": true})
+				return
+			}
+			if r.URL.Path == "/api/v2/system/info" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"server_version": "2.0.0"})
+				return
+			}
+			if r.URL.Path == "/api/v2/system/identity" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"server_id": "srv-1"})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+		client := NewClient(Options{BaseURL: srv.URL, APIKey: "k"})
+		info, err := client.GetSystemInfo(context.Background())
+		if err != nil {
+			t.Fatalf("expected 429 retry to succeed, got %v", err)
+		}
+		if attempts != 3 || info.Version != "2.0.0" {
+			t.Fatalf("unexpected attempts=%d info=%+v", attempts, info)
 		}
 	})
 

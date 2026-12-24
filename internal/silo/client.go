@@ -22,7 +22,12 @@ import (
 	"github.com/sajadabedi/reeleel/internal/library"
 )
 
-const defaultPageSize = 200
+const (
+	defaultPageSize       = 200
+	maxRateLimitRetries   = 5
+	defaultRateLimitDelay = 1 * time.Second
+	maxRateLimitDelay     = 30 * time.Second
+)
 
 var seasonIDPattern = regexp.MustCompile(`^(.+)-S(\d+)$`)
 
@@ -48,6 +53,9 @@ type Client struct {
 	profileMu      sync.Mutex
 	profileID      string
 	profileRetryAt time.Time
+
+	rateLimitMu    sync.Mutex
+	rateLimitUntil time.Time
 }
 
 // NewClient creates a configured Silo API v2 client.
@@ -175,6 +183,7 @@ type catalogVersion struct {
 
 type catalogItemDetail struct {
 	ContentID              string           `json:"content_id"`
+	PlayContentID          string           `json:"play_content_id"`
 	Type                   string           `json:"type"`
 	Title                  string           `json:"title"`
 	OriginalTitle          string           `json:"original_title"`
@@ -189,10 +198,11 @@ type catalogItemDetail struct {
 }
 
 type catalogSeason struct {
-	ContentID    string `json:"content_id"`
-	SeasonNumber int    `json:"season_number"`
-	IsSpecials   bool   `json:"is_specials"`
-	Title        string `json:"title"`
+	ContentID     string `json:"content_id"`
+	PlayContentID string `json:"play_content_id"`
+	SeasonNumber  int    `json:"season_number"`
+	IsSpecials    bool   `json:"is_specials"`
+	Title         string `json:"title"`
 }
 
 type catalogSeasonsResp struct {
@@ -437,24 +447,23 @@ func (c *Client) GetItem(ctx context.Context, itemID string) (*jellyfin.MediaIte
 	return &item, nil
 }
 
-// GetSeriesAudioLanguage queries a series's first episode (falling back to series detail)
-// to resolve its primary audio language for TRAILER_LANGUAGES=original.
+// GetSeriesAudioLanguage queries a series's playable episode (via play_content_id or first
+// season's episodes, falling back to series detail) to resolve its primary audio language
+// for TRAILER_LANGUAGES=original.
 func (c *Client) GetSeriesAudioLanguage(ctx context.Context, seriesID string) (string, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	if seriesID == "" {
 		return "", nil
 	}
 
-	q := url.Values{}
-	q.Set("limit", "1")
-	var epResp catalogEpisodesResp
-	if err := c.doViewerJSON(ctx, "/api/v2/catalog/items/"+url.PathEscape(seriesID)+"/episodes", q, &epResp); err == nil && len(epResp.Items) > 0 {
-		ep := epResp.Items[0]
-		if lang := extractCatalogAudioLanguage(ep.AudioTracks, ep.Versions, ep.EffectiveAudioLanguage); lang != "" {
+	triedEpisode := ""
+	if detail, err := c.fetchViewerItem(ctx, seriesID); err == nil && detail != nil {
+		if lang := extractCatalogAudioLanguage(detail.AudioTracks, detail.Versions, detail.EffectiveAudioLanguage); lang != "" {
 			return lang, nil
 		}
-		if strings.TrimSpace(ep.ContentID) != "" {
-			if epDetail, dErr := c.fetchViewerItem(ctx, ep.ContentID); dErr == nil && epDetail != nil {
+		if playID := strings.TrimSpace(detail.PlayContentID); playID != "" && playID != seriesID {
+			triedEpisode = playID
+			if epDetail, dErr := c.fetchViewerItem(ctx, playID); dErr == nil && epDetail != nil {
 				if lang := extractCatalogAudioLanguage(epDetail.AudioTracks, epDetail.Versions, epDetail.EffectiveAudioLanguage); lang != "" {
 					return lang, nil
 				}
@@ -462,8 +471,39 @@ func (c *Client) GetSeriesAudioLanguage(ctx context.Context, seriesID string) (s
 		}
 	}
 
-	if detail, err := c.fetchViewerItem(ctx, seriesID); err == nil && detail != nil {
-		return extractCatalogAudioLanguage(detail.AudioTracks, detail.Versions, detail.EffectiveAudioLanguage), nil
+	var seasonsResp catalogSeasonsResp
+	if err := c.doViewerJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", nil, &seasonsResp); err == nil && len(seasonsResp.Items) > 0 {
+		chosen := seasonsResp.Items[0]
+		for _, s := range seasonsResp.Items {
+			if s.SeasonNumber > 0 && !s.IsSpecials {
+				chosen = s
+				break
+			}
+		}
+		if playID := strings.TrimSpace(chosen.PlayContentID); playID != "" && playID != triedEpisode && playID != seriesID {
+			triedEpisode = playID
+			if epDetail, dErr := c.fetchViewerItem(ctx, playID); dErr == nil && epDetail != nil {
+				if lang := extractCatalogAudioLanguage(epDetail.AudioTracks, epDetail.Versions, epDetail.EffectiveAudioLanguage); lang != "" {
+					return lang, nil
+				}
+			}
+		}
+		if seasonID := strings.TrimSpace(chosen.ContentID); seasonID != "" {
+			var epResp catalogEpisodesResp
+			if epErr := c.doViewerJSON(ctx, "/api/v2/catalog/items/"+url.PathEscape(seasonID)+"/episodes", nil, &epResp); epErr == nil && len(epResp.Items) > 0 {
+				ep := epResp.Items[0]
+				if lang := extractCatalogAudioLanguage(ep.AudioTracks, ep.Versions, ep.EffectiveAudioLanguage); lang != "" {
+					return lang, nil
+				}
+				if epID := strings.TrimSpace(ep.ContentID); epID != "" && epID != triedEpisode {
+					if epDetail, dErr := c.fetchViewerItem(ctx, epID); dErr == nil && epDetail != nil {
+						if lang := extractCatalogAudioLanguage(epDetail.AudioTracks, epDetail.Versions, epDetail.EffectiveAudioLanguage); lang != "" {
+							return lang, nil
+						}
+					}
+				}
+			}
+		}
 	}
 	return "", nil
 }
@@ -845,58 +885,125 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		endpoint += "?" + query.Encode()
 	}
 
-	var reader io.Reader
-	if len(body) > 0 {
-		reader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return fmt.Errorf("build request %s %s: %s", method, path, c.redactor.Error(err))
-	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	req.Header.Set("Accept", "application/json")
-	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("request %s %s: %s", method, path, c.redactor.Error(err))
-	}
-	defer resp.Body.Close()
-
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if readErr != nil {
-		return fmt.Errorf("read response %s %s: %s", method, path, c.redactor.Error(readErr))
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := strings.TrimSpace(c.redactor.String(string(respBody)))
-		if len(snippet) > 512 {
-			snippet = snippet[:512]
+	for attempt := 0; attempt <= maxRateLimitRetries; attempt++ {
+		if err := c.waitRateLimit(ctx); err != nil {
+			return fmt.Errorf("request %s %s: %w", method, path, err)
 		}
-		return &jellyfin.APIError{
-			Server:     "silo",
-			StatusCode: resp.StatusCode,
-			Method:     method,
-			Path:       path,
-			Body:       snippet,
-		}
-	}
 
-	if out == nil {
+		var reader io.Reader
+		if len(body) > 0 {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+		if err != nil {
+			return fmt.Errorf("build request %s %s: %s", method, path, c.redactor.Error(err))
+		}
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Accept", "application/json")
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("request %s %s: %s", method, path, c.redactor.Error(err))
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("read response %s %s: %s", method, path, c.redactor.Error(readErr))
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateLimitRetries {
+			delay := parseRetryAfter(resp.Header.Get("Retry-After"), attempt)
+			c.noteRateLimit(delay)
+			continue
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			snippet := strings.TrimSpace(c.redactor.String(string(respBody)))
+			if len(snippet) > 512 {
+				snippet = snippet[:512]
+			}
+			return &jellyfin.APIError{
+				Server:     "silo",
+				StatusCode: resp.StatusCode,
+				Method:     method,
+				Path:       path,
+				Body:       snippet,
+			}
+		}
+
+		if out == nil {
+			return nil
+		}
+		if len(bytes.TrimSpace(respBody)) == 0 {
+			return fmt.Errorf("empty response body from silo %s %s", method, path)
+		}
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return fmt.Errorf("decode response %s %s: %s", method, path, c.redactor.Error(err))
+		}
 		return nil
 	}
-	if len(bytes.TrimSpace(respBody)) == 0 {
-		return fmt.Errorf("empty response body from silo %s %s", method, path)
+	return fmt.Errorf("request %s %s: exceeded rate-limit retries", method, path)
+}
+
+func (c *Client) noteRateLimit(delay time.Duration) {
+	until := time.Now().Add(delay)
+	c.rateLimitMu.Lock()
+	if until.After(c.rateLimitUntil) {
+		c.rateLimitUntil = until
 	}
-	if err := json.Unmarshal(respBody, out); err != nil {
-		return fmt.Errorf("decode response %s %s: %s", method, path, c.redactor.Error(err))
+	c.rateLimitMu.Unlock()
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	c.rateLimitMu.Lock()
+	until := c.rateLimitUntil
+	c.rateLimitMu.Unlock()
+
+	wait := time.Until(until)
+	if wait <= 0 {
+		return nil
 	}
-	return nil
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func parseRetryAfter(header string, attempt int) time.Duration {
+	header = strings.TrimSpace(header)
+	var d time.Duration
+	if header != "" {
+		if secs, err := strconv.Atoi(header); err == nil {
+			if secs <= 0 {
+				d = 250 * time.Millisecond
+			} else {
+				d = time.Duration(secs) * time.Second
+			}
+		} else if t, err := http.ParseTime(header); err == nil {
+			d = time.Until(t)
+		}
+	}
+	if d <= 0 {
+		d = defaultRateLimitDelay << attempt
+	}
+	if d < 100*time.Millisecond {
+		d = 100 * time.Millisecond
+	}
+	if d > maxRateLimitDelay {
+		d = maxRateLimitDelay
+	}
+	return d
 }
 
 func firstVersionFilePath(versions []adminCatalogVersion) string {
