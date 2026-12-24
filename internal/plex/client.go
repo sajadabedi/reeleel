@@ -70,8 +70,23 @@ func NewClient(opts Options) *Client {
 	if redactor == nil {
 		redactor = config.NewRedactor(opts.Token)
 	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if u, err := url.Parse(baseURL); err == nil {
+		u.RawQuery = ""
+		u.Fragment = ""
+		cleanPath := strings.TrimRight(u.Path, "/")
+		lowerPath := strings.ToLower(cleanPath)
+		switch {
+		case strings.HasSuffix(lowerPath, "/web/index.html"):
+			u.Path = cleanPath[:len(cleanPath)-len("/web/index.html")]
+			baseURL = strings.TrimRight(u.String(), "/")
+		case strings.HasSuffix(lowerPath, "/web"):
+			u.Path = cleanPath[:len(cleanPath)-len("/web")]
+			baseURL = strings.TrimRight(u.String(), "/")
+		}
+	}
 	return &Client{
-		baseURL:        strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		baseURL:        baseURL,
 		token:          opts.Token,
 		clientName:     sanitizeHeaderField(defaultIfEmpty(opts.ClientName, "Reeleel")),
 		deviceID:       sanitizeHeaderField(defaultIfEmpty(opts.DeviceID, "reeleel-service")),

@@ -777,3 +777,44 @@ func TestSeasonWithoutKnownParentDirectoryStaysVirtual(t *testing.T) {
 		t.Fatalf("expected virtual season, got %+v, %v", item, err)
 	}
 }
+
+func TestClientStripsTrailingWebSuffix(t *testing.T) {
+	cases := []struct {
+		name     string
+		suffix   string
+		wantPath string
+	}{
+		{name: "plain root", suffix: "", wantPath: "/"},
+		{name: "web", suffix: "/web", wantPath: "/"},
+		{name: "web trailing slash", suffix: "/web/", wantPath: "/"},
+		{name: "web index html", suffix: "/web/index.html", wantPath: "/"},
+		{name: "uppercase web index with fragment", suffix: "/WEB/index.html#!/media/1", wantPath: "/"},
+		{name: "subpath with web", suffix: "/plex/web", wantPath: "/plex/"},
+		{name: "non-matching suffix preserved", suffix: "/myweb", wantPath: "/myweb/"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaContainer": map[string]any{
+						"friendlyName":      "HomePlex",
+						"version":           "1.43.6",
+						"machineIdentifier": "plex-id",
+					},
+				})
+			}))
+			defer srv.Close()
+
+			client := NewClient(Options{BaseURL: srv.URL + tc.suffix, Token: "tok"})
+			if _, err := client.GetSystemInfo(context.Background()); err != nil {
+				t.Fatalf("GetSystemInfo(%q) failed: %v", tc.suffix, err)
+			}
+			if gotPath != tc.wantPath {
+				t.Fatalf("suffix %q: got request path %q, want %q", tc.suffix, gotPath, tc.wantPath)
+			}
+		})
+	}
+}
