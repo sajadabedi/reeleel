@@ -78,7 +78,7 @@ func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireWebhookAuth(next http.Handler) http.Handler {
+func (s *Server) requireWebhookAuth(next http.Handler, allowQuerySecret bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected := s.cfg.WebhookSecret
 		if expected == "" {
@@ -96,6 +96,12 @@ func (s *Server) requireWebhookAuth(next http.Handler) http.Handler {
 		}
 		if bearer, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
 			if constantTimeEquals(bearer, expected) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		if allowQuerySecret && s.cfg.WebhookSecret != "" {
+			if querySecret := strings.TrimSpace(r.URL.Query().Get("secret")); querySecret != "" && constantTimeEquals(querySecret, s.cfg.WebhookSecret) {
 				next.ServeHTTP(w, r)
 				return
 			}

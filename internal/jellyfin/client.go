@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +176,23 @@ func NormalizeTimestamp(raw string) string {
 		}
 	}
 	return raw
+}
+
+// SortMediaItems orders media items newest DateCreated first, then Name ascending (case-insensitive), then Id ascending.
+func SortMediaItems(items []MediaItem) {
+	sort.SliceStable(items, func(i, j int) bool {
+		di := NormalizeTimestamp(items[i].DateCreated)
+		dj := NormalizeTimestamp(items[j].DateCreated)
+		if di != dj {
+			return di > dj
+		}
+		ni := strings.ToLower(items[i].Name)
+		nj := strings.ToLower(items[j].Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return items[i].Id < items[j].Id
+	})
 }
 
 type itemsResponse struct {

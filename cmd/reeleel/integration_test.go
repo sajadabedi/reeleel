@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/httpapi"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/plex"
 	"github.com/sajadabedi/reeleel/internal/scanner"
 	"github.com/sajadabedi/reeleel/internal/testutil"
 )
@@ -904,4 +906,243 @@ func TestMigrateWorkflowEndToEndIntegration(t *testing.T) {
 	if !item.HasLocalTrailer || !strings.Contains(strings.Join(item.LocalTrailers, ","), movedTrailer) {
 		t.Fatalf("expected item local_trailers to contain %q, got %+v", movedTrailer, item.LocalTrailers)
 	}
+}
+
+func TestPlexWorkflowIntegration(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	for _, d := range []string{movieDir, seriesDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
+	if err := os.WriteFile(movieFile, []byte("movie"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const plexToken = "integration-plex-token"
+	const svcToken = "integration-svc-token"
+	const tmdbKey = "integration-tmdb-key"
+
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/438631/videos":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"name": "Official Trailer", "key": "8g18jFHCLXk", "site": "YouTube", "type": "Trailer", "official": true, "iso_639_1": "en", "size": 1080},
+				},
+			})
+		case "/3/tv/95396/videos":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"name": "Official Trailer", "key": "xEQP4VVuyrY", "site": "YouTube", "type": "Trailer", "official": true, "iso_639_1": "en", "size": 1080},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tmdbSrv.Close()
+
+	mockPlex := testutil.NewMockPlex(plexToken, []testutil.MockPlexItem{
+		{
+			RatingKey: "10",
+			Title:     "Dune",
+			Type:      "movie",
+			Year:      2021,
+			AddedAt:   1700000200,
+			Path:      movieFile,
+			TMDBID:    "438631",
+		},
+		{
+			RatingKey: "20",
+			Title:     "Severance",
+			Type:      "show",
+			Year:      2022,
+			AddedAt:   1700000100,
+			Path:      seriesDir,
+			TMDBID:    "95396",
+		},
+	})
+	defer mockPlex.Close()
+
+	env := map[string]string{
+		"PLEX_URL":              mockPlex.Server.URL,
+		"PLEX_TOKEN":            plexToken,
+		"MEDIA_PATH":            mediaRoot,
+		"CONFIG_PATH":           configDir,
+		"LISTEN_ADDR":           "127.0.0.1:0",
+		"SERVICE_API_TOKEN":     svcToken,
+		"TMDB_API_KEY":          tmdbKey,
+		"AUTO_DOWNLOAD_MODE":    "off",
+		"DOWNLOAD_DELAY":        "0s",
+		"TRAILER_DOWNLOAD_MODE": config.TrailerDownloadModeBest,
+		"COMMAND_TIMEOUT":       "1m",
+		"PROBE_TIMEOUT":         "15s",
+	}
+	cfg, err := config.LoadFromEnv(func(k string) string { return env[k] }, "v0.9.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TrailerDirName != "Trailers" || filepath.Base(cfg.DBPath()) != "trailers-plex.db" {
+		t.Fatalf("unexpected Plex defaults: dir=%q db=%q", cfg.TrailerDirName, cfg.DBPath())
+	}
+
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	red := cfg.NewRedactor()
+	plexClient := plex.NewClient(plex.Options{
+		BaseURL:  cfg.PlexURL,
+		Token:    cfg.PlexToken,
+		Redactor: red,
+	})
+	runner := &testutil.FakeMediaRunner{
+		ProbePayload: map[string]string{
+			"https://www.youtube.com/watch?v=8g18jFHCLXk": `{"id":"8g18jFHCLXk","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":184,"language":"en","height":1080}`,
+			"https://www.youtube.com/watch?v=xEQP4VVuyrY": `{"id":"xEQP4VVuyrY","title":"Severance Official Trailer","channel":"Apple TV","duration":145,"language":"en","height":1080}`,
+		},
+	}
+	tmdb := candidates.NewTMDBClient(tmdbKey, tmdbSrv.URL+"/3", nil, red)
+	disc := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
+		Prober:         candidates.NewProber(runner, "yt-dlp", "", red),
+		TMDB:           tmdb,
+		SeriesLanguage: plexClient,
+	})
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	mgr := jobs.NewManager(jobs.ManagerOptions{
+		Config:     cfg,
+		DB:         db,
+		Jellyfin:   plexClient,
+		Discoverer: disc,
+		Downloader: dl,
+		Redactor:   red,
+		PollEvery:  20 * time.Millisecond,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	sc := scanner.New(cfg, db, plexClient, mgr, red, nil)
+	apiSrv := httpapi.NewServer(httpapi.ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         plexClient,
+		Discoverer:       disc,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	defer func() { _ = apiSrv.Shutdown(context.Background()) }()
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	// 1. Trigger backfill scan queuing both Movie and Show via TMDb discovery.
+	scanReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/scan", bytes.NewBufferString(`{"queue_missing":true}`))
+	scanReq.Header.Set("Authorization", "Bearer "+svcToken)
+	resp, err := http.DefaultClient.Do(scanReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanSum scanner.ScanSummary
+	if err := json.NewDecoder(resp.Body).Decode(&scanSum); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if scanSum.QueuedCount != 2 || scanSum.TotalItems != 2 {
+		t.Fatalf("expected 2 queued Plex items, got %+v", scanSum)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		counts, _ := db.GetJobCounts(ctx)
+		if counts[database.JobStateCompleted] == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	counts, _ := db.GetJobCounts(ctx)
+	if counts[database.JobStateCompleted] != 2 {
+		t.Fatalf("expected 2 completed Plex jobs, got %+v", counts)
+	}
+
+	// Verify exact "Trailers" directory casing via os.ReadDir (case-safe even on macOS).
+	for _, itemDir := range []string{movieDir, seriesDir} {
+		entries, readErr := os.ReadDir(itemDir)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		foundExact := false
+		for _, e := range entries {
+			if e.IsDir() && e.Name() == "Trailers" {
+				foundExact = true
+			}
+		}
+		if !foundExact {
+			t.Fatalf("expected exact Trailers directory in %q, entries=%v", itemDir, entries)
+		}
+		if _, statErr := os.Stat(filepath.Join(itemDir, "Trailers", "Official Trailer.mp4")); statErr != nil {
+			t.Fatalf("expected placed trailer in %q: %v", itemDir, statErr)
+		}
+	}
+
+	if refreshed := mockPlex.RefreshedIDs(); len(refreshed) != 2 {
+		t.Fatalf("expected 2 Plex refresh calls, got %v", refreshed)
+	}
+
+	// 2. Second scan must be idempotent.
+	secondSum, err := sc.RunScan(ctx, scanner.ScanOptions{QueueMissing: true, Source: "verify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondSum.AlreadyPresentCount != 2 || secondSum.MissingCount != 0 || secondSum.QueuedCount != 0 {
+		t.Fatalf("second Plex scan was not idempotent: %+v", secondSum)
+	}
+
+	// 3. Status exposes plex reachable and redacts PLEX_TOKEN.
+	stReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/status", nil)
+	stReq.Header.Set("Authorization", "Bearer "+svcToken)
+	stResp, err := http.DefaultClient.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stBuf bytes.Buffer
+	_, _ = stBuf.ReadFrom(stResp.Body)
+	_ = stResp.Body.Close()
+	if !strings.Contains(stBuf.String(), `"plex":{"reachable":true`) || strings.Contains(stBuf.String(), plexToken) {
+		t.Fatalf("unexpected Plex status JSON: %s", stBuf.String())
+	}
+
+	// 4. Multipart Plex webhook returns 202 accepted.
+	var mwBuf bytes.Buffer
+	mw := multipart.NewWriter(&mwBuf)
+	if err := mw.WriteField("payload", `{"event":"library.new","Metadata":{"type":"movie","ratingKey":"10"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	whReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/plex", &mwBuf)
+	whReq.Header.Set("Content-Type", mw.FormDataContentType())
+	whReq.Header.Set("Authorization", "Bearer "+svcToken)
+	whResp, err := http.DefaultClient.Do(whReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = whResp.Body.Close()
+	if whResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected Plex webhook 202, got %d", whResp.StatusCode)
+	}
+	time.Sleep(50 * time.Millisecond)
 }

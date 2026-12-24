@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -912,6 +913,109 @@ func (s *Server) handleJellyfinWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,
 		"item_id":  itemID,
+	})
+}
+
+type plexWebhookPayload struct {
+	Event    string `json:"event"`
+	Metadata struct {
+		Type                 string `json:"type"`
+		RatingKey            string `json:"ratingKey"`
+		ParentRatingKey      string `json:"parentRatingKey"`
+		GrandparentRatingKey string `json:"grandparentRatingKey"`
+	} `json:"Metadata"`
+}
+
+func (s *Server) handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+
+	var payload plexWebhookPayload
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(strings.ToLower(mediaType), "multipart/") {
+		if err := r.ParseMultipartForm(2 << 20); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", err.Error())
+			return
+		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		rawPayload := strings.TrimSpace(r.FormValue("payload"))
+		if rawPayload == "" {
+			writeError(w, r, http.StatusBadRequest, "missing_payload", "multipart payload field is required")
+			return
+		}
+		if err := json.Unmarshal([]byte(rawPayload), &payload); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	} else {
+		if err := decodeOptionalJSON(r, &payload); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+
+	if event := strings.TrimSpace(payload.Event); event != "" && !strings.EqualFold(event, "library.new") {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": false,
+			"ignored":  true,
+			"reason":   "event is not library.new",
+		})
+		return
+	}
+
+	var primary, secondary string
+	switch strings.ToLower(strings.TrimSpace(payload.Metadata.Type)) {
+	case "", "movie", "show":
+		primary = strings.TrimSpace(payload.Metadata.RatingKey)
+	case "season":
+		primary = strings.TrimSpace(payload.Metadata.ParentRatingKey)
+		if s.cfg.SeasonTrailers {
+			secondary = strings.TrimSpace(payload.Metadata.RatingKey)
+		}
+	case "episode":
+		primary = strings.TrimSpace(payload.Metadata.GrandparentRatingKey)
+		if s.cfg.SeasonTrailers {
+			secondary = strings.TrimSpace(payload.Metadata.ParentRatingKey)
+		}
+	default:
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": false,
+			"ignored":  true,
+			"reason":   "unsupported media type",
+		})
+		return
+	}
+
+	var itemIDs []string
+	if primary != "" {
+		itemIDs = append(itemIDs, primary)
+	}
+	if secondary != "" && secondary != primary {
+		itemIDs = append(itemIDs, secondary)
+	}
+	if len(itemIDs) == 0 {
+		writeError(w, r, http.StatusBadRequest, "missing_item_id", "Metadata.ratingKey is required")
+		return
+	}
+
+	s.bgWG.Add(1)
+	go func(ids []string) {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(s.bgCtx, 2*time.Minute)
+		defer cancel()
+		queueIfMissing := s.cfg.AutoDownloadMode == "new" || s.cfg.AutoDownloadMode == "all"
+		_, _ = s.scanner.RunScan(ctx, scanner.ScanOptions{
+			ItemIDs:      ids,
+			QueueMissing: queueIfMissing,
+			Source:       "webhook",
+		})
+	}(itemIDs)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"item_id":  itemIDs[0],
+		"item_ids": itemIDs,
 	})
 }
 

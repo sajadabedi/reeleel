@@ -24,8 +24,17 @@ import (
 	"github.com/sajadabedi/reeleel/internal/httpapi"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
+	"github.com/sajadabedi/reeleel/internal/plex"
 	"github.com/sajadabedi/reeleel/internal/scanner"
 )
+
+type mediaServerClient interface {
+	GetSystemInfo(ctx context.Context) (*jellyfin.SystemInfo, error)
+	ListMediaItems(ctx context.Context) ([]jellyfin.MediaItem, error)
+	GetItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error)
+	GetSeriesAudioLanguage(ctx context.Context, seriesID string) (string, error)
+	RefreshItem(ctx context.Context, itemID string) error
+}
 
 var (
 	version = "dev"
@@ -267,22 +276,38 @@ func runServer() error {
 		}
 	}()
 
-	serverOptions := jellyfin.Options{
-		BaseURL:        cfg.JellyfinURL,
-		APIKey:         cfg.JellyfinAPIKey,
-		ClientName:     cfg.JellyfinClientName,
-		DeviceName:     cfg.JellyfinDeviceName,
-		DeviceID:       cfg.JellyfinDeviceID,
-		Version:        cfg.Version,
-		Redactor:       redactor,
-		IncludeSeasons: cfg.SeasonTrailers,
+	var msClient mediaServerClient
+	serverURL := cfg.JellyfinURL
+	if cfg.PlexURL != "" {
+		serverURL = cfg.PlexURL
+		msClient = plex.NewClient(plex.Options{
+			BaseURL:        cfg.PlexURL,
+			Token:          cfg.PlexToken,
+			ClientName:     cfg.JellyfinClientName,
+			DeviceID:       cfg.JellyfinDeviceID,
+			Version:        cfg.Version,
+			Redactor:       redactor,
+			IncludeSeasons: cfg.SeasonTrailers,
+		})
+	} else {
+		serverOptions := jellyfin.Options{
+			BaseURL:        cfg.JellyfinURL,
+			APIKey:         cfg.JellyfinAPIKey,
+			ClientName:     cfg.JellyfinClientName,
+			DeviceName:     cfg.JellyfinDeviceName,
+			DeviceID:       cfg.JellyfinDeviceID,
+			Version:        cfg.Version,
+			Redactor:       redactor,
+			IncludeSeasons: cfg.SeasonTrailers,
+		}
+		if cfg.EmbyURL != "" {
+			serverURL = cfg.EmbyURL
+			serverOptions.BaseURL = cfg.EmbyURL
+			serverOptions.APIKey = cfg.EmbyAPIKey
+			serverOptions.Emby = true
+		}
+		msClient = jellyfin.NewClient(serverOptions)
 	}
-	if cfg.EmbyURL != "" {
-		serverOptions.BaseURL = cfg.EmbyURL
-		serverOptions.APIKey = cfg.EmbyAPIKey
-		serverOptions.Emby = true
-	}
-	jfClient := jellyfin.NewClient(serverOptions)
 
 	runner := downloader.ExecRunner{}
 	depCtx, depCancel := context.WithTimeout(rootCtx, 5*time.Second)
@@ -323,7 +348,7 @@ func runServer() error {
 	discoverer := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
 		Prober:           prober,
 		TMDB:             tmdb,
-		SeriesLanguage:   jfClient,
+		SeriesLanguage:   msClient,
 		DefaultLanguages: cfg.TrailerLanguages,
 		DefaultStrict:    cfg.TrailerLanguageStrict,
 	})
@@ -332,7 +357,7 @@ func runServer() error {
 	jobManager := jobs.NewManager(jobs.ManagerOptions{
 		Config:               cfg,
 		DB:                   db,
-		Jellyfin:             jfClient,
+		Jellyfin:             msClient,
 		Discoverer:           discoverer,
 		Downloader:           dl,
 		Redactor:             redactor,
@@ -343,13 +368,13 @@ func runServer() error {
 		return fmt.Errorf("start job manager: %w", err)
 	}
 
-	libScanner := scanner.New(cfg, db, jfClient, jobManager, redactor, logger)
+	libScanner := scanner.New(cfg, db, msClient, jobManager, redactor, logger)
 	libScanner.StartScheduler(rootCtx)
 
 	httpServer := httpapi.NewServer(httpapi.ServerOptions{
 		Config:       cfg,
 		DB:           db,
-		Jellyfin:     jfClient,
+		Jellyfin:     msClient,
 		Discoverer:   discoverer,
 		Jobs:         jobManager,
 		Scanner:      libScanner,
@@ -363,7 +388,7 @@ func runServer() error {
 		logger.Info("starting reeleel server",
 			"version", cfg.Version,
 			"listen_addr", cfg.ListenAddr,
-			cfg.ServerType()+"_url", serverOptions.BaseURL,
+			cfg.ServerType()+"_url", serverURL,
 			"media_path", cfg.MediaPath,
 			"auto_download_mode", cfg.AutoDownloadMode,
 			"max_height", cfg.MaxHeight,
@@ -373,6 +398,9 @@ func runServer() error {
 			"trailer_language_strict", cfg.TrailerLanguageStrict,
 			"season_trailers", cfg.SeasonTrailers,
 		)
+		if cfg.PlexURL != "" && cfg.TMDBAPIKey == "" {
+			logger.Warn("Plex does not expose remote trailer URLs; configure TMDB_API_KEY for automatic trailer discovery")
+		}
 		if cfg.SeasonTrailers && cfg.TMDBAPIKey == "" {
 			logger.Warn("SEASON_TRAILERS is enabled without TMDB_API_KEY; automatic season discovery requires TMDb when the server has no trailer links")
 		}

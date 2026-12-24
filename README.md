@@ -5,7 +5,13 @@
 <h1 align="center">Reeleel</h1>
 
 <p align="center">
-  <strong>Lightweight, automatic local trailers for Jellyfin and Emby.</strong>
+  <strong>Lightweight, automatic local trailers for Jellyfin, Emby, and Plex.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Jellyfin-00A4DC?style=for-the-badge&logo=jellyfin&logoColor=white" alt="Jellyfin" height="24" />
+  <img src="https://img.shields.io/badge/Emby-52B54B?style=for-the-badge&logo=emby&logoColor=white" alt="Emby" height="24" />
+  <img src="https://img.shields.io/badge/Plex-282A2D?style=for-the-badge&logo=plex&logoColor=E5A00D" alt="Plex" height="24" />
 </p>
 
 <p align="center">
@@ -25,12 +31,12 @@
 
 ---
 
-Reeleel scans your Jellyfin or Emby library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. Built for Raspberry Pis, mini PCs, and NAS boxes.
+Reeleel scans your Jellyfin, Emby, or Plex library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. Built for Raspberry Pis, mini PCs, and NAS boxes.
 
 ## Why Reeleel
 
 - **Lightweight:** Single Go binary with embedded SQLite and near-zero idle usage.
-- **No transcoding:** Stream-copies 1080p trailers to `.mp4` on a schedule or via Jellyfin webhook.
+- **No transcoding:** Stream-copies 1080p trailers to `.mp4` on a schedule or via Jellyfin/Plex webhook.
 - **Safe by default:** Baselines your existing library first, preserves local trailers, and never modifies your media.
 - **Flexible & language-aware:** Downloads all remote trailers or only the top pick, preferring `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md#language-specific-trailers)).
 - **Native layout:** Saves trailers inside `trailers/` beside your media and refreshes titles automatically.
@@ -71,19 +77,20 @@ services:
       - "127.0.0.1:7890:7890"
 ```
 
-Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
+Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY`; for Plex, swap in `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
 
 > [!TIP]
-> For native Windows Jellyfin or Emby, see [Windows path mapping](docs/REFERENCE.md#windows-path-mapping). For two containers, ensure the container path on the right side of your media volume (`/data`) matches what Jellyfin or Emby sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
+> For native Windows Jellyfin, Emby, or Plex, see [Windows path mapping](docs/REFERENCE.md#windows-path-mapping). For two containers, ensure the container path on the right side of your media volume (`/data`) matches what your media server sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
 
 ## Getting an API key
 
 - **Jellyfin:** Open **Dashboard** → **API Keys**, click **+**, name it `Reeleel`, and paste the key into `JELLYFIN_API_KEY`.
 - **Emby:** Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) from the server dashboard and set `EMBY_URL` and `EMBY_API_KEY`.
+- **Plex:** [Find your Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) and set `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY` (Plex does not expose remote trailer URLs). Enable **Use local assets** in each Plex library's **Advanced** settings.
 
 ## How it works
 
-Reeleel baselines your library on its first scan, checks for new titles every 30 minutes (or on demand via Jellyfin webhook), downloads one 1080p trailer at a time with a 2-minute YouTube delay, validates streams with `ffprobe`, and atomically moves finished files into place before refreshing the title.
+Reeleel baselines your library on its first scan, checks for new titles every 30 minutes (or on demand via Jellyfin/Plex webhook), downloads one 1080p trailer at a time with a 2-minute YouTube delay, validates streams with `ffprobe`, and atomically moves finished files into place before refreshing the title.
 
 Set `AUTO_DOWNLOAD_MODE` to control automatic behavior (default: `new`):
 
@@ -103,7 +110,7 @@ docker exec reeleel reeleel migrate --dry-run
 docker exec reeleel reeleel migrate --apply
 ```
 
-Trailers are saved inside a `trailers/` folder next to each item's media:
+Trailers are saved inside a `trailers/` folder (default `Trailers/` for Plex) next to each item's media:
 
 ```text
 Your Content Folder/
