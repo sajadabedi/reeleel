@@ -744,6 +744,8 @@ func TestInvalidResponsesAndPaginationGuards(t *testing.T) {
 						}},
 					},
 				})
+			case "/library/metadata/show-1":
+				_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"show-1","Location":[{"path":"/TV/Show"}]}]}}`))
 			case "/library/metadata/season-err/children":
 				w.WriteHeader(http.StatusInternalServerError)
 			default:
@@ -756,4 +758,22 @@ func TestInvalidResponsesAndPaginationGuards(t *testing.T) {
 			t.Fatalf("expected HTTP 500 propagation from season /children, got %v", err)
 		}
 	})
+}
+
+func TestSeasonWithoutKnownParentDirectoryStaysVirtual(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/library/metadata/season":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"season","parentRatingKey":"missing","type":"season","index":1}]}}`))
+		case "/library/metadata/season/children":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"file":"/TV/Show/Episode.mkv"}]}]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	item, err := NewClient(Options{BaseURL: srv.URL, Token: "tok"}).GetItem(context.Background(), "season")
+	if err != nil || item.LocationType != "Virtual" || item.Path != "" {
+		t.Fatalf("expected virtual season, got %+v, %v", item, err)
+	}
 }

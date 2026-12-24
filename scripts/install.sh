@@ -287,6 +287,7 @@ main() {
   local concurrency="${env_concurrency:-${old_concurrency:-1}}"
   local download_delay="${env_download_delay:-${old_download_delay:-2m}}"
   if [[ "$server_type" == "plex" && "$old_trailer_dir" == "trailers" && -z "${TRAILER_DIR_NAME:-}" && -z "$(read_existing_env_var "$existing_env" "PLEX_URL" || true)" ]]; then
+    log_warn "On case-sensitive filesystems, rename existing trailers/ folders to Trailers/ for Plex. The installer leaves media files untouched."
     old_trailer_dir=""
   fi
   local trailer_dir_name="${env_trailer_dir:-${old_trailer_dir:-$default_trailer_dir}}"

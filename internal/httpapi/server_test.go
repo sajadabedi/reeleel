@@ -1303,13 +1303,14 @@ func TestReadyzDependenciesAndYouTubeStatusResume(t *testing.T) {
 	}
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
 
-	if _, err := mgr.Enqueue(ctx, jobs.EnqueueRequest{
+	job, err := mgr.Enqueue(ctx, jobs.EnqueueRequest{
 		ItemID:       "mv-s",
 		ItemName:     "StatusMovie",
 		ItemType:     "Movie",
 		CandidateURL: "https://www.youtube.com/watch?v=STATUS00001",
 		DownloadMode: config.TrailerDownloadModeAll,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -1321,6 +1322,11 @@ func TestReadyzDependenciesAndYouTubeStatusResume(t *testing.T) {
 	}
 	if !mgr.Status().YouTubeBlocked {
 		t.Fatal("expected manager to become YouTubeBlocked")
+	}
+
+	// Prevent the always-failing fixture from immediately blocking the queue again on resume.
+	if _, err := mgr.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	sc := scanner.New(cfg, db, jf, mgr, red, nil)
