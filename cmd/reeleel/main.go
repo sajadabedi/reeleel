@@ -26,6 +26,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/jobs"
 	"github.com/sajadabedi/reeleel/internal/plex"
 	"github.com/sajadabedi/reeleel/internal/scanner"
+	"github.com/sajadabedi/reeleel/internal/silo"
 )
 
 type mediaServerClient interface {
@@ -286,6 +287,14 @@ func runServer() error {
 			ClientName:     cfg.JellyfinClientName,
 			DeviceID:       cfg.JellyfinDeviceID,
 			Version:        cfg.Version,
+			Redactor:       redactor,
+			IncludeSeasons: cfg.SeasonTrailers,
+		})
+	} else if cfg.SiloURL != "" {
+		serverURL = cfg.SiloURL
+		msClient = silo.NewClient(silo.Options{
+			BaseURL:        cfg.SiloURL,
+			APIKey:         cfg.SiloAPIKey,
 			Redactor:       redactor,
 			IncludeSeasons: cfg.SeasonTrailers,
 		})

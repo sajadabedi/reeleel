@@ -33,6 +33,8 @@ type Config struct {
 	EmbyAPIKey         string
 	PlexURL            string
 	PlexToken          string
+	SiloURL            string
+	SiloAPIKey         string
 
 	MediaPath             string
 	MediaPathMappings     library.PathMappings
@@ -74,6 +76,8 @@ type RedactedSummary struct {
 	EmbyAPIKeySet         bool     `json:"emby_api_key_set,omitempty"`
 	PlexURL               string   `json:"plex_url,omitempty"`
 	PlexTokenSet          bool     `json:"plex_token_set,omitempty"`
+	SiloURL               string   `json:"silo_url,omitempty"`
+	SiloAPIKeySet         bool     `json:"silo_api_key_set,omitempty"`
 	MediaPath             string   `json:"media_path"`
 	ConfigPath            string   `json:"config_path"`
 	ListenAddr            string   `json:"listen_addr"`
@@ -125,6 +129,8 @@ func (c Config) Summary() RedactedSummary {
 		EmbyAPIKeySet:         c.EmbyAPIKey != "",
 		PlexURL:               c.PlexURL,
 		PlexTokenSet:          c.PlexToken != "",
+		SiloURL:               c.SiloURL,
+		SiloAPIKeySet:         c.SiloAPIKey != "",
 		MediaPath:             c.MediaPath,
 		ConfigPath:            c.ConfigPath,
 		ListenAddr:            c.ListenAddr,
@@ -162,6 +168,9 @@ func (c Config) DBPath() string {
 	if c.PlexURL != "" {
 		return filepath.Join(c.ConfigPath, "trailers-plex.db")
 	}
+	if c.SiloURL != "" {
+		return filepath.Join(c.ConfigPath, "trailers-silo.db")
+	}
 	return filepath.Join(c.ConfigPath, "trailers.db")
 }
 
@@ -172,6 +181,9 @@ func (c Config) ServerType() string {
 	}
 	if c.PlexURL != "" {
 		return "plex"
+	}
+	if c.SiloURL != "" {
+		return "silo"
 	}
 	return "jellyfin"
 }
@@ -215,6 +227,8 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		EmbyAPIKey:          strings.TrimSpace(getenv("EMBY_API_KEY")),
 		PlexURL:             plexURL,
 		PlexToken:           plexToken,
+		SiloURL:             strings.TrimSpace(getenv("SILO_URL")),
+		SiloAPIKey:          strings.TrimSpace(getenv("SILO_API_KEY")),
 		MediaPath:           get("MEDIA_PATH", "/data"),
 		ConfigPath:          get("CONFIG_PATH", "/config"),
 		ListenAddr:          get("LISTEN_ADDR", ":7890"),
@@ -323,6 +337,7 @@ func (c *Config) Validate() error {
 		{c.JellyfinURL != "" || c.JellyfinAPIKey != "", &c.JellyfinURL, c.JellyfinAPIKey, "JELLYFIN_URL", "JELLYFIN_API_KEY"},
 		{c.EmbyURL != "" || c.EmbyAPIKey != "", &c.EmbyURL, c.EmbyAPIKey, "EMBY_URL", "EMBY_API_KEY"},
 		{c.PlexURL != "" || c.PlexToken != "", &c.PlexURL, c.PlexToken, "PLEX_URL", "PLEX_TOKEN"},
+		{c.SiloURL != "" || c.SiloAPIKey != "", &c.SiloURL, c.SiloAPIKey, "SILO_URL", "SILO_API_KEY"},
 	}
 	selected := servers[0]
 	configured := 0
@@ -333,7 +348,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	if configured > 1 {
-		return fmt.Errorf("configure only one media server: JELLYFIN_URL/JELLYFIN_API_KEY, EMBY_URL/EMBY_API_KEY, or PLEX_URL/PLEX_TOKEN")
+		return fmt.Errorf("configure only one media server: JELLYFIN_URL/JELLYFIN_API_KEY, EMBY_URL/EMBY_API_KEY, PLEX_URL/PLEX_TOKEN, or SILO_URL/SILO_API_KEY")
 	}
 	serverURL, apiKey, urlEnv, keyEnv := selected.url, selected.key, selected.urlEnv, selected.keyEnv
 	if *serverURL == "" {
@@ -530,7 +545,7 @@ func (c Config) ValidatePaths() error {
 
 // NewRedactor constructs a Redactor configured with all active secrets.
 func (c Config) NewRedactor() *Redactor {
-	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.PlexToken, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
+	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.PlexToken, c.SiloAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
 }
 
 func validateSafeName(val, envName string) error {

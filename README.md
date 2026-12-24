@@ -5,13 +5,14 @@
 <h1 align="center">Reeleel</h1>
 
 <p align="center">
-  <strong>Lightweight, automatic local trailers for Jellyfin, Emby, and Plex.</strong>
+  <strong>Lightweight, automatic local trailers for Jellyfin, Emby, Plex, and Silo.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Jellyfin-00A4DC?style=for-the-badge&logo=jellyfin&logoColor=white" alt="Jellyfin" height="24" />
   <img src="https://img.shields.io/badge/Emby-52B54B?style=for-the-badge&logo=emby&logoColor=white" alt="Emby" height="24" />
   <img src="https://img.shields.io/badge/Plex-282A2D?style=for-the-badge&logo=plex&logoColor=E5A00D" alt="Plex" height="24" />
+  <img src="https://img.shields.io/badge/Silo-1718c9?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik04LjUgMS41bDggMy42Yy43LjMuNyAxLjMgMCAxLjZsLTggMy42Yy0uNi4zLTEuMy0uMi0xLjMtLjhWMi4zYzAtLjcuNy0xLjEgMS4zLS44eiIvPjxwYXRoIGQ9Ik03LjIgMTIuMmw5LjYtNC4yYy42LS4zIDEuMi4yIDEuMi44djIuMmMwIC40LS4yLjgtLjYuOWwtOS42IDQuMmMtLjYuMy0xLjItLjItMS4yLS44di0yLjJjMC0uNC4yLS44LjYtLjl6bTAgNC41bDkuNi00LjJjLjYtLjMgMS4yLjIgMS4yLjh2Mi4yYzAgLjQtLjIuOC0uNi45bC05LjYgNC4yYy0uNi4zLTEuMi0uMi0xLjItLjh2LTIuMmMwLS40LjItLjguNi0uOXptMCA0LjVsOS42LTQuMmMuNi0uMyAxLjIuMiAxLjIuOHYyLjJjMCAuNC0uMi44LS42LjlsLTkuNiA0LjJjLS42LjMtMS4yLS4yLTEuMi0uOHYtMi4yYzAtLjQuMi0uOC42LS45eiIvPjwvc3ZnPg%3D%3D" alt="Silo" height="24" />
 </p>
 
 <p align="center">
@@ -31,7 +32,7 @@
 
 ---
 
-Reeleel scans your Jellyfin, Emby, or Plex library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. Built for Raspberry Pis, mini PCs, and NAS boxes.
+Reeleel scans your Jellyfin, Emby, Plex, or Silo library, downloads official trailers for newly added titles (or your whole library on demand), and saves them alongside your media. Built for Raspberry Pis, mini PCs, and NAS boxes.
 
 ## Why Reeleel
 
@@ -77,16 +78,17 @@ services:
       - "127.0.0.1:7890:7890"
 ```
 
-Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY`; for Plex, swap in `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
+Then run `docker compose up -d`. For Emby, swap in `EMBY_URL` and `EMBY_API_KEY`; for Plex, swap in `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`; for Silo, swap in `SILO_URL` and `SILO_API_KEY` (see [.env.example](.env.example) and [docker-compose.example.yml](docker-compose.example.yml)).
 
 > [!TIP]
-> For native Windows Jellyfin, Emby, or Plex, see [Windows path mapping](docs/REFERENCE.md#windows-path-mapping). For two containers, ensure the container path on the right side of your media volume (`/data`) matches what your media server sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
+> For native Windows Jellyfin, Emby, Plex, or Silo, see [Windows path mapping](docs/REFERENCE.md#windows-path-mapping). For two containers, ensure the container path on the right side of your media volume (`/data`) matches what your media server sees inside its own container. Running on Unraid? Use the [Unraid notes](docs/REFERENCE.md#unraid) and [Docker template](unraid/reeleel.xml).
 
 ## Getting an API key
 
 - **Jellyfin:** Open **Dashboard** → **API Keys**, click **+**, name it `Reeleel`, and paste the key into `JELLYFIN_API_KEY`.
 - **Emby:** Create an [Emby API key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) from the server dashboard and set `EMBY_URL` and `EMBY_API_KEY`.
 - **Plex:** [Find your Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) and set `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY` (Plex does not expose remote trailer URLs). Enable **Use local assets** in each Plex library's **Advanced** settings.
+- **Silo:** Open **Admin** → **Sign-in & Security** → **API Keys**, create an **unscoped admin API key** (required for item files, metadata refresh, and viewer trailer/language enrichment; `admin:catalog:paths` alone is insufficient), and set `SILO_URL` and `SILO_API_KEY`.
 
 ## How it works
 

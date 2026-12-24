@@ -7,6 +7,7 @@ set -euo pipefail
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 PLEX_URL=http://plex:32400 PLEX_TOKEN=... TMDB_API_KEY=... bash install.sh
+#   NONINTERACTIVE=1 SILO_URL=http://silo:8080 SILO_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
 DEFAULT_IMAGE_TAG="v0.8.1"
@@ -156,24 +157,29 @@ main() {
   fi
 
   local server_type="jellyfin"
-  local has_jf=0 has_emby=0 has_plex=0
+  local has_jf=0 has_emby=0 has_plex=0 has_silo=0
   if [[ -n "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then has_jf=1; fi
   if [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" ]]; then has_emby=1; fi
   if [[ -n "${PLEX_URL:-}${PLEX_TOKEN:-}" ]]; then has_plex=1; fi
-  if (( has_jf + has_emby + has_plex > 1 )); then
-    die "Configure one media server: Jellyfin, Emby, or Plex."
+  if [[ -n "${SILO_URL:-}${SILO_API_KEY:-}" ]]; then has_silo=1; fi
+  if (( has_jf + has_emby + has_plex + has_silo > 1 )); then
+    die "Configure one media server: Jellyfin, Emby, Plex, or Silo."
   elif (( has_emby == 1 )); then
     server_type="emby"
   elif (( has_plex == 1 )); then
     server_type="plex"
+  elif (( has_silo == 1 )); then
+    server_type="silo"
   elif (( has_jf == 0 )); then
     if [[ -n "$(read_existing_env_var "$existing_env" "EMBY_URL" || true)" ]]; then
       server_type="emby"
     elif [[ -n "$(read_existing_env_var "$existing_env" "PLEX_URL" || true)" ]]; then
       server_type="plex"
+    elif [[ -n "$(read_existing_env_var "$existing_env" "SILO_URL" || true)" ]]; then
+      server_type="silo"
     fi
     if has_tty; then
-      server_type="$(prompt_value "Media server (jellyfin/emby/plex)" "$server_type")"
+      server_type="$(prompt_value "Media server (jellyfin/emby/plex/silo)" "$server_type")"
     fi
   fi
   server_type="$(printf '%s' "$server_type" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
@@ -191,7 +197,11 @@ main() {
       server_label="Plex"; url_var="PLEX_URL"; key_var="PLEX_TOKEN"
       key_label="Plex Token"; default_port="32400"; default_trailer_dir="Trailers"
       ;;
-    *) die "Media server must be jellyfin, emby, or plex." ;;
+    silo)
+      server_label="Silo"; url_var="SILO_URL"; key_var="SILO_API_KEY"
+      key_label="Silo API Key"; default_port="8080"; default_trailer_dir="trailers"
+      ;;
+    *) die "Media server must be jellyfin, emby, plex, or silo." ;;
   esac
   local env_server_url="${!url_var:-}"
   local env_server_key="${!key_var:-}"

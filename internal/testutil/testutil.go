@@ -351,3 +351,174 @@ func (m *MockPlex) RefreshedIDs() []string {
 	defer m.mu.Unlock()
 	return append([]string(nil), m.RefreshCalls...)
 }
+
+// MockSiloVideo describes a remote trailer/teaser video exposed by MockSilo.
+type MockSiloVideo struct {
+	Kind    string
+	Site    string
+	SiteKey string
+	Name    string
+}
+
+// MockSiloItem describes a minimal movie or series item served by MockSilo.
+type MockSiloItem struct {
+	ContentID        string
+	Type             string // "movie" or "series"
+	Title            string
+	Year             int
+	TMDBID           string
+	AddedAt          string
+	FilePath         string // file path for movie or first episode for series
+	ObservedRootPath string
+	Videos           []MockSiloVideo
+}
+
+// MockSilo simulates a Silo Media Server native /api/v2 endpoint enforcing Bearer token auth.
+type MockSilo struct {
+	Server *httptest.Server
+
+	mu           sync.Mutex
+	apiKey       string
+	items        []MockSiloItem
+	RefreshCalls []string
+}
+
+// NewMockSilo starts a local mock Silo HTTP server.
+func NewMockSilo(apiKey string, items []MockSiloItem) *MockSilo {
+	m := &MockSilo{
+		apiKey: apiKey,
+		items:  items,
+	}
+
+	toAdmin := func(it MockSiloItem) map[string]any {
+		versions := []map[string]any{}
+		if it.Type == "movie" && it.FilePath != "" {
+			versions = append(versions, map[string]any{"file_path": it.FilePath})
+		}
+		return map[string]any{
+			"content_id": it.ContentID,
+			"type":       it.Type,
+			"title":      it.Title,
+			"year":       it.Year,
+			"tmdb_id":    it.TMDBID,
+			"added_at":   it.AddedAt,
+			"versions":   versions,
+		}
+	}
+
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+m.apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized token=" + m.apiKey))
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/admin/catalog/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"item_listing":    true,
+				"item_file_paths": true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/system/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"server_version": "0.9.0-mock"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/system/identity":
+			_ = json.NewEncoder(w).Encode(map[string]any{"server_id": "mock-silo-id"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/profiles":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"id": "profile-1", "is_primary": true}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/admin/catalog/items":
+			wantType := r.URL.Query().Get("type")
+			wantID := r.URL.Query().Get("content_ids")
+			var out []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if wantID != "" && it.ContentID != wantID {
+					continue
+				}
+				if wantType != "" && it.Type != wantType {
+					continue
+				}
+				out = append(out, toAdmin(it))
+			}
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": out,
+				"page":  map[string]any{"has_more": false},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/admin/items/") && strings.HasSuffix(r.URL.Path, "/files"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/admin/items/"), "/files")
+			var files []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if it.ContentID == id && it.FilePath != "" {
+					files = append(files, map[string]any{
+						"id":                 "1",
+						"file_path":          it.FilePath,
+						"observed_root_path": it.ObservedRootPath,
+						"season_number":      1,
+						"episode_number":     1,
+					})
+				}
+			}
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": files,
+				"page":  map[string]any{"has_more": false},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v2/admin/items/") && strings.HasSuffix(r.URL.Path, "/refresh-metadata"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/admin/items/"), "/refresh-metadata")
+			m.mu.Lock()
+			m.RefreshCalls = append(m.RefreshCalls, id)
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/catalog/series/") && strings.HasSuffix(r.URL.Path, "/seasons"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/catalog/items/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v2/catalog/items/")
+			m.mu.Lock()
+			var found *MockSiloItem
+			for i := range m.items {
+				if m.items[i].ContentID == id {
+					cp := m.items[i]
+					found = &cp
+					break
+				}
+			}
+			m.mu.Unlock()
+			if found == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			videos := make([]map[string]any, 0, len(found.Videos))
+			for _, v := range found.Videos {
+				videos = append(videos, map[string]any{
+					"kind":     v.Kind,
+					"site":     v.Site,
+					"site_key": v.SiteKey,
+					"name":     v.Name,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content_id": found.ContentID,
+				"type":       found.Type,
+				"title":      found.Title,
+				"videos":     videos,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	return m
+}
+
+// Close shuts down the mock Silo server.
+func (m *MockSilo) Close() {
+	m.Server.Close()
+}
+
+// RefreshedIDs returns a snapshot of refreshed Silo content IDs.
+func (m *MockSilo) RefreshedIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.RefreshCalls...)
+}
