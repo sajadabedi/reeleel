@@ -115,6 +115,51 @@ func TestPlexConfig(t *testing.T) {
 	}
 }
 
+func TestSiloConfig(t *testing.T) {
+	const key = "secret-silo-key"
+	cfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"SILO_URL":         "http://silo:8080/",
+		"SILO_API_KEY":     key,
+		"JELLYFIN_URL":     "",
+		"JELLYFIN_API_KEY": "",
+	}), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SiloURL != "http://silo:8080" || filepath.Base(cfg.DBPath()) != "trailers-silo.db" {
+		t.Fatalf("expected normalized Silo URL and trailers-silo.db, got url=%q db=%q", cfg.SiloURL, cfg.DBPath())
+	}
+	if cfg.ServerType() != "silo" {
+		t.Fatalf("expected ServerType=silo, got %q", cfg.ServerType())
+	}
+	if cfg.TrailerDirName != "trailers" {
+		t.Fatalf("expected Silo default TRAILER_DIR_NAME=trailers, got %q", cfg.TrailerDirName)
+	}
+	sum := cfg.Summary()
+	if sum.SiloURL != "http://silo:8080" || !sum.SiloAPIKeySet {
+		t.Fatalf("expected Silo summary fields populated, got %+v", sum)
+	}
+	sumBytes, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sumMap map[string]any
+	if err := json.Unmarshal(sumBytes, &sumMap); err != nil {
+		t.Fatal(err)
+	}
+	if sumMap["silo_url"] != "http://silo:8080" || sumMap["silo_api_key_set"] != true {
+		t.Fatalf("unexpected Silo summary JSON: %s", string(sumBytes))
+	}
+	for _, forbidden := range []string{"jellyfin_url", "jellyfin_api_key_set", "emby_url", "emby_api_key_set", "plex_url", "plex_token_set"} {
+		if _, exists := sumMap[forbidden]; exists {
+			t.Fatalf("expected %s omitted in Silo summary JSON: %s", forbidden, string(sumBytes))
+		}
+	}
+	if strings.Contains(cfg.NewRedactor().String("token="+key), key) {
+		t.Fatal("Silo API key was not redacted")
+	}
+}
+
 func baseEnv(overrides map[string]string) func(string) string {
 	env := map[string]string{
 		"JELLYFIN_URL":     "http://jellyfin:8096/",
@@ -311,6 +356,13 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"missing plex token", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_URL": "http://plex:32400"}},
 		{"missing plex url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_TOKEN": "plex-tok"}},
 		{"invalid plex scheme", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_URL": "ftp://plex:32400", "PLEX_TOKEN": "plex-tok"}},
+		{"mixed jellyfin and silo", map[string]string{"SILO_URL": "http://silo:8080", "SILO_API_KEY": "silo-key"}},
+		{"mixed emby and silo", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "http://emby:8096", "EMBY_API_KEY": "emby-key", "SILO_URL": "http://silo:8080", "SILO_API_KEY": "silo-key"}},
+		{"mixed plex and silo", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": "plex-tok", "SILO_URL": "http://silo:8080", "SILO_API_KEY": "silo-key"}},
+		{"partial mix silo url and jellyfin key", map[string]string{"JELLYFIN_URL": "", "SILO_URL": "http://silo:8080"}},
+		{"missing silo api key", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "SILO_URL": "http://silo:8080"}},
+		{"missing silo url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "SILO_API_KEY": "silo-key"}},
+		{"invalid silo scheme", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "SILO_URL": "ftp://silo:8080", "SILO_API_KEY": "silo-key"}},
 		{"relative media path", map[string]string{"MEDIA_PATH": "data/media"}},
 		{"relative config path", map[string]string{"CONFIG_PATH": "config"}},
 		{"invalid listen addr", map[string]string{"LISTEN_ADDR": "7890"}},

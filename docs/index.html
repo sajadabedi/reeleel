@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#fcfcfc" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#101010" media="(prefers-color-scheme: dark)" />
-  <title>Reeleel — Automatic local trailers for Jellyfin, Emby, and Plex</title>
-  <meta name="description" content="Lightweight, automatic local trailers for Jellyfin, Emby, and Plex. Scans your library, downloads official 1080p trailers, and saves them alongside your media." />
+  <title>Reeleel — Automatic local trailers for Jellyfin, Emby, Plex, and Silo</title>
+  <meta name="description" content="Lightweight, automatic local trailers for Jellyfin, Emby, Plex, and Silo. Scans your library, downloads official 1080p trailers, and saves them alongside your media." />
   <meta property="og:title" content="Reeleel" />
-  <meta property="og:description" content="Lightweight, automatic local trailers for Jellyfin, Emby, and Plex." />
+  <meta property="og:description" content="Lightweight, automatic local trailers for Jellyfin, Emby, Plex, and Silo." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -231,7 +231,7 @@
       <!-- Hero -->
       <section aria-labelledby="hero-title">
         <h1 id="hero-title" class="text-[22px] font-medium leading-[1.35] tracking-[-0.02em] text-ink">
-          Tiny, minimal automatic trailers for Jellyfin, Emby, and Plex.
+          Tiny, minimal automatic trailers for Jellyfin, Emby, Plex, and Silo.
         </h1>
         <p class="mt-4 text-ink-secondary">
           Reeleel scans your media library, downloads official 1080p trailers for newly added titles, and saves them right alongside your files. A single Go binary with embedded SQLite, built for Raspberry Pis, mini PCs, and NAS boxes.
@@ -254,6 +254,13 @@
               <path d="M6.8 3h4.9l5.5 9-5.5 9H6.8l5.5-9-5.5-9Z" />
             </svg>
             Plex
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M8.5 1.5l8 3.6c.7.3.7 1.3 0 1.6l-8 3.6c-.6.3-1.3-.2-1.3-.8V2.3c0-.7.7-1.1 1.3-.8z" />
+              <path d="M7.2 12.2l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9zm0 4.5l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9zm0 4.5l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9z" />
+            </svg>
+            Silo
           </span>
         </div>
 
@@ -526,7 +533,7 @@
         <div class="mt-8">
           <h3 class="font-medium text-ink">Docker Compose</h3>
           <p class="mt-1.5 text-ink-secondary">
-            For Emby, swap in <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, swap in <code class="font-mono text-[13px] text-ink">PLEX_URL</code>, <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code>, and <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code>.
+            For Emby, swap in <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, swap in <code class="font-mono text-[13px] text-ink">PLEX_URL</code>, <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code>, and <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code>. For Silo, swap in <code class="font-mono text-[13px] text-ink">SILO_URL</code> and <code class="font-mono text-[13px] text-ink">SILO_API_KEY</code>.
           </p>
           <div class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose"><span class="hl-key">services</span><span class="hl-punct">:</span>
@@ -695,7 +702,7 @@
               <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
             </summary>
             <p class="mt-2.5 text-ink-secondary">
-              In Jellyfin, open <strong class="font-medium text-ink">Dashboard → API Keys</strong>, click <strong class="font-medium text-ink">+</strong>, name it <code class="font-mono text-[13px] text-ink">Reeleel</code>, and paste the key into <code class="font-mono text-[13px] text-ink">JELLYFIN_API_KEY</code>. For Emby, create an API key in the server dashboard and set <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, pass your <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code> along with <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code> (Plex does not expose remote trailer URLs) and enable <strong class="font-medium text-ink">Use local assets</strong> in each library's <strong class="font-medium text-ink">Advanced</strong> settings.
+              In Jellyfin, open <strong class="font-medium text-ink">Dashboard → API Keys</strong>, click <strong class="font-medium text-ink">+</strong>, name it <code class="font-mono text-[13px] text-ink">Reeleel</code>, and paste the key into <code class="font-mono text-[13px] text-ink">JELLYFIN_API_KEY</code>. For Emby, create an API key in the server dashboard and set <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, pass your <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code> along with <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code> (Plex does not expose remote trailer URLs) and enable <strong class="font-medium text-ink">Use local assets</strong> in each library's <strong class="font-medium text-ink">Advanced</strong> settings. For Silo, open <strong class="font-medium text-ink">Admin → Sign-in &amp; Security → API Keys</strong>, create an <strong class="font-medium text-ink">unscoped admin API key</strong> (<code class="font-mono text-[13px] text-ink">admin:catalog:paths</code> alone is insufficient), and set <code class="font-mono text-[13px] text-ink">SILO_URL</code> and <code class="font-mono text-[13px] text-ink">SILO_API_KEY</code>.
             </p>
           </details>
 
@@ -715,7 +722,7 @@
               <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
             </summary>
             <p class="mt-2.5 text-ink-secondary">
-              Yes. For native Windows Jellyfin, Emby, or Plex with Reeleel in Docker, set <code class="font-mono text-[13px] text-ink">MEDIA_PATH_MAPPINGS</code> (e.g. <code class="font-mono text-[13px] text-ink">D:/Media=/data</code>). On Unraid, use the included <a href="https://github.com/sajadabedi/reeleel/blob/main/unraid/reeleel.xml" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">Docker template</a>.
+              Yes. For native Windows Jellyfin, Emby, Plex, or Silo with Reeleel in Docker, set <code class="font-mono text-[13px] text-ink">MEDIA_PATH_MAPPINGS</code> (e.g. <code class="font-mono text-[13px] text-ink">D:/Media=/data</code>). On Unraid, use the included <a href="https://github.com/sajadabedi/reeleel/blob/main/unraid/reeleel.xml" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">Docker template</a>.
             </p>
           </details>
 

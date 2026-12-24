@@ -1457,6 +1457,57 @@ func (r *recordingScanJF) GetItem(_ context.Context, itemID string) (*jellyfin.M
 	return r.stubAPIJF.GetItem(context.Background(), itemID)
 }
 
+func newTestServerWithConfig(t *testing.T, cfg config.Config, jf interface {
+	JellyfinProvider
+	jobs.JellyfinClient
+	scanner.JellyfinInventory
+}) *Server {
+	t.Helper()
+	if cfg.MediaPath == "" || cfg.ConfigPath == "" {
+		tmp := t.TempDir()
+		cfg.MediaPath = filepath.Join(tmp, "data")
+		cfg.ConfigPath = filepath.Join(tmp, "config")
+		for _, d := range []string{cfg.MediaPath, cfg.ConfigPath} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.ServiceAPIToken = "svc-tok"
+	cfg.Concurrency = 1
+	cfg.MaxHeight = 1080
+	if cfg.TrailerDirName == "" {
+		cfg.TrailerDirName = "trailers"
+	}
+	cfg.TrailerFilename = "Official Trailer.mp4"
+	cfg.CommandTimeout = time.Minute
+	cfg.ProbeTimeout = 10 * time.Second
+	cfg.TZ = "UTC"
+	cfg.Version = "v0.9.0"
+
+	db, err := database.Open(context.Background(), cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	red := cfg.NewRedactor()
+	mgr := jobs.NewManager(jobs.ManagerOptions{Config: cfg, DB: db, Jellyfin: jf, Redactor: red})
+	sc := scanner.New(cfg, db, jf, mgr, red, nil)
+	srv := NewServer(ServerOptions{
+		Config:           cfg,
+		DB:               db,
+		Jellyfin:         jf,
+		Jobs:             mgr,
+		Scanner:          sc,
+		Redactor:         red,
+		SkipBinaryChecks: true,
+	})
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	return srv
+}
+
 func TestHTTPAPIPlexStatusAndWebhook(t *testing.T) {
 	newPlexServer := func(t *testing.T, seasonTrailers bool, webhookSecret string) (*Server, chan string) {
 		t.Helper()
@@ -1468,31 +1519,6 @@ func TestHTTPAPIPlexStatusAndWebhook(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		const plexTok = "plex-secret-tok"
-		cfg := config.Config{
-			PlexURL:         "http://plex:32400",
-			PlexToken:       plexTok,
-			MediaPath:       mediaRoot,
-			ConfigPath:      configDir,
-			ListenAddr:      "127.0.0.1:0",
-			ServiceAPIToken: "svc-tok",
-			WebhookSecret:   webhookSecret,
-			Concurrency:     1,
-			MaxHeight:       1080,
-			TrailerDirName:  "Trailers",
-			TrailerFilename: "Official Trailer.mp4",
-			SeasonTrailers:  seasonTrailers,
-			CommandTimeout:  time.Minute,
-			ProbeTimeout:    10 * time.Second,
-			TZ:              "UTC",
-			Version:         "v0.9.0",
-		}
-		db, err := database.Open(context.Background(), cfg.DBPath())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-
 		gotCh := make(chan string, 10)
 		jf := &recordingScanJF{
 			stubAPIJF: stubAPIJF{
@@ -1504,19 +1530,15 @@ func TestHTTPAPIPlexStatusAndWebhook(t *testing.T) {
 			},
 			gotItems: gotCh,
 		}
-		red := cfg.NewRedactor()
-		mgr := jobs.NewManager(jobs.ManagerOptions{Config: cfg, DB: db, Jellyfin: jf, Redactor: red})
-		sc := scanner.New(cfg, db, jf, mgr, red, nil)
-		srv := NewServer(ServerOptions{
-			Config:           cfg,
-			DB:               db,
-			Jellyfin:         jf,
-			Jobs:             mgr,
-			Scanner:          sc,
-			Redactor:         red,
-			SkipBinaryChecks: true,
-		})
-		t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+		srv := newTestServerWithConfig(t, config.Config{
+			PlexURL:        "http://plex:32400",
+			PlexToken:      "plex-secret-tok",
+			MediaPath:      mediaRoot,
+			ConfigPath:     configDir,
+			WebhookSecret:  webhookSecret,
+			TrailerDirName: "Trailers",
+			SeasonTrailers: seasonTrailers,
+		}, jf)
 		return srv, gotCh
 	}
 
@@ -1714,5 +1736,40 @@ func TestHTTPAPIPlexStatusAndWebhook(t *testing.T) {
 	jfSrv.Handler().ServeHTTP(jfQueryRec, jfQueryReq)
 	if jfQueryRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when ?secret= is sent to Jellyfin webhook, got %d", jfQueryRec.Code)
+	}
+}
+
+type stubSiloJF struct {
+	stubAPIJF
+}
+
+func (stubSiloJF) GetSystemInfo(_ context.Context) (*jellyfin.SystemInfo, error) {
+	return &jellyfin.SystemInfo{ServerName: "Silo", Version: "0.9.0-dev"}, nil
+}
+
+func TestHTTPAPISiloStatusAndReadyz(t *testing.T) {
+	const siloKey = "silo-secret-api-key"
+	srv := newTestServerWithConfig(t, config.Config{
+		SiloURL:    "http://silo:8080",
+		SiloAPIKey: siloKey,
+	}, stubSiloJF{})
+	h := srv.Handler()
+
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK || !strings.Contains(readyRec.Body.String(), `"silo":"ok"`) {
+		t.Fatalf("expected /readyz silo ok, got %d: %s", readyRec.Code, readyRec.Body.String())
+	}
+
+	stReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	stReq.Header.Set("Authorization", "Bearer svc-tok")
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("status expected 200, got %d: %s", stRec.Code, stRec.Body.String())
+	}
+	body := stRec.Body.String()
+	if !strings.Contains(body, `"silo":{"reachable":true`) || !strings.Contains(body, `"silo_api_key_set":true`) || strings.Contains(body, siloKey) {
+		t.Fatalf("unexpected Silo status response: %s", body)
 	}
 }

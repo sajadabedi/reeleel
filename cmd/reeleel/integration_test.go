@@ -22,6 +22,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/jobs"
 	"github.com/sajadabedi/reeleel/internal/plex"
 	"github.com/sajadabedi/reeleel/internal/scanner"
+	"github.com/sajadabedi/reeleel/internal/silo"
 	"github.com/sajadabedi/reeleel/internal/testutil"
 )
 
@@ -908,23 +909,30 @@ func TestMigrateWorkflowEndToEndIntegration(t *testing.T) {
 	}
 }
 
-func TestPlexWorkflowIntegration(t *testing.T) {
-	tmp := t.TempDir()
-	mediaRoot := filepath.Join(tmp, "data")
-	configDir := filepath.Join(tmp, "config")
-	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
-	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
-	for _, d := range []string{movieDir, seriesDir, configDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
-	if err := os.WriteFile(movieFile, []byte("movie"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+type mediaServerWorkflowSpec struct {
+	name           string
+	env            map[string]string
+	wantType       string
+	wantTrailerDir string
+	wantDBBase     string
+	movieDir       string
+	seriesDir      string
+	serverKey      string
+	statusSubstr   string
+	newClient      func(cfg config.Config, red *config.Redactor) (workflowClient, candidates.SeriesLanguageResolver)
+	refreshedIDs   func() []string
+	extraCheck     func(t *testing.T, baseURL, svcToken string)
+}
 
-	const plexToken = "integration-plex-token"
+type workflowClient interface {
+	GetSystemInfo(ctx context.Context) (*jellyfin.SystemInfo, error)
+	ListMediaItems(ctx context.Context) ([]jellyfin.MediaItem, error)
+	GetItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error)
+	RefreshItem(ctx context.Context, itemID string) error
+}
+
+func runMediaServerWorkflowTest(t *testing.T, spec mediaServerWorkflowSpec) {
+	t.Helper()
 	const svcToken = "integration-svc-token"
 	const tmdbKey = "integration-tmdb-key"
 
@@ -948,48 +956,21 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	}))
 	defer tmdbSrv.Close()
 
-	mockPlex := testutil.NewMockPlex(plexToken, []testutil.MockPlexItem{
-		{
-			RatingKey: "10",
-			Title:     "Dune",
-			Type:      "movie",
-			Year:      2021,
-			AddedAt:   1700000200,
-			Path:      movieFile,
-			TMDBID:    "438631",
-		},
-		{
-			RatingKey: "20",
-			Title:     "Severance",
-			Type:      "show",
-			Year:      2022,
-			AddedAt:   1700000100,
-			Path:      seriesDir,
-			TMDBID:    "95396",
-		},
-	})
-	defer mockPlex.Close()
+	spec.env["LISTEN_ADDR"] = "127.0.0.1:0"
+	spec.env["SERVICE_API_TOKEN"] = svcToken
+	spec.env["TMDB_API_KEY"] = tmdbKey
+	spec.env["AUTO_DOWNLOAD_MODE"] = "off"
+	spec.env["DOWNLOAD_DELAY"] = "0s"
+	spec.env["TRAILER_DOWNLOAD_MODE"] = config.TrailerDownloadModeBest
+	spec.env["COMMAND_TIMEOUT"] = "1m"
+	spec.env["PROBE_TIMEOUT"] = "15s"
 
-	env := map[string]string{
-		"PLEX_URL":              mockPlex.Server.URL,
-		"PLEX_TOKEN":            plexToken,
-		"MEDIA_PATH":            mediaRoot,
-		"CONFIG_PATH":           configDir,
-		"LISTEN_ADDR":           "127.0.0.1:0",
-		"SERVICE_API_TOKEN":     svcToken,
-		"TMDB_API_KEY":          tmdbKey,
-		"AUTO_DOWNLOAD_MODE":    "off",
-		"DOWNLOAD_DELAY":        "0s",
-		"TRAILER_DOWNLOAD_MODE": config.TrailerDownloadModeBest,
-		"COMMAND_TIMEOUT":       "1m",
-		"PROBE_TIMEOUT":         "15s",
-	}
-	cfg, err := config.LoadFromEnv(func(k string) string { return env[k] }, "v0.9.0-test")
+	cfg, err := config.LoadFromEnv(func(k string) string { return spec.env[k] }, "v0.9.0-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.TrailerDirName != "Trailers" || filepath.Base(cfg.DBPath()) != "trailers-plex.db" {
-		t.Fatalf("unexpected Plex defaults: dir=%q db=%q", cfg.TrailerDirName, cfg.DBPath())
+	if cfg.ServerType() != spec.wantType || cfg.TrailerDirName != spec.wantTrailerDir || filepath.Base(cfg.DBPath()) != spec.wantDBBase {
+		t.Fatalf("unexpected %s defaults: type=%q dir=%q db=%q", spec.name, cfg.ServerType(), cfg.TrailerDirName, cfg.DBPath())
 	}
 
 	ctx := context.Background()
@@ -1000,11 +981,7 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	defer db.Close()
 
 	red := cfg.NewRedactor()
-	plexClient := plex.NewClient(plex.Options{
-		BaseURL:  cfg.PlexURL,
-		Token:    cfg.PlexToken,
-		Redactor: red,
-	})
+	client, langResolver := spec.newClient(cfg, red)
 	runner := &testutil.FakeMediaRunner{
 		ProbePayload: map[string]string{
 			"https://www.youtube.com/watch?v=8g18jFHCLXk": `{"id":"8g18jFHCLXk","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":184,"language":"en","height":1080}`,
@@ -1015,13 +992,13 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	disc := candidates.NewDiscovererWithOptions(candidates.DiscovererOptions{
 		Prober:         candidates.NewProber(runner, "yt-dlp", "", red),
 		TMDB:           tmdb,
-		SeriesLanguage: plexClient,
+		SeriesLanguage: langResolver,
 	})
 	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
 	mgr := jobs.NewManager(jobs.ManagerOptions{
 		Config:     cfg,
 		DB:         db,
-		Jellyfin:   plexClient,
+		Jellyfin:   client,
 		Discoverer: disc,
 		Downloader: dl,
 		Redactor:   red,
@@ -1032,11 +1009,11 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	}
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
 
-	sc := scanner.New(cfg, db, plexClient, mgr, red, nil)
+	sc := scanner.New(cfg, db, client, mgr, red, nil)
 	apiSrv := httpapi.NewServer(httpapi.ServerOptions{
 		Config:           cfg,
 		DB:               db,
-		Jellyfin:         plexClient,
+		Jellyfin:         client,
 		Discoverer:       disc,
 		Jobs:             mgr,
 		Scanner:          sc,
@@ -1048,7 +1025,7 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
 
-	// 1. Trigger backfill scan queuing both Movie and Show via TMDb discovery.
+	// 1. Trigger backfill scan queuing both Movie and Show.
 	scanReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/scan", bytes.NewBufferString(`{"queue_missing":true}`))
 	scanReq.Header.Set("Authorization", "Bearer "+svcToken)
 	resp, err := http.DefaultClient.Do(scanReq)
@@ -1061,7 +1038,7 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	if scanSum.QueuedCount != 2 || scanSum.TotalItems != 2 {
-		t.Fatalf("expected 2 queued Plex items, got %+v", scanSum)
+		t.Fatalf("expected 2 queued %s items, got %+v", spec.name, scanSum)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -1074,31 +1051,31 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	}
 	counts, _ := db.GetJobCounts(ctx)
 	if counts[database.JobStateCompleted] != 2 {
-		t.Fatalf("expected 2 completed Plex jobs, got %+v", counts)
+		t.Fatalf("expected 2 completed %s jobs, got %+v", spec.name, counts)
 	}
 
-	// Verify exact "Trailers" directory casing via os.ReadDir (case-safe even on macOS).
-	for _, itemDir := range []string{movieDir, seriesDir} {
+	// Verify exact directory casing via os.ReadDir (case-safe even on macOS).
+	for _, itemDir := range []string{spec.movieDir, spec.seriesDir} {
 		entries, readErr := os.ReadDir(itemDir)
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
 		foundExact := false
 		for _, e := range entries {
-			if e.IsDir() && e.Name() == "Trailers" {
+			if e.IsDir() && e.Name() == spec.wantTrailerDir {
 				foundExact = true
 			}
 		}
 		if !foundExact {
-			t.Fatalf("expected exact Trailers directory in %q, entries=%v", itemDir, entries)
+			t.Fatalf("expected exact %s directory in %q, entries=%v", spec.wantTrailerDir, itemDir, entries)
 		}
-		if _, statErr := os.Stat(filepath.Join(itemDir, "Trailers", "Official Trailer.mp4")); statErr != nil {
+		if _, statErr := os.Stat(filepath.Join(itemDir, spec.wantTrailerDir, "Official Trailer.mp4")); statErr != nil {
 			t.Fatalf("expected placed trailer in %q: %v", itemDir, statErr)
 		}
 	}
 
-	if refreshed := mockPlex.RefreshedIDs(); len(refreshed) != 2 {
-		t.Fatalf("expected 2 Plex refresh calls, got %v", refreshed)
+	if refreshed := spec.refreshedIDs(); len(refreshed) != 2 {
+		t.Fatalf("expected 2 %s refresh calls, got %v", spec.name, refreshed)
 	}
 
 	// 2. Second scan must be idempotent.
@@ -1107,10 +1084,10 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if secondSum.AlreadyPresentCount != 2 || secondSum.MissingCount != 0 || secondSum.QueuedCount != 0 {
-		t.Fatalf("second Plex scan was not idempotent: %+v", secondSum)
+		t.Fatalf("second %s scan was not idempotent: %+v", spec.name, secondSum)
 	}
 
-	// 3. Status exposes plex reachable and redacts PLEX_TOKEN.
+	// 3. Status exposes reachable server and redacts server secret.
 	stReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/status", nil)
 	stReq.Header.Set("Authorization", "Bearer "+svcToken)
 	stResp, err := http.DefaultClient.Do(stReq)
@@ -1120,29 +1097,138 @@ func TestPlexWorkflowIntegration(t *testing.T) {
 	var stBuf bytes.Buffer
 	_, _ = stBuf.ReadFrom(stResp.Body)
 	_ = stResp.Body.Close()
-	if !strings.Contains(stBuf.String(), `"plex":{"reachable":true`) || strings.Contains(stBuf.String(), plexToken) {
-		t.Fatalf("unexpected Plex status JSON: %s", stBuf.String())
+	if !strings.Contains(stBuf.String(), spec.statusSubstr) || strings.Contains(stBuf.String(), spec.serverKey) {
+		t.Fatalf("unexpected %s status JSON: %s", spec.name, stBuf.String())
 	}
 
-	// 4. Multipart Plex webhook returns 202 accepted.
-	var mwBuf bytes.Buffer
-	mw := multipart.NewWriter(&mwBuf)
-	if err := mw.WriteField("payload", `{"event":"library.new","Metadata":{"type":"movie","ratingKey":"10"}}`); err != nil {
+	if spec.extraCheck != nil {
+		spec.extraCheck(t, ts.URL, svcToken)
+	}
+}
+
+func TestPlexWorkflowIntegration(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	seriesDir := filepath.Join(mediaRoot, "Shows", "Severance (2022)")
+	for _, d := range []string{movieDir, seriesDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
+	if err := os.WriteFile(movieFile, []byte("movie"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := mw.Close(); err != nil {
-		t.Fatal(err)
+
+	const plexToken = "integration-plex-token"
+	mockPlex := testutil.NewMockPlex(plexToken, []testutil.MockPlexItem{
+		{RatingKey: "10", Title: "Dune", Type: "movie", Year: 2021, AddedAt: 1700000200, Path: movieFile, TMDBID: "438631"},
+		{RatingKey: "20", Title: "Severance", Type: "show", Year: 2022, AddedAt: 1700000100, Path: seriesDir, TMDBID: "95396"},
+	})
+	defer mockPlex.Close()
+
+	runMediaServerWorkflowTest(t, mediaServerWorkflowSpec{
+		name:           "Plex",
+		env:            map[string]string{"PLEX_URL": mockPlex.Server.URL, "PLEX_TOKEN": plexToken, "MEDIA_PATH": mediaRoot, "CONFIG_PATH": configDir},
+		wantType:       "plex",
+		wantTrailerDir: "Trailers",
+		wantDBBase:     "trailers-plex.db",
+		movieDir:       movieDir,
+		seriesDir:      seriesDir,
+		serverKey:      plexToken,
+		statusSubstr:   `"plex":{"reachable":true`,
+		newClient: func(cfg config.Config, red *config.Redactor) (workflowClient, candidates.SeriesLanguageResolver) {
+			c := plex.NewClient(plex.Options{BaseURL: cfg.PlexURL, Token: cfg.PlexToken, Redactor: red})
+			return c, c
+		},
+		refreshedIDs: mockPlex.RefreshedIDs,
+		extraCheck: func(t *testing.T, baseURL, svcToken string) {
+			var mwBuf bytes.Buffer
+			mw := multipart.NewWriter(&mwBuf)
+			if err := mw.WriteField("payload", `{"event":"library.new","Metadata":{"type":"movie","ratingKey":"10"}}`); err != nil {
+				t.Fatal(err)
+			}
+			if err := mw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			whReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/webhooks/plex", &mwBuf)
+			whReq.Header.Set("Content-Type", mw.FormDataContentType())
+			whReq.Header.Set("Authorization", "Bearer "+svcToken)
+			whResp, err := http.DefaultClient.Do(whReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = whResp.Body.Close()
+			if whResp.StatusCode != http.StatusAccepted {
+				t.Fatalf("expected Plex webhook 202, got %d", whResp.StatusCode)
+			}
+			time.Sleep(50 * time.Millisecond)
+		},
+	})
+}
+
+func TestSiloWorkflowIntegration(t *testing.T) {
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+	showsRoot := filepath.Join(mediaRoot, "Shows")
+	seriesDir := filepath.Join(showsRoot, "Severance (2022)")
+	seasonDir := filepath.Join(seriesDir, "Season 01")
+	for _, d := range []string{movieDir, seasonDir, configDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	whReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/plex", &mwBuf)
-	whReq.Header.Set("Content-Type", mw.FormDataContentType())
-	whReq.Header.Set("Authorization", "Bearer "+svcToken)
-	whResp, err := http.DefaultClient.Do(whReq)
-	if err != nil {
-		t.Fatal(err)
+	movieFile := filepath.Join(movieDir, "Dune (2021).mkv")
+	episodeFile := filepath.Join(seasonDir, "Severance S01E01.mkv")
+	for _, f := range []string{movieFile, episodeFile} {
+		if err := os.WriteFile(f, []byte("media"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_ = whResp.Body.Close()
-	if whResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected Plex webhook 202, got %d", whResp.StatusCode)
-	}
-	time.Sleep(50 * time.Millisecond)
+
+	const siloKey = "integration-silo-key"
+	mockSilo := testutil.NewMockSilo(siloKey, []testutil.MockSiloItem{
+		{
+			ContentID: "movie-tmdb-438631",
+			Type:      "movie",
+			Title:     "Dune",
+			Year:      2021,
+			TMDBID:    "438631",
+			AddedAt:   "2026-03-01T00:00:00Z",
+			FilePath:  movieFile,
+			Videos:    []testutil.MockSiloVideo{{Kind: "trailer", Site: "YouTube", SiteKey: "8g18jFHCLXk", Name: "Dune Official Trailer"}},
+		},
+		{
+			ContentID:        "series-tmdb-95396",
+			Type:             "series",
+			Title:            "Severance",
+			Year:             2022,
+			TMDBID:           "95396",
+			AddedAt:          "2026-02-01T00:00:00Z",
+			FilePath:         episodeFile,
+			ObservedRootPath: showsRoot,
+		},
+	})
+	defer mockSilo.Close()
+
+	runMediaServerWorkflowTest(t, mediaServerWorkflowSpec{
+		name:           "Silo",
+		env:            map[string]string{"SILO_URL": mockSilo.Server.URL, "SILO_API_KEY": siloKey, "MEDIA_PATH": mediaRoot, "CONFIG_PATH": configDir},
+		wantType:       "silo",
+		wantTrailerDir: "trailers",
+		wantDBBase:     "trailers-silo.db",
+		movieDir:       movieDir,
+		seriesDir:      seriesDir,
+		serverKey:      siloKey,
+		statusSubstr:   `"silo":{"reachable":true`,
+		newClient: func(cfg config.Config, red *config.Redactor) (workflowClient, candidates.SeriesLanguageResolver) {
+			c := silo.NewClient(silo.Options{BaseURL: cfg.SiloURL, APIKey: cfg.SiloAPIKey, Redactor: red})
+			return c, c
+		},
+		refreshedIDs: mockSilo.RefreshedIDs,
+	})
 }

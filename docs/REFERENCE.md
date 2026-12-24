@@ -8,7 +8,7 @@ This document covers architecture, configuration variables, operational modes, H
 
 ```mermaid
 flowchart LR
-    MS["Media Server API\n(Jellyfin, Emby, or Plex)"] <-->|"1. Scan Library Content\n5. Refresh Item"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
+    MS["Media Server API\n(Jellyfin, Emby, Plex, or Silo)"] <-->|"1. Scan Library Content\n5. Refresh Item"| SVC["Reeleel Service\n(Go + SQLite WAL)"]
     TMDB["TMDb API\n(Required for Plex / Fallback)"] -.->|"If RemoteTrailers empty"| SVC
     SVC -->|"2. Probe & Download"| YTDLP["yt-dlp"]
     YTDLP -->|"Stage .reeleel-tmp-*"| MEDIA["Shared Media Mount\n(/data/.../trailers/)"]
@@ -43,13 +43,13 @@ DOCKER_NETWORK="jellyfin_default" \
 bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh)
 ```
 
-For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. For Plex installs, replace them with `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
+For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. For Plex installs, replace them with `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`. For Silo installs, replace them with `SILO_URL` and `SILO_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
 
 ---
 
 ## Attaching to an Existing Media Server Docker Network
 
-If `JELLYFIN_URL`, `EMBY_URL`, or `PLEX_URL` uses a Docker service hostname such as `http://jellyfin:8096`, `http://emby:8096`, or `http://plex:32400`, attach Reeleel to your media server's Docker network without modifying its Compose file:
+If `JELLYFIN_URL`, `EMBY_URL`, `PLEX_URL`, or `SILO_URL` uses a Docker service hostname such as `http://jellyfin:8096`, `http://emby:8096`, `http://plex:32400`, or `http://silo:8080`, attach Reeleel to your media server's Docker network without modifying its Compose file:
 
 1. Inspect your media server container's network name (for example, `jellyfin` or `emby`):
    ```bash
@@ -72,7 +72,7 @@ MEDIA_PATH=/data
 MEDIA_PATH_MAPPINGS=D:/Media=/data
 ```
 
-Recreate the container with `docker compose up -d` and run a scan. Reeleel will look for trailers for `D:\Media\Movies\Example\Example.mkv` in `/data/Movies/Example/trailers` (or `Trailers` for Plex). For Emby or Plex, use that server's URL and key/token instead.
+Recreate the container with `docker compose up -d` and run a scan. Reeleel will look for trailers for `D:\Media\Movies\Example\Example.mkv` in `/data/Movies/Example/trailers` (or `Trailers` for Plex). For Emby, Plex, or Silo, use that server's URL and key/token instead.
 
 Separate multiple mappings with a semicolon. For example, with `MEDIA_PATH=/data` and `MEDIA_PATH_MAPPINGS=D:/Movies=/data/movies;E:/TV=/data/tv`, replace the single media mount with these two entries and keep the config mount.
 
@@ -94,10 +94,12 @@ Windows prefixes accept either slash style and match whole folders case-insensit
 | `EMBY_URL` | *(required for Emby)* | Base URL of Emby (`http://` or `https://`). Include any reverse-proxy path. A trailing `/emby` is optional. |
 | `EMBY_API_KEY` | *(required for Emby)* | Emby API key from the server dashboard. |
 | `PLEX_URL` | *(required for Plex)* | Base URL of Plex (`http://` or `https://`). |
-| `PLEX_TOKEN` | *(required for Plex)* | Plex `X-Plex-Token`. Configure exactly one server pair (`JELLYFIN_*`, `EMBY_*`, or `PLEX_*`). |
+| `PLEX_TOKEN` | *(required for Plex)* | Plex `X-Plex-Token`. |
+| `SILO_URL` | *(required for Silo)* | Base URL of Silo (`http://` or `https://`). A trailing `/api/v2` is optional. |
+| `SILO_API_KEY` | *(required for Silo)* | Unscoped Silo admin API key (required for full scanning, file listing, metadata refresh, and viewer trailer/language enrichment; `admin:catalog:paths` alone only grants catalog listing, capabilities, and lookup). Configure exactly one server pair (`JELLYFIN_*`, `EMBY_*`, `PLEX_*`, or `SILO_*`). |
 | `MEDIA_PATH` | `/data` | Root of the mounted media inside Reeleel |
-| `MEDIA_PATH_MAPPINGS` | *(optional)* | [Windows path mapping](#windows-path-mapping) for native Jellyfin, Emby, or Plex |
-| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` (Jellyfin), `trailers-emby.db` (Emby), or `trailers-plex.db` (Plex), and optional `cookies.txt` |
+| `MEDIA_PATH_MAPPINGS` | *(optional)* | [Windows path mapping](#windows-path-mapping) for native Jellyfin, Emby, Plex, or Silo |
+| `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` (Jellyfin), `trailers-emby.db` (Emby), `trailers-plex.db` (Plex), or `trailers-silo.db` (Silo), and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
 | `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
 | `TMDB_API_KEY` | *(required for Plex / optional otherwise)* | TMDb v3 API key or v4 bearer token used for Plex trailer discovery, localized discovery, `original` language resolution, and fallback when `RemoteTrailers` is empty |
@@ -321,8 +323,8 @@ To provide optional cookies:
 Use [unraid/reeleel.xml](../unraid/reeleel.xml) by copying it to `/boot/config/plugins/dockerMan/templates-user/my-reeleel.xml` on your Unraid flash drive and selecting `reeleel` under **Docker → Add Container → Select a template** (or configure `ghcr.io/sajadabedi/reeleel:latest` manually).
 
 - **Permissions (`99:100`):** The template sets `--user 99:100` (`nobody:users`) via Extra Parameters so files in `/mnt/user/appdata/reeleel` and media shares match standard Unraid ownership.
-- **Media path matching:** Ensure the container media mount target and `MEDIA_PATH` match the folder path Jellyfin, Emby, or Plex sees inside its own container (for example, `/data` or `/media`).
-- **Networking:** Place Reeleel on the same custom Docker network as your media server to use container hostnames, or point `JELLYFIN_URL`/`EMBY_URL`/`PLEX_URL` at your Unraid LAN IP.
+- **Media path matching:** Ensure the container media mount target and `MEDIA_PATH` match the folder path Jellyfin, Emby, Plex, or Silo sees inside its own container (for example, `/data` or `/media`).
+- **Networking:** Place Reeleel on the same custom Docker network as your media server to use container hostnames, or point `JELLYFIN_URL`/`EMBY_URL`/`PLEX_URL`/`SILO_URL` at your Unraid LAN IP.
 - **API auth:** Unraid bridge port mappings bind on the host LAN IP rather than `127.0.0.1`; set `SERVICE_API_TOKEN` (e.g. `openssl rand -hex 32`) or remove the port mapping if you only need scheduled scans and `docker exec reeleel reeleel scan ...`.
 
 ---
@@ -366,14 +368,14 @@ Trailers saved inside your media library folders remain untouched.
 - Constant-time Bearer authentication (`SERVICE_API_TOKEN`) protects `/api/v1/*`; `/healthz` and `/readyz` stay unauthenticated for container probes.
 - Runs as non-root `1000:1000`.
 - Canonical path validation (`EvalSymlinks`) prevents writes or symlink traversal outside `MEDIA_PATH`.
-- Configured secrets (`JELLYFIN_API_KEY`, `EMBY_API_KEY`, `PLEX_TOKEN`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
+- Configured secrets (`JELLYFIN_API_KEY`, `EMBY_API_KEY`, `PLEX_TOKEN`, `SILO_API_KEY`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
 - Multi-architecture container image supports `linux/amd64` and `linux/arm64` with `mem_limit: 384m` and stream copy / MP4 remuxing rather than routine video transcoding.
 
 ---
 
 ## Troubleshooting
 
-- **`/readyz` reports `jellyfin: error: ...`, `emby: error: ...`, or `plex: error: ...`**: Check `JELLYFIN_URL`/`JELLYFIN_API_KEY`, `EMBY_URL`/`EMBY_API_KEY`, or `PLEX_URL`/`PLEX_TOKEN`, and attach `DOCKER_NETWORK` if using a Compose service hostname.
+- **`/readyz` reports `jellyfin: error: ...`, `emby: error: ...`, `plex: error: ...`, or `silo: error: ...`**: Check `JELLYFIN_URL`/`JELLYFIN_API_KEY`, `EMBY_URL`/`EMBY_API_KEY`, `PLEX_URL`/`PLEX_TOKEN`, or `SILO_URL`/`SILO_API_KEY`, and attach `DOCKER_NETWORK` if using a Compose service hostname. For Silo, use an unscoped admin API key—`admin:catalog:paths` alone does not grant access to item files, metadata refresh, or viewer enrichment endpoints.
 - **Plex finds items but skips automatic downloads**: Plex does not expose remote trailer URLs; set `TMDB_API_KEY` and enable **Use local assets** in each Plex library's **Advanced** settings. On Linux, keep `TRAILER_DIR_NAME=Trailers` (the Plex default) and rename any existing lowercase `trailers/` folders from a prior Jellyfin/Emby setup to `Trailers/`.
 - **`destination media directory is read-only`**: Confirm your media mount uses `:rw` and is writable by UID/GID `1000:1000` (or your configured `PUID`/`PGID`).
 - **YouTube bot check / HTTP 429**: Check `GET /api/v1/status` (`youtube` and `dependencies.js_runtime`). Reeleel pauses YouTube jobs globally without marking them permanently failed, continues non-YouTube downloads, and recovers automatically on cooldown expiry, image JS runtime upgrades, `/config/cookies.txt` updates, or `POST /api/v1/youtube/resume`. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.

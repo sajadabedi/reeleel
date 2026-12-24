@@ -11,6 +11,8 @@ services:
       EMBY_API_KEY: ${EMBY_API_KEY:-}
       PLEX_URL: ${PLEX_URL:-}
       PLEX_TOKEN: ${PLEX_TOKEN:-}
+      SILO_URL: ${SILO_URL:-}
+      SILO_API_KEY: ${SILO_API_KEY:-}
       MEDIA_PATH: ${MEDIA_PATH:-/data}
       MEDIA_PATH_MAPPINGS: ${MEDIA_PATH_MAPPINGS:-}
       CONFIG_PATH: /config

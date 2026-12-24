@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Reeleel API
   version: 0.8.1
-  description: Lightweight self-hosted trailer service API for Jellyfin, Emby, and Plex.
+  description: Lightweight self-hosted trailer service API for Jellyfin, Emby, Plex, and Silo.
   license:
     name: MIT
 servers:
@@ -1113,6 +1113,8 @@ components:
         emby:
           type: object
         plex:
+          type: object
+        silo:
           type: object
         config:
           type: object
