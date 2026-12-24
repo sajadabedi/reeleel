@@ -55,7 +55,7 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my media server a
 ### Option 2: One-line installer
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh | bash
 ```
 
 ### Option 3: Docker Compose
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/i
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.8.1
+    image: ghcr.io/sajadabedi/reeleel:v0.9.0
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"

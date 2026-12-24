@@ -26,7 +26,7 @@ Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using e
 ### Interactive
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh | bash
 ```
 
 ### Noninteractive
@@ -40,7 +40,7 @@ MEDIA_PATH="/data" \
 AUTO_DOWNLOAD_MODE="new" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
-bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh)
 ```
 
 For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. For Plex installs, replace them with `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`. For Silo installs, replace them with `SILO_URL` and `SILO_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
