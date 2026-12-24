@@ -348,7 +348,7 @@
             <!-- Node titles (Reeleel highlighted with a rounded pill bg) -->
             <text x="112" y="54" text-anchor="middle" font-size="14" font-weight="500" fill="var(--ink)">Media Server</text>
             <g>
-              <rect x="280" y="29" width="80" height="26" rx="8" fill="var(--iso-accent-pill)" stroke="var(--iso-accent-pill-border)" stroke-width="1" />
+              <rect x="278" y="29" width="84" height="26" rx="13" fill="var(--iso-accent-pill)" stroke="var(--iso-accent-pill-border)" stroke-width="1" />
               <text x="320" y="47" text-anchor="middle" font-size="14" font-weight="500" fill="var(--iso-accent-stroke)">Reeleel</text>
             </g>
             <text x="528" y="54" text-anchor="middle" font-size="14" font-weight="500" fill="var(--ink)">trailers/</text>
@@ -533,10 +533,79 @@
         <div class="mt-8">
           <h3 class="font-medium text-ink">Docker Compose</h3>
           <p class="mt-1.5 text-ink-secondary">
-            For Emby, swap in <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, swap in <code class="font-mono text-[13px] text-ink">PLEX_URL</code>, <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code>, and <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code>. For Silo, swap in <code class="font-mono text-[13px] text-ink">SILO_URL</code> and <code class="font-mono text-[13px] text-ink">SILO_API_KEY</code>.
+            Pick your media server and save this as <code class="font-mono text-[13px] text-ink">docker-compose.yml</code>.
           </p>
-          <div class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
-            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose"><span class="hl-key">services</span><span class="hl-punct">:</span>
+
+          <div
+            role="tablist"
+            aria-label="Docker Compose media server"
+            data-tab-group="compose"
+            class="mt-3 flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              id="tab-compose-jellyfin"
+              aria-selected="true"
+              aria-controls="panel-compose-jellyfin"
+              data-tab="jellyfin"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border bg-surface px-3.5 py-1.5 font-medium text-ink transition-colors"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 2C9.5 2 2.4 15.1 3.7 17.6S19 20.1 20.3 17.6 14.5 2 12 2Zm0 13.7c-1.8 0-4.9-.3-5.2-.9-.3-.6 3.5-8.1 5.2-8.1s5.5 7.5 5.2 8.1c-.3.6-3.4.9-5.2.9Zm0-6.2c-.8 0-2.6 3.4-2.4 3.8.2.4 4.6.4 4.8 0 .2-.4-1.6-3.8-2.4-3.8Z" />
+              </svg>
+              Jellyfin
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-compose-emby"
+              aria-selected="false"
+              aria-controls="panel-compose-emby"
+              data-tab="emby"
+              tabindex="-1"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M11.1 2.2 2.2 11.1a1.3 1.3 0 0 0 0 1.8l8.9 8.9a1.3 1.3 0 0 0 1.8 0l8.9-8.9a1.3 1.3 0 0 0 0-1.8l-8.9-8.9a1.3 1.3 0 0 0-1.8 0ZM9.5 8l7 4-7 4V8Z" />
+              </svg>
+              Emby
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-compose-plex"
+              aria-selected="false"
+              aria-controls="panel-compose-plex"
+              data-tab="plex"
+              tabindex="-1"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M6.8 3h4.9l5.5 9-5.5 9H6.8l5.5-9-5.5-9Z" />
+              </svg>
+              Plex
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-compose-silo"
+              aria-selected="false"
+              aria-controls="panel-compose-silo"
+              data-tab="silo"
+              tabindex="-1"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8.5 1.5l8 3.6c.7.3.7 1.3 0 1.6l-8 3.6c-.6.3-1.3-.2-1.3-.8V2.3c0-.7.7-1.1 1.3-.8z" />
+                <path d="M7.2 12.2l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9zm0 4.5l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9zm0 4.5l9.6-4.2c.6-.3 1.2.2 1.2.8v2.2c0 .4-.2.8-.6.9l-9.6 4.2c-.6.3-1.2-.2-1.2-.8v-2.2c0-.4.2-.8.6-.9z" />
+              </svg>
+              Silo
+            </button>
+          </div>
+
+          <div id="panel-compose-jellyfin" role="tabpanel" aria-labelledby="tab-compose-jellyfin" data-panel-group="compose" data-panel="jellyfin" class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
+            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-jellyfin"><span class="hl-key">services</span><span class="hl-punct">:</span>
   <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
     <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.0</span>
     <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
@@ -553,7 +622,77 @@
       <span class="hl-punct">-</span> <span class="hl-str">"127.0.0.1:7890:7890"</span></code></pre>
             <button
               type="button"
-              data-copy="code-compose"
+              data-copy="code-compose-jellyfin"
+              class="absolute top-3 right-3 rounded-md border border-border bg-canvas px-2.5 py-1 text-[13px] text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink"
+            >Copy</button>
+          </div>
+
+          <div id="panel-compose-emby" role="tabpanel" aria-labelledby="tab-compose-emby" data-panel-group="compose" data-panel="emby" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
+            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-emby"><span class="hl-key">services</span><span class="hl-punct">:</span>
+  <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.0</span>
+    <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
+    <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
+    <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
+    <span class="hl-key">mem_limit</span><span class="hl-punct">:</span> <span class="hl-num">384m</span>
+    <span class="hl-key">environment</span><span class="hl-punct">:</span>
+      <span class="hl-key">EMBY_URL</span><span class="hl-punct">:</span> <span class="hl-url">http://emby:8096</span>
+      <span class="hl-key">EMBY_API_KEY</span><span class="hl-punct">:</span> <span class="hl-str">your-emby-api-key</span>
+    <span class="hl-key">volumes</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">/path/to/your/media:/data:rw</span>
+      <span class="hl-punct">-</span> <span class="hl-str">./config:/config</span>
+    <span class="hl-key">ports</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">"127.0.0.1:7890:7890"</span></code></pre>
+            <button
+              type="button"
+              data-copy="code-compose-emby"
+              class="absolute top-3 right-3 rounded-md border border-border bg-canvas px-2.5 py-1 text-[13px] text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink"
+            >Copy</button>
+          </div>
+
+          <div id="panel-compose-plex" role="tabpanel" aria-labelledby="tab-compose-plex" data-panel-group="compose" data-panel="plex" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
+            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-plex"><span class="hl-key">services</span><span class="hl-punct">:</span>
+  <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.0</span>
+    <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
+    <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
+    <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
+    <span class="hl-key">mem_limit</span><span class="hl-punct">:</span> <span class="hl-num">384m</span>
+    <span class="hl-key">environment</span><span class="hl-punct">:</span>
+      <span class="hl-key">PLEX_URL</span><span class="hl-punct">:</span> <span class="hl-url">http://plex:32400</span>
+      <span class="hl-key">PLEX_TOKEN</span><span class="hl-punct">:</span> <span class="hl-str">your-plex-token</span>
+      <span class="hl-key">TMDB_API_KEY</span><span class="hl-punct">:</span> <span class="hl-str">your-tmdb-api-key</span>
+    <span class="hl-key">volumes</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">/path/to/your/media:/data:rw</span>
+      <span class="hl-punct">-</span> <span class="hl-str">./config:/config</span>
+    <span class="hl-key">ports</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">"127.0.0.1:7890:7890"</span></code></pre>
+            <button
+              type="button"
+              data-copy="code-compose-plex"
+              class="absolute top-3 right-3 rounded-md border border-border bg-canvas px-2.5 py-1 text-[13px] text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink"
+            >Copy</button>
+          </div>
+
+          <div id="panel-compose-silo" role="tabpanel" aria-labelledby="tab-compose-silo" data-panel-group="compose" data-panel="silo" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
+            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-silo"><span class="hl-key">services</span><span class="hl-punct">:</span>
+  <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.0</span>
+    <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
+    <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
+    <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
+    <span class="hl-key">mem_limit</span><span class="hl-punct">:</span> <span class="hl-num">384m</span>
+    <span class="hl-key">environment</span><span class="hl-punct">:</span>
+      <span class="hl-key">SILO_URL</span><span class="hl-punct">:</span> <span class="hl-url">http://silo:8080</span>
+      <span class="hl-key">SILO_API_KEY</span><span class="hl-punct">:</span> <span class="hl-str">your-silo-api-key</span>
+    <span class="hl-key">volumes</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">/path/to/your/media:/data:rw</span>
+      <span class="hl-punct">-</span> <span class="hl-str">./config:/config</span>
+    <span class="hl-key">ports</span><span class="hl-punct">:</span>
+      <span class="hl-punct">-</span> <span class="hl-str">"127.0.0.1:7890:7890"</span></code></pre>
+            <button
+              type="button"
+              data-copy="code-compose-silo"
               class="absolute top-3 right-3 rounded-md border border-border bg-canvas px-2.5 py-1 text-[13px] text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink"
             >Copy</button>
           </div>
@@ -577,6 +716,7 @@
         <div
           role="tablist"
           aria-label="Usage topics"
+          data-tab-group="usage"
           class="mt-6 flex flex-wrap items-center gap-1.5"
         >
           <button
@@ -611,7 +751,7 @@
         </div>
 
         <!-- Tab panel 1: Automatic modes -->
-        <div id="panel-modes" role="tabpanel" aria-labelledby="tab-modes" data-panel="modes" class="mt-4">
+        <div id="panel-modes" role="tabpanel" aria-labelledby="tab-modes" data-panel-group="usage" data-panel="modes" class="mt-4">
           <div class="overflow-hidden rounded-xl border border-border">
             <table class="w-full border-collapse text-left">
               <thead>
@@ -639,7 +779,7 @@
         </div>
 
         <!-- Tab panel 2: On-demand scans & migration -->
-        <div id="panel-scans" role="tabpanel" aria-labelledby="tab-scans" data-panel="scans" class="mt-4 hidden">
+        <div id="panel-scans" role="tabpanel" aria-labelledby="tab-scans" data-panel-group="usage" data-panel="scans" class="mt-4 hidden">
           <p class="text-ink-secondary">
             Backfill your library, cap a batch with <code class="font-mono text-[13px] text-ink">--limit</code>, or move legacy inline <code class="font-mono text-[13px] text-ink">*-trailer</code> files into <code class="font-mono text-[13px] text-ink">trailers/</code>.
           </p>
@@ -658,7 +798,7 @@
         </div>
 
         <!-- Tab panel 3: Folder layout -->
-        <div id="panel-layout" role="tabpanel" aria-labelledby="tab-layout" data-panel="layout" class="mt-4 hidden">
+        <div id="panel-layout" role="tabpanel" aria-labelledby="tab-layout" data-panel-group="usage" data-panel="layout" class="mt-4 hidden">
           <p class="text-ink-secondary">
             Every distinct remote trailer is saved cleanly beside your media without renaming or altering existing files. The default folder name is <code class="font-mono text-[13px] text-ink">trailers/</code> (or <code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex on Linux).
           </p>
@@ -787,40 +927,43 @@
       });
     });
 
-    // Usage tabs
-    const tabs = Array.from(document.querySelectorAll('[data-tab]'));
-    const panels = Array.from(document.querySelectorAll('[data-panel]'));
+    // Scoped tab groups (Docker Compose servers & Usage topics)
+    document.querySelectorAll('[data-tab-group]').forEach((tablist) => {
+      const group = tablist.getAttribute('data-tab-group');
+      const tabs = Array.from(tablist.querySelectorAll('[data-tab]'));
+      const panels = Array.from(document.querySelectorAll(`[data-panel-group="${group}"]`));
 
-    function activateTab(tab, moveFocus = false) {
-      const key = tab.getAttribute('data-tab');
-      tabs.forEach((t) => {
-        const active = t === tab;
-        t.setAttribute('aria-selected', String(active));
-        t.tabIndex = active ? 0 : -1;
-        t.classList.toggle('bg-surface', active);
-        t.classList.toggle('border-border', active);
-        t.classList.toggle('font-medium', active);
-        t.classList.toggle('text-ink', active);
-        t.classList.toggle('bg-transparent', !active);
-        t.classList.toggle('border-transparent', !active);
-        t.classList.toggle('text-ink-secondary', !active);
-      });
-      panels.forEach((p) => {
-        p.classList.toggle('hidden', p.getAttribute('data-panel') !== key);
-      });
-      if (moveFocus) tab.focus();
-    }
+      function activateTab(tab, moveFocus = false) {
+        const key = tab.getAttribute('data-tab');
+        tabs.forEach((t) => {
+          const active = t === tab;
+          t.setAttribute('aria-selected', String(active));
+          t.tabIndex = active ? 0 : -1;
+          t.classList.toggle('bg-surface', active);
+          t.classList.toggle('border-border', active);
+          t.classList.toggle('font-medium', active);
+          t.classList.toggle('text-ink', active);
+          t.classList.toggle('bg-transparent', !active);
+          t.classList.toggle('border-transparent', !active);
+          t.classList.toggle('text-ink-secondary', !active);
+        });
+        panels.forEach((p) => {
+          p.classList.toggle('hidden', p.getAttribute('data-panel') !== key);
+        });
+        if (moveFocus) tab.focus();
+      }
 
-    tabs.forEach((tab, idx) => {
-      tab.addEventListener('click', () => activateTab(tab));
-      tab.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          activateTab(tabs[(idx + 1) % tabs.length], true);
-        } else if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          activateTab(tabs[(idx - 1 + tabs.length) % tabs.length], true);
-        }
+      tabs.forEach((tab, idx) => {
+        tab.addEventListener('click', () => activateTab(tab));
+        tab.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            activateTab(tabs[(idx + 1) % tabs.length], true);
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            activateTab(tabs[(idx - 1 + tabs.length) % tabs.length], true);
+          }
+        });
       });
     });
   </script>
