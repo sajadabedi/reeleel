@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Reeleel API
   version: 0.8.1
-  description: Lightweight self-hosted trailer service API for Jellyfin and Emby.
+  description: Lightweight self-hosted trailer service API for Jellyfin, Emby, and Plex.
   license:
     name: MIT
 servers:
@@ -346,6 +346,9 @@ paths:
   /api/v1/webhooks/jellyfin:
     post:
       summary: Trigger an asynchronous scan for a Jellyfin webhook event
+      security:
+        - bearerAuth: []
+        - webhookHeaderAuth: []
       requestBody:
         required: true
         content:
@@ -382,6 +385,77 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/v1/webhooks/plex:
+    post:
+      summary: Trigger an asynchronous scan for a Plex webhook event
+      description: Accepts Plex multipart/form-data webhooks (JSON in the payload form field) or direct application/json payloads. Registered only when PLEX_URL is configured. Supports X-Webhook-Secret, Authorization Bearer, or ?secret= (WEBHOOK_SECRET only).
+      security:
+        - bearerAuth: []
+        - webhookHeaderAuth: []
+        - webhookQuerySecret: []
+      parameters:
+        - name: secret
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional webhook secret matching WEBHOOK_SECRET (never SERVICE_API_TOKEN) for Plex webhook URLs
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - payload
+              properties:
+                payload:
+                  type: string
+                  description: JSON-encoded Plex webhook event payload
+                thumb:
+                  type: string
+                  format: binary
+          application/json:
+            schema:
+              type: object
+              properties:
+                event:
+                  type: string
+                Metadata:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                    ratingKey:
+                      type: string
+                    parentRatingKey:
+                      type: string
+                    grandparentRatingKey:
+                      type: string
+      responses:
+        "202":
+          description: Item scan accepted or ignored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted:
+                    type: boolean
+                  ignored:
+                    type: boolean
+                  reason:
+                    type: string
+                  item_id:
+                    type: string
+                  item_ids:
+                    type: array
+                    items:
+                      type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /api/v1/openapi.yaml:
     get:
       summary: Retrieve the OpenAPI specification
@@ -397,6 +471,14 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+    webhookHeaderAuth:
+      type: apiKey
+      in: header
+      name: X-Webhook-Secret
+    webhookQuerySecret:
+      type: apiKey
+      in: query
+      name: secret
   parameters:
     ItemId:
       name: itemId
@@ -1029,6 +1111,8 @@ components:
         jellyfin:
           type: object
         emby:
+          type: object
+        plex:
           type: object
         config:
           type: object

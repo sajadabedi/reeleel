@@ -130,8 +130,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/youtube/resume", s.requireAPIAuth(http.HandlerFunc(s.handleResumeYouTube)))
 	mux.Handle("GET /api/v1/openapi.yaml", s.requireAPIAuth(http.HandlerFunc(s.handleOpenAPI)))
 
-	// Webhook endpoint supports dedicated WEBHOOK_SECRET or SERVICE_API_TOKEN.
-	mux.Handle("POST /api/v1/webhooks/jellyfin", s.requireWebhookAuth(http.HandlerFunc(s.handleJellyfinWebhook)))
+	// Webhook endpoints support dedicated WEBHOOK_SECRET or SERVICE_API_TOKEN (Plex also accepts ?secret=WEBHOOK_SECRET).
+	mux.Handle("POST /api/v1/webhooks/jellyfin", s.requireWebhookAuth(http.HandlerFunc(s.handleJellyfinWebhook), false))
+	if s.cfg.PlexURL != "" {
+		mux.Handle("POST /api/v1/webhooks/plex", s.requireWebhookAuth(http.HandlerFunc(s.handlePlexWebhook), true))
+	}
 
 	return s.withRequestContext(mux)
 }

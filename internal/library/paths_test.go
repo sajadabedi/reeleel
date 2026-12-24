@@ -322,4 +322,43 @@ func TestValidateInlineTrailerMoveAndCaseReuse(t *testing.T) {
 			t.Fatalf("expected ErrSymlinkEscape after source swapped to symlink, got %v", err)
 		}
 	})
+
+	t.Run("creates exact Trailers casing when configured with Trailers and no dir exists", func(t *testing.T) {
+		plexMovieDir := filepath.Join(mediaRoot, "Movies", "PlexMovie (2024)")
+		if err := os.MkdirAll(plexMovieDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(plexMovieDir, "PlexMovie (2024)-trailer.mp4")
+		if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		trailerDir, dstPath, err := ValidateInlineTrailerMove(mediaRoot, plexMovieDir, src, "Trailers", "PlexMovie (2024)-trailer.mp4")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if filepath.Base(trailerDir) != "Trailers" || filepath.Base(filepath.Dir(dstPath)) != "Trailers" {
+			t.Fatalf("expected exact Trailers directory casing, got trailerDir=%q dstPath=%q", trailerDir, dstPath)
+		}
+	})
+}
+
+func TestMediaPathHelpers(t *testing.T) {
+	if got := ParentDir(`D:\ep.mkv`); got != `D:\` {
+		t.Fatalf("ParentDir windows root = %q, want D:\\", got)
+	}
+	if !SameDir(`D:\TV\Show/`, `d:/tv/show`) {
+		t.Fatal("expected SameDir to match mixed slash Windows paths case-insensitively")
+	}
+	if SameDir("/data/TV/Show", "/data/tv/show") {
+		t.Fatal("expected SameDir to preserve case for Unix paths")
+	}
+	if got := DeriveSeriesDirFromEpisode(`/data/TV/Flat Show/ep1.mkv`, []string{"/data/TV"}); got != "/data/TV/Flat Show" {
+		t.Fatalf("DeriveSeriesDirFromEpisode flat = %q", got)
+	}
+	if got := DeriveSeriesDirFromEpisode(`D:\TV\Nested Show\Season 01\ep1.mkv`, []string{`d:/tv`}); got != `D:\TV\Nested Show` {
+		t.Fatalf("DeriveSeriesDirFromEpisode nested = %q", got)
+	}
+	if got := DeriveSeriesDirFromEpisode(`/other/Show/Specials/ep0.mkv`, nil); got != "/other/Show" {
+		t.Fatalf("DeriveSeriesDirFromEpisode fallback = %q", got)
+	}
 }

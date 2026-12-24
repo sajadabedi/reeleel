@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/sajadabedi/reeleel/issues</Support>
   <Project>https://github.com/sajadabedi/reeleel</Project>
-  <Overview>Lightweight, automatic local trailer downloader for Jellyfin and Emby. Scans your library, downloads official trailers alongside your media, and refreshes titles automatically.</Overview>
+  <Overview>Lightweight, automatic local trailer downloader for Jellyfin, Emby, and Plex. Scans your library, downloads official trailers alongside your media, and refreshes titles automatically.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/sajadabedi/reeleel/main/unraid/reeleel.xml</TemplateURL>
@@ -19,14 +19,16 @@
   <CPUset/>
   <DonateText/>
   <DonateLink/>
-  <Requires>A reachable Jellyfin or Emby server with an API key, and a writable media share mounted at the same path your media server sees.</Requires>
+  <Requires>A reachable Jellyfin, Emby, or Plex server with an API key/token, and a writable media share mounted at the same path your media server sees.</Requires>
   <Config Name="Media Path" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Host media share mapped into the container. Container target and MEDIA_PATH must match your media server's container path." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
   <Config Name="Appdata Path" Target="/config" Default="/mnt/user/appdata/reeleel" Mode="rw" Description="Persistent directory for SQLite databases and optional cookies.txt." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/reeleel</Config>
   <Config Name="API Port" Target="7890" Default="7890" Mode="tcp" Description="HTTP API port (7890 inside container). Remove this mapping if you only need scheduled scans and docker exec." Type="Port" Display="always" Required="false" Mask="false">7890</Config>
-  <Config Name="Jellyfin URL" Target="JELLYFIN_URL" Default="" Mode="" Description="Base URL of Jellyfin (http:// or https://). Leave blank if using Emby." Type="Variable" Display="always" Required="false" Mask="false"/>
-  <Config Name="Jellyfin API Key" Target="JELLYFIN_API_KEY" Default="" Mode="" Description="Jellyfin API key. Leave blank if using Emby." Type="Variable" Display="always" Required="false" Mask="true"/>
-  <Config Name="Emby URL" Target="EMBY_URL" Default="" Mode="" Description="Base URL of Emby (http:// or https://). Leave blank if using Jellyfin." Type="Variable" Display="always" Required="false" Mask="false"/>
-  <Config Name="Emby API Key" Target="EMBY_API_KEY" Default="" Mode="" Description="Emby API key. Leave blank if using Jellyfin." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Jellyfin URL" Target="JELLYFIN_URL" Default="" Mode="" Description="Base URL of Jellyfin (http:// or https://). Leave blank if using Emby or Plex." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Jellyfin API Key" Target="JELLYFIN_API_KEY" Default="" Mode="" Description="Jellyfin API key. Leave blank if using Emby or Plex." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Emby URL" Target="EMBY_URL" Default="" Mode="" Description="Base URL of Emby (http:// or https://). Leave blank if using Jellyfin or Plex." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Emby API Key" Target="EMBY_API_KEY" Default="" Mode="" Description="Emby API key. Leave blank if using Jellyfin or Plex." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Plex URL" Target="PLEX_URL" Default="" Mode="" Description="Base URL of Plex (http:// or https://). Leave blank if using Jellyfin or Emby." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Plex Token" Target="PLEX_TOKEN" Default="" Mode="" Description="Plex X-Plex-Token. Leave blank if using Jellyfin or Emby. Set TMDB_API_KEY for automatic trailer discovery." Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="Service API Token" Target="SERVICE_API_TOKEN" Default="" Mode="" Description="Bearer token protecting /api/v1/*. Strongly recommended on Unraid because bridge ports bind on the host LAN IP." Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="Auto-Download Mode" Target="AUTO_DOWNLOAD_MODE" Default="new" Mode="" Description="Automatic mode: new (only titles added after initial baseline), all (backfill missing), or off (inventory only)." Type="Variable" Display="always" Required="false" Mask="false">new</Config>
   <Config Name="TMDb API Key" Target="TMDB_API_KEY" Default="" Mode="" Description="Optional TMDb v3 API key or v4 bearer token for localized discovery, original language resolution, and season trailers." Type="Variable" Display="always" Required="false" Mask="true"/>

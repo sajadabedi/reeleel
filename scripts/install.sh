@@ -6,6 +6,7 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.8.1/scripts/install.sh | bash
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
+#   NONINTERACTIVE=1 PLEX_URL=http://plex:32400 PLEX_TOKEN=... TMDB_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
 DEFAULT_IMAGE_TAG="v0.8.1"
@@ -155,24 +156,42 @@ main() {
   fi
 
   local server_type="jellyfin"
-  if [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" && -n "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then
-    die "Configure one media server: Jellyfin or Emby."
-  elif [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" ]]; then
+  local has_jf=0 has_emby=0 has_plex=0
+  if [[ -n "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then has_jf=1; fi
+  if [[ -n "${EMBY_URL:-}${EMBY_API_KEY:-}" ]]; then has_emby=1; fi
+  if [[ -n "${PLEX_URL:-}${PLEX_TOKEN:-}" ]]; then has_plex=1; fi
+  if (( has_jf + has_emby + has_plex > 1 )); then
+    die "Configure one media server: Jellyfin, Emby, or Plex."
+  elif (( has_emby == 1 )); then
     server_type="emby"
-  elif [[ -z "${JELLYFIN_URL:-}${JELLYFIN_API_KEY:-}" ]]; then
+  elif (( has_plex == 1 )); then
+    server_type="plex"
+  elif (( has_jf == 0 )); then
     if [[ -n "$(read_existing_env_var "$existing_env" "EMBY_URL" || true)" ]]; then
       server_type="emby"
+    elif [[ -n "$(read_existing_env_var "$existing_env" "PLEX_URL" || true)" ]]; then
+      server_type="plex"
     fi
     if has_tty; then
-      server_type="$(prompt_value "Media server (jellyfin/emby)" "$server_type")"
+      server_type="$(prompt_value "Media server (jellyfin/emby/plex)" "$server_type")"
     fi
   fi
   server_type="$(printf '%s' "$server_type" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  local server_label url_var key_var
+  local server_label url_var key_var key_label default_port default_trailer_dir
   case "$server_type" in
-    jellyfin) server_label="Jellyfin"; url_var="JELLYFIN_URL"; key_var="JELLYFIN_API_KEY" ;;
-    emby) server_label="Emby"; url_var="EMBY_URL"; key_var="EMBY_API_KEY" ;;
-    *) die "Media server must be jellyfin or emby." ;;
+    jellyfin)
+      server_label="Jellyfin"; url_var="JELLYFIN_URL"; key_var="JELLYFIN_API_KEY"
+      key_label="Jellyfin API Key"; default_port="8096"; default_trailer_dir="trailers"
+      ;;
+    emby)
+      server_label="Emby"; url_var="EMBY_URL"; key_var="EMBY_API_KEY"
+      key_label="Emby API Key"; default_port="8096"; default_trailer_dir="trailers"
+      ;;
+    plex)
+      server_label="Plex"; url_var="PLEX_URL"; key_var="PLEX_TOKEN"
+      key_label="Plex Token"; default_port="32400"; default_trailer_dir="Trailers"
+      ;;
+    *) die "Media server must be jellyfin, emby, or plex." ;;
   esac
   local env_server_url="${!url_var:-}"
   local env_server_key="${!key_var:-}"
@@ -257,7 +276,11 @@ main() {
   local startup_scan_delay="${env_startup_delay:-${old_startup_delay:-30s}}"
   local concurrency="${env_concurrency:-${old_concurrency:-1}}"
   local download_delay="${env_download_delay:-${old_download_delay:-2m}}"
-  local trailer_dir_name="${env_trailer_dir:-${old_trailer_dir:-trailers}}"
+  if [[ "$server_type" == "plex" && "$old_trailer_dir" == "trailers" && -z "${TRAILER_DIR_NAME:-}" && -z "$(read_existing_env_var "$existing_env" "PLEX_URL" || true)" ]]; then
+    log_warn "On case-sensitive filesystems, rename existing trailers/ folders to Trailers/ for Plex. The installer leaves media files untouched."
+    old_trailer_dir=""
+  fi
+  local trailer_dir_name="${env_trailer_dir:-${old_trailer_dir:-$default_trailer_dir}}"
   local log_level="${env_log_level:-${old_log_level:-info}}"
   local webhook_secret="${env_webhook_secret:-${old_webhook_secret:-}}"
   local trailer_filename="${env_trailer_filename:-${old_trailer_filename:-}}"
@@ -266,13 +289,20 @@ main() {
   local service_token="${env_service_token:-${old_token:-}}"
 
   if has_tty; then
-    [[ -n "$env_server_url" ]] || server_url="$(prompt_value "$server_label URL (e.g. http://${server_type}:8096)" "$server_url")"
+    [[ -n "$env_server_url" ]] || server_url="$(prompt_value "$server_label URL (e.g. http://${server_type}:${default_port})" "$server_url")"
     if [[ -z "$env_server_key" ]]; then
       local key_present="false"
       [[ -n "$server_key" ]] && key_present="true"
       local entered_key
-      entered_key="$(prompt_secret "$server_label API Key" "$key_present")"
+      entered_key="$(prompt_secret "$key_label" "$key_present")"
       server_key="${entered_key:-$server_key}"
+    fi
+    if [[ "$server_type" == "plex" && -z "$env_tmdb_key" ]]; then
+      local tmdb_present="false"
+      [[ -n "$tmdb_api_key" ]] && tmdb_present="true"
+      local entered_tmdb
+      entered_tmdb="$(prompt_secret "TMDb API Key (required for automatic Plex trailer discovery)" "$tmdb_present")"
+      tmdb_api_key="${entered_tmdb:-$tmdb_api_key}"
     fi
     [[ -n "$env_host_media" ]] || host_media_path="$(prompt_value "Host media path" "$host_media_path")"
     [[ -n "$env_media_path" ]] || media_path="$(prompt_value "Container media path" "$media_path")"
@@ -303,6 +333,9 @@ main() {
     true|false) ;;
     *) die "SEASON_TRAILERS must be 'true' or 'false'." ;;
   esac
+  if [[ "$server_type" == "plex" && -z "$tmdb_api_key" ]]; then
+    log_warn "Plex does not expose remote trailer URLs; set TMDB_API_KEY in ${install_dir}/.env for automatic trailer discovery."
+  fi
   if [[ ! -d "$host_media_path" ]]; then
     log_warn "Host media path '${host_media_path}' does not currently exist; verify your media mount before starting downloads."
   fi

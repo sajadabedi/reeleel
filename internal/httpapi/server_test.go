@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1301,13 +1303,14 @@ func TestReadyzDependenciesAndYouTubeStatusResume(t *testing.T) {
 	}
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
 
-	if _, err := mgr.Enqueue(ctx, jobs.EnqueueRequest{
+	job, err := mgr.Enqueue(ctx, jobs.EnqueueRequest{
 		ItemID:       "mv-s",
 		ItemName:     "StatusMovie",
 		ItemType:     "Movie",
 		CandidateURL: "https://www.youtube.com/watch?v=STATUS00001",
 		DownloadMode: config.TrailerDownloadModeAll,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -1319,6 +1322,11 @@ func TestReadyzDependenciesAndYouTubeStatusResume(t *testing.T) {
 	}
 	if !mgr.Status().YouTubeBlocked {
 		t.Fatal("expected manager to become YouTubeBlocked")
+	}
+
+	// Prevent the always-failing fixture from immediately blocking the queue again on resume.
+	if _, err := mgr.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	sc := scanner.New(cfg, db, jf, mgr, red, nil)
@@ -1428,4 +1436,283 @@ type botErrRunnerAdapter func(ctx context.Context, name string, args ...string) 
 
 func (f botErrRunnerAdapter) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	return f(ctx, name, args...)
+}
+
+type recordingScanJF struct {
+	stubAPIJF
+	gotItems chan string
+}
+
+func (r *recordingScanJF) GetSystemInfo(_ context.Context) (*jellyfin.SystemInfo, error) {
+	return &jellyfin.SystemInfo{ServerName: "MockPlex", Version: "1.41.5"}, nil
+}
+
+func (r *recordingScanJF) GetItem(_ context.Context, itemID string) (*jellyfin.MediaItem, error) {
+	if r.gotItems != nil {
+		select {
+		case r.gotItems <- itemID:
+		default:
+		}
+	}
+	return r.stubAPIJF.GetItem(context.Background(), itemID)
+}
+
+func TestHTTPAPIPlexStatusAndWebhook(t *testing.T) {
+	newPlexServer := func(t *testing.T, seasonTrailers bool, webhookSecret string) (*Server, chan string) {
+		t.Helper()
+		tmp := t.TempDir()
+		mediaRoot := filepath.Join(tmp, "data")
+		configDir := filepath.Join(tmp, "config")
+		for _, d := range []string{mediaRoot, configDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const plexTok = "plex-secret-tok"
+		cfg := config.Config{
+			PlexURL:         "http://plex:32400",
+			PlexToken:       plexTok,
+			MediaPath:       mediaRoot,
+			ConfigPath:      configDir,
+			ListenAddr:      "127.0.0.1:0",
+			ServiceAPIToken: "svc-tok",
+			WebhookSecret:   webhookSecret,
+			Concurrency:     1,
+			MaxHeight:       1080,
+			TrailerDirName:  "Trailers",
+			TrailerFilename: "Official Trailer.mp4",
+			SeasonTrailers:  seasonTrailers,
+			CommandTimeout:  time.Minute,
+			ProbeTimeout:    10 * time.Second,
+			TZ:              "UTC",
+			Version:         "v0.9.0",
+		}
+		db, err := database.Open(context.Background(), cfg.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		gotCh := make(chan string, 10)
+		jf := &recordingScanJF{
+			stubAPIJF: stubAPIJF{
+				items: []jellyfin.MediaItem{
+					{Id: "m-1", Name: "Dune", Type: "Movie", Path: filepath.Join(mediaRoot, "Dune.mkv")},
+					{Id: "sh-1", Name: "Dark", Type: "Series", Path: filepath.Join(mediaRoot, "Dark")},
+					{Id: "se-1", Name: "Season 1", Type: "Season", SeriesId: "sh-1", Path: filepath.Join(mediaRoot, "Dark", "Season 01")},
+				},
+			},
+			gotItems: gotCh,
+		}
+		red := cfg.NewRedactor()
+		mgr := jobs.NewManager(jobs.ManagerOptions{Config: cfg, DB: db, Jellyfin: jf, Redactor: red})
+		sc := scanner.New(cfg, db, jf, mgr, red, nil)
+		srv := NewServer(ServerOptions{
+			Config:           cfg,
+			DB:               db,
+			Jellyfin:         jf,
+			Jobs:             mgr,
+			Scanner:          sc,
+			Redactor:         red,
+			SkipBinaryChecks: true,
+		})
+		t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+		return srv, gotCh
+	}
+
+	buildMultipart := func(t *testing.T, payloadJSON string, includeThumb bool) (*bytes.Buffer, string) {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if payloadJSON != "" {
+			if err := mw.WriteField("payload", payloadJSON); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if includeThumb {
+			part, err := mw.CreateFormFile("thumb", "cover.jpg")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(part, "fake-jpeg"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return &buf, mw.FormDataContentType()
+	}
+
+	srv, gotCh := newPlexServer(t, false, "wh-secret")
+	h := srv.Handler()
+
+	// /readyz reports "plex": "ok"
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK || !strings.Contains(readyRec.Body.String(), `"plex":"ok"`) {
+		t.Fatalf("expected /readyz plex ok, got %d: %s", readyRec.Code, readyRec.Body.String())
+	}
+
+	// /api/v1/status reports "plex" block and redacts PLEX_TOKEN
+	stReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	stReq.Header.Set("Authorization", "Bearer svc-tok")
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("status expected 200, got %d: %s", stRec.Code, stRec.Body.String())
+	}
+	stBody := stRec.Body.String()
+	if !strings.Contains(stBody, `"plex":{"reachable":true`) || strings.Contains(stBody, "plex-secret-tok") || !strings.Contains(stBody, `"plex_token_set":true`) {
+		t.Fatalf("unexpected Plex status response: %s", stBody)
+	}
+
+	// Auth failure
+	body, ct := buildMultipart(t, `{"event":"library.new","Metadata":{"type":"movie","ratingKey":"m-1"}}`, true)
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex", body)
+	unauthReq.Header.Set("Content-Type", ct)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without webhook auth, got %d", unauthRec.Code)
+	}
+
+	// Multipart movie with ?secret= query auth and thumb file
+	body, ct = buildMultipart(t, `{"event":"library.new","Metadata":{"type":"movie","ratingKey":"m-1"}}`, true)
+	movieReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", body)
+	movieReq.Header.Set("Content-Type", ct)
+	movieRec := httptest.NewRecorder()
+	h.ServeHTTP(movieRec, movieReq)
+	if movieRec.Code != http.StatusAccepted || !strings.Contains(movieRec.Body.String(), `"accepted":true`) || !strings.Contains(movieRec.Body.String(), `"item_id":"m-1"`) {
+		t.Fatalf("expected accepted movie webhook, got %d: %s", movieRec.Code, movieRec.Body.String())
+	}
+
+	// Episode with SeasonTrailers=false queues only show grandparentRatingKey
+	body, ct = buildMultipart(t, `{"event":"library.new","Metadata":{"type":"episode","ratingKey":"ep-1","parentRatingKey":"se-1","grandparentRatingKey":"sh-1"}}`, false)
+	epReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex", body)
+	epReq.Header.Set("Content-Type", ct)
+	epReq.Header.Set("X-Webhook-Secret", "wh-secret")
+	epRec := httptest.NewRecorder()
+	h.ServeHTTP(epRec, epReq)
+	var epResp struct {
+		Accepted bool     `json:"accepted"`
+		ItemIDs  []string `json:"item_ids"`
+	}
+	if err := json.Unmarshal(epRec.Body.Bytes(), &epResp); err != nil {
+		t.Fatal(err)
+	}
+	if epRec.Code != http.StatusAccepted || !epResp.Accepted || !reflect.DeepEqual(epResp.ItemIDs, []string{"sh-1"}) {
+		t.Fatalf("unexpected episode webhook response (SeasonTrailers=false): %d %s", epRec.Code, epRec.Body.String())
+	}
+
+	// Non-library.new event ignored
+	jsonReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", bytes.NewBufferString(`{"event":"media.play","Metadata":{"type":"movie","ratingKey":"m-1"}}`))
+	jsonReq.Header.Set("Content-Type", "application/json")
+	ignRec := httptest.NewRecorder()
+	h.ServeHTTP(ignRec, jsonReq)
+	if ignRec.Code != http.StatusAccepted || !strings.Contains(ignRec.Body.String(), `"ignored":true`) {
+		t.Fatalf("expected non-library.new ignored, got %d: %s", ignRec.Code, ignRec.Body.String())
+	}
+
+	// Unsupported type (track) ignored
+	trackReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", bytes.NewBufferString(`{"event":"library.new","Metadata":{"type":"track","ratingKey":"t-1"}}`))
+	trackReq.Header.Set("Content-Type", "application/json")
+	trackRec := httptest.NewRecorder()
+	h.ServeHTTP(trackRec, trackReq)
+	if trackRec.Code != http.StatusAccepted || !strings.Contains(trackRec.Body.String(), `"ignored":true`) {
+		t.Fatalf("expected track ignored, got %d: %s", trackRec.Code, trackRec.Body.String())
+	}
+
+	// Missing payload / missing ratingKey -> 400
+	body, ct = buildMultipart(t, "", true)
+	missingPayloadReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", body)
+	missingPayloadReq.Header.Set("Content-Type", ct)
+	missingPayloadRec := httptest.NewRecorder()
+	h.ServeHTTP(missingPayloadRec, missingPayloadReq)
+	if missingPayloadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing multipart payload, got %d", missingPayloadRec.Code)
+	}
+
+	missingIDReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", bytes.NewBufferString(`{"event":"library.new","Metadata":{"type":"movie"}}`))
+	missingIDReq.Header.Set("Content-Type", "application/json")
+	missingIDRec := httptest.NewRecorder()
+	h.ServeHTTP(missingIDRec, missingIDReq)
+	if missingIDRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing ratingKey, got %d", missingIDRec.Code)
+	}
+
+	// Drain at least one scanned item notification
+	select {
+	case <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected webhook to trigger background scan")
+	}
+
+	// SeasonTrailers=true routes season & episode to both show and season IDs
+	seasonSrv, _ := newPlexServer(t, true, "wh-secret")
+	sh := seasonSrv.Handler()
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "season",
+			body: `{"event":"library.new","Metadata":{"type":"season","ratingKey":"se-1","parentRatingKey":"sh-1"}}`,
+			want: []string{"sh-1", "se-1"},
+		},
+		{
+			name: "episode",
+			body: `{"event":"library.new","Metadata":{"type":"episode","ratingKey":"ep-1","parentRatingKey":"se-1","grandparentRatingKey":"sh-1"}}`,
+			want: []string{"sh-1", "se-1"},
+		},
+		{
+			name: "show",
+			body: `{"event":"library.new","Metadata":{"type":"show","ratingKey":"sh-1"}}`,
+			want: []string{"sh-1"},
+		},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=wh-secret", bytes.NewBufferString(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		sh.ServeHTTP(rec, req)
+		var resp struct {
+			Accepted bool     `json:"accepted"`
+			ItemIDs  []string `json:"item_ids"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusAccepted || !resp.Accepted || !reflect.DeepEqual(resp.ItemIDs, tc.want) {
+			t.Fatalf("%s: got %d %s, want %v", tc.name, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+
+	// ?secret= must not accept SERVICE_API_TOKEN when WEBHOOK_SECRET is unset
+	noWHSecretSrv, _ := newPlexServer(t, false, "")
+	nwh := noWHSecretSrv.Handler()
+	svcQueryReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex?secret=svc-tok", bytes.NewBufferString(`{"event":"library.new","Metadata":{"type":"movie","ratingKey":"m-1"}}`))
+	svcQueryReq.Header.Set("Content-Type", "application/json")
+	svcQueryRec := httptest.NewRecorder()
+	nwh.ServeHTTP(svcQueryRec, svcQueryReq)
+	if svcQueryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when ?secret= uses SERVICE_API_TOKEN, got %d", svcQueryRec.Code)
+	}
+
+	// Non-Plex server must not register /api/v1/webhooks/plex and must reject ?secret= on Jellyfin webhook
+	jfSrv := NewServer(ServerOptions{Config: config.Config{JellyfinURL: "http://jf:8096", JellyfinAPIKey: "k", WebhookSecret: "wh-secret"}})
+	jfRec := httptest.NewRecorder()
+	jfReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/plex", bytes.NewBufferString(`{"event":"library.new","Metadata":{"type":"movie","ratingKey":"m-1"}}`))
+	jfReq.Header.Set("Content-Type", "application/json")
+	jfSrv.Handler().ServeHTTP(jfRec, jfReq)
+	if jfRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for /api/v1/webhooks/plex on Jellyfin server, got %d", jfRec.Code)
+	}
+	jfQueryRec := httptest.NewRecorder()
+	jfQueryReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/jellyfin?secret=wh-secret", bytes.NewBufferString(`{"NotificationType":"ItemAdded","ItemId":"m-1"}`))
+	jfQueryReq.Header.Set("Content-Type", "application/json")
+	jfSrv.Handler().ServeHTTP(jfQueryRec, jfQueryReq)
+	if jfQueryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when ?secret= is sent to Jellyfin webhook, got %d", jfQueryRec.Code)
+	}
 }

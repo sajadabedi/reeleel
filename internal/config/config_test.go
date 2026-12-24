@@ -48,8 +48,70 @@ func TestEmbyConfig(t *testing.T) {
 	if _, hasJFKey := sumMap["jellyfin_api_key_set"]; hasJFKey {
 		t.Fatalf("expected jellyfin_api_key_set omitted in Emby summary JSON: %s", string(sumBytes))
 	}
+	if cfg.TrailerDirName != "trailers" {
+		t.Fatalf("expected Emby default TRAILER_DIR_NAME=trailers, got %q", cfg.TrailerDirName)
+	}
 	if strings.Contains(cfg.NewRedactor().String("token="+key), key) {
 		t.Fatal("Emby API key was not redacted")
+	}
+}
+
+func TestPlexConfig(t *testing.T) {
+	const token = "secret-plex-token"
+	cfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"PLEX_URL":         "http://plex:32400/",
+		"PLEX_TOKEN":       token,
+		"JELLYFIN_URL":     "",
+		"JELLYFIN_API_KEY": "",
+	}), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PlexURL != "http://plex:32400" || filepath.Base(cfg.DBPath()) != "trailers-plex.db" {
+		t.Fatalf("expected normalized Plex URL and trailers-plex.db, got url=%q db=%q", cfg.PlexURL, cfg.DBPath())
+	}
+	if cfg.ServerType() != "plex" {
+		t.Fatalf("expected ServerType=plex, got %q", cfg.ServerType())
+	}
+	if cfg.TrailerDirName != "Trailers" {
+		t.Fatalf("expected Plex default TRAILER_DIR_NAME=Trailers, got %q", cfg.TrailerDirName)
+	}
+	sum := cfg.Summary()
+	if sum.PlexURL != "http://plex:32400" || !sum.PlexTokenSet || sum.TrailerDirName != "Trailers" {
+		t.Fatalf("expected Plex summary fields populated, got %+v", sum)
+	}
+	sumBytes, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sumMap map[string]any
+	if err := json.Unmarshal(sumBytes, &sumMap); err != nil {
+		t.Fatal(err)
+	}
+	if sumMap["plex_url"] != "http://plex:32400" || sumMap["plex_token_set"] != true {
+		t.Fatalf("unexpected Plex summary JSON: %s", string(sumBytes))
+	}
+	for _, forbidden := range []string{"jellyfin_url", "jellyfin_api_key_set", "emby_url", "emby_api_key_set"} {
+		if _, exists := sumMap[forbidden]; exists {
+			t.Fatalf("expected %s omitted in Plex summary JSON: %s", forbidden, string(sumBytes))
+		}
+	}
+	if strings.Contains(cfg.NewRedactor().String("token="+token), token) {
+		t.Fatal("Plex token was not redacted")
+	}
+
+	customDirCfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"PLEX_URL":         "http://plex:32400",
+		"PLEX_TOKEN":       token,
+		"TRAILER_DIR_NAME": "custom",
+		"JELLYFIN_URL":     "",
+		"JELLYFIN_API_KEY": "",
+	}), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if customDirCfg.TrailerDirName != "custom" {
+		t.Fatalf("expected explicit TRAILER_DIR_NAME=custom override, got %q", customDirCfg.TrailerDirName)
 	}
 }
 
@@ -242,6 +304,13 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"missing emby api key", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "http://emby:8096"}},
 		{"missing emby url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_API_KEY": "emby-key"}},
 		{"invalid emby scheme", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "ftp://emby:8096", "EMBY_API_KEY": "emby-key"}},
+		{"mixed jellyfin and plex", map[string]string{"PLEX_URL": "http://plex:32400", "PLEX_TOKEN": "plex-tok"}},
+		{"mixed emby and plex", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "http://emby:8096", "EMBY_API_KEY": "emby-key", "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": "plex-tok"}},
+		{"partial mix plex url and jellyfin key", map[string]string{"JELLYFIN_URL": "", "PLEX_URL": "http://plex:32400"}},
+		{"partial mix plex token and emby url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "EMBY_URL": "http://emby:8096", "PLEX_TOKEN": "plex-tok"}},
+		{"missing plex token", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_URL": "http://plex:32400"}},
+		{"missing plex url", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_TOKEN": "plex-tok"}},
+		{"invalid plex scheme", map[string]string{"JELLYFIN_URL": "", "JELLYFIN_API_KEY": "", "PLEX_URL": "ftp://plex:32400", "PLEX_TOKEN": "plex-tok"}},
 		{"relative media path", map[string]string{"MEDIA_PATH": "data/media"}},
 		{"relative config path", map[string]string{"CONFIG_PATH": "config"}},
 		{"invalid listen addr", map[string]string{"LISTEN_ADDR": "7890"}},

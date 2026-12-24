@@ -31,6 +31,8 @@ type Config struct {
 	JellyfinDeviceID   string
 	EmbyURL            string
 	EmbyAPIKey         string
+	PlexURL            string
+	PlexToken          string
 
 	MediaPath             string
 	MediaPathMappings     library.PathMappings
@@ -70,6 +72,8 @@ type RedactedSummary struct {
 	JellyfinAPIKeySet     bool     `json:"jellyfin_api_key_set,omitempty"`
 	EmbyURL               string   `json:"emby_url,omitempty"`
 	EmbyAPIKeySet         bool     `json:"emby_api_key_set,omitempty"`
+	PlexURL               string   `json:"plex_url,omitempty"`
+	PlexTokenSet          bool     `json:"plex_token_set,omitempty"`
 	MediaPath             string   `json:"media_path"`
 	ConfigPath            string   `json:"config_path"`
 	ListenAddr            string   `json:"listen_addr"`
@@ -119,6 +123,8 @@ func (c Config) Summary() RedactedSummary {
 		JellyfinAPIKeySet:     c.JellyfinAPIKey != "",
 		EmbyURL:               c.EmbyURL,
 		EmbyAPIKeySet:         c.EmbyAPIKey != "",
+		PlexURL:               c.PlexURL,
+		PlexTokenSet:          c.PlexToken != "",
 		MediaPath:             c.MediaPath,
 		ConfigPath:            c.ConfigPath,
 		ListenAddr:            c.ListenAddr,
@@ -153,6 +159,9 @@ func (c Config) DBPath() string {
 	if c.EmbyURL != "" {
 		return filepath.Join(c.ConfigPath, "trailers-emby.db")
 	}
+	if c.PlexURL != "" {
+		return filepath.Join(c.ConfigPath, "trailers-plex.db")
+	}
 	return filepath.Join(c.ConfigPath, "trailers.db")
 }
 
@@ -160,6 +169,9 @@ func (c Config) DBPath() string {
 func (c Config) ServerType() string {
 	if c.EmbyURL != "" {
 		return "emby"
+	}
+	if c.PlexURL != "" {
+		return "plex"
 	}
 	return "jellyfin"
 }
@@ -186,6 +198,13 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		return def
 	}
 
+	plexURL := strings.TrimSpace(getenv("PLEX_URL"))
+	plexToken := strings.TrimSpace(getenv("PLEX_TOKEN"))
+	defaultTrailerDir := "trailers"
+	if plexURL != "" || plexToken != "" {
+		defaultTrailerDir = "Trailers"
+	}
+
 	cfg := Config{
 		JellyfinURL:         strings.TrimSpace(getenv("JELLYFIN_URL")),
 		JellyfinAPIKey:      strings.TrimSpace(getenv("JELLYFIN_API_KEY")),
@@ -194,13 +213,15 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		JellyfinDeviceID:    get("JELLYFIN_DEVICE_ID", "reeleel-service"),
 		EmbyURL:             strings.TrimSpace(getenv("EMBY_URL")),
 		EmbyAPIKey:          strings.TrimSpace(getenv("EMBY_API_KEY")),
+		PlexURL:             plexURL,
+		PlexToken:           plexToken,
 		MediaPath:           get("MEDIA_PATH", "/data"),
 		ConfigPath:          get("CONFIG_PATH", "/config"),
 		ListenAddr:          get("LISTEN_ADDR", ":7890"),
 		ServiceAPIToken:     strings.TrimSpace(getenv("SERVICE_API_TOKEN")),
 		TMDBAPIKey:          strings.TrimSpace(getenv("TMDB_API_KEY")),
 		WebhookSecret:       strings.TrimSpace(getenv("WEBHOOK_SECRET")),
-		TrailerDirName:      get("TRAILER_DIR_NAME", "trailers"),
+		TrailerDirName:      get("TRAILER_DIR_NAME", defaultTrailerDir),
 		TrailerFilename:     get("TRAILER_FILENAME", "Official Trailer.mp4"),
 		TrailerDownloadMode: strings.ToLower(get("TRAILER_DOWNLOAD_MODE", TrailerDownloadModeAll)),
 		CookiesFile:         get("COOKIES_FILE", "/config/cookies.txt"),
@@ -292,29 +313,45 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 
 // Validate validates and normalizes all configuration fields.
 func (c *Config) Validate() error {
-	serverURL, apiKey, prefix := &c.JellyfinURL, c.JellyfinAPIKey, "JELLYFIN"
-	if c.EmbyURL != "" || c.EmbyAPIKey != "" {
-		if c.JellyfinURL != "" || c.JellyfinAPIKey != "" {
-			return fmt.Errorf("configure either EMBY_URL and EMBY_API_KEY or JELLYFIN_URL and JELLYFIN_API_KEY")
-		}
-		serverURL, apiKey, prefix = &c.EmbyURL, c.EmbyAPIKey, "EMBY"
+	servers := []struct {
+		set    bool
+		url    *string
+		key    string
+		urlEnv string
+		keyEnv string
+	}{
+		{c.JellyfinURL != "" || c.JellyfinAPIKey != "", &c.JellyfinURL, c.JellyfinAPIKey, "JELLYFIN_URL", "JELLYFIN_API_KEY"},
+		{c.EmbyURL != "" || c.EmbyAPIKey != "", &c.EmbyURL, c.EmbyAPIKey, "EMBY_URL", "EMBY_API_KEY"},
+		{c.PlexURL != "" || c.PlexToken != "", &c.PlexURL, c.PlexToken, "PLEX_URL", "PLEX_TOKEN"},
 	}
+	selected := servers[0]
+	configured := 0
+	for _, s := range servers {
+		if s.set {
+			configured++
+			selected = s
+		}
+	}
+	if configured > 1 {
+		return fmt.Errorf("configure only one media server: JELLYFIN_URL/JELLYFIN_API_KEY, EMBY_URL/EMBY_API_KEY, or PLEX_URL/PLEX_TOKEN")
+	}
+	serverURL, apiKey, urlEnv, keyEnv := selected.url, selected.key, selected.urlEnv, selected.keyEnv
 	if *serverURL == "" {
-		return fmt.Errorf("%s_URL is required", prefix)
+		return fmt.Errorf("%s is required", urlEnv)
 	}
 	u, err := url.Parse(*serverURL)
 	if err != nil {
-		return fmt.Errorf("%s_URL is invalid: %w", prefix, err)
+		return fmt.Errorf("%s is invalid: %w", urlEnv, err)
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%s_URL must be an http or https URL with a host", prefix)
+		return fmt.Errorf("%s must be an http or https URL with a host", urlEnv)
 	}
 	u.RawQuery = ""
 	u.Fragment = ""
 	*serverURL = strings.TrimRight(u.String(), "/")
 
 	if apiKey == "" {
-		return fmt.Errorf("%s_API_KEY is required", prefix)
+		return fmt.Errorf("%s is required", keyEnv)
 	}
 
 	if !filepath.IsAbs(c.MediaPath) {
@@ -493,7 +530,7 @@ func (c Config) ValidatePaths() error {
 
 // NewRedactor constructs a Redactor configured with all active secrets.
 func (c Config) NewRedactor() *Redactor {
-	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
+	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.PlexToken, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
 }
 
 func validateSafeName(val, envName string) error {

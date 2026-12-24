@@ -177,3 +177,177 @@ func (f *FakeMediaRunner) Run(_ context.Context, name string, args ...string) ([
 
 	return nil, []byte("unsupported command"), fmt.Errorf("unsupported command %s", name)
 }
+
+// MockPlexItem describes a minimal media item served by MockPlex.
+type MockPlexItem struct {
+	RatingKey       string
+	ParentRatingKey string
+	ParentTitle     string
+	Title           string
+	Type            string // "movie", "show", "season", "episode"
+	Year            int
+	AddedAt         int64
+	Index           *int
+	Path            string // file path for movie/episode; Location directory path for show
+	TMDBID          string
+}
+
+// MockPlex simulates a Plex Media Server enforcing X-Plex-Token header auth.
+type MockPlex struct {
+	Server *httptest.Server
+
+	mu           sync.Mutex
+	token        string
+	items        []MockPlexItem
+	RefreshCalls []string
+}
+
+// NewMockPlex starts a local mock Plex HTTP server.
+func NewMockPlex(token string, items []MockPlexItem) *MockPlex {
+	m := &MockPlex{
+		token: token,
+		items: items,
+	}
+
+	toMetadata := func(it MockPlexItem, includeLocation bool) map[string]any {
+		obj := map[string]any{
+			"ratingKey":       it.RatingKey,
+			"parentRatingKey": it.ParentRatingKey,
+			"parentTitle":     it.ParentTitle,
+			"title":           it.Title,
+			"type":            it.Type,
+			"year":            it.Year,
+			"addedAt":         it.AddedAt,
+		}
+		if it.Index != nil {
+			obj["index"] = *it.Index
+		}
+		if it.TMDBID != "" {
+			obj["Guid"] = []map[string]string{{"id": "tmdb://" + it.TMDBID}}
+		}
+		switch it.Type {
+		case "movie", "episode":
+			if it.Path != "" {
+				obj["Media"] = []map[string]any{{
+					"Part": []map[string]any{{"file": it.Path}},
+				}}
+			}
+		case "show":
+			if includeLocation && it.Path != "" {
+				obj["Location"] = []map[string]string{{"path": it.Path}}
+			}
+		}
+		return obj
+	}
+
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Plex-Token") != m.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized token=" + m.token))
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"friendlyName":      "MockPlex",
+					"version":           "1.41.5.9522",
+					"machineIdentifier": "mock-plex-id",
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/library/sections":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"Directory": []map[string]any{
+						{"key": "1", "type": "movie", "title": "Movies"},
+						{"key": "2", "type": "show", "title": "TV Shows"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && (r.URL.Path == "/library/sections/1/all" || r.URL.Path == "/library/sections/2/all"):
+			wantType := "movie"
+			if r.URL.Path == "/library/sections/2/all" {
+				switch r.URL.Query().Get("type") {
+				case "3":
+					wantType = "season"
+				default:
+					wantType = "show"
+				}
+			}
+			var meta []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if it.Type == wantType {
+					meta = append(meta, toMetadata(it, false))
+				}
+			}
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"size":      len(meta),
+					"totalSize": len(meta),
+					"offset":    0,
+					"Metadata":  meta,
+				},
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/library/metadata/") && strings.HasSuffix(r.URL.Path, "/refresh"):
+			key := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/library/metadata/"), "/refresh")
+			m.mu.Lock()
+			m.RefreshCalls = append(m.RefreshCalls, key)
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/library/metadata/") && strings.HasSuffix(r.URL.Path, "/children"):
+			key := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/library/metadata/"), "/children")
+			var meta []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if it.ParentRatingKey == key {
+					meta = append(meta, toMetadata(it, true))
+				}
+			}
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{"Metadata": meta}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/library/metadata/") && strings.HasSuffix(r.URL.Path, "/allLeaves"):
+			key := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/library/metadata/"), "/allLeaves")
+			var meta []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if it.Type == "episode" && (it.ParentRatingKey == key || key != "") {
+					meta = append(meta, toMetadata(it, true))
+				}
+			}
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{"Metadata": meta}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/library/metadata/"):
+			key := strings.TrimPrefix(r.URL.Path, "/library/metadata/")
+			var meta []map[string]any
+			m.mu.Lock()
+			for _, it := range m.items {
+				if it.RatingKey == key {
+					meta = append(meta, toMetadata(it, true))
+				}
+			}
+			m.mu.Unlock()
+			if len(meta) == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{"Metadata": meta}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	return m
+}
+
+// Close shuts down the mock Plex server.
+func (m *MockPlex) Close() {
+	m.Server.Close()
+}
+
+// RefreshedIDs returns a snapshot of refreshed Plex ratingKeys.
+func (m *MockPlex) RefreshedIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.RefreshCalls...)
+}

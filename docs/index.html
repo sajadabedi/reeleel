@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#fcfcfc" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#101010" media="(prefers-color-scheme: dark)" />
-  <title>Reeleel — Automatic local trailers for Jellyfin and Emby</title>
-  <meta name="description" content="Lightweight, automatic local trailers for Jellyfin and Emby. Scans your library, downloads official 1080p trailers, and saves them alongside your media." />
+  <title>Reeleel — Automatic local trailers for Jellyfin, Emby, and Plex</title>
+  <meta name="description" content="Lightweight, automatic local trailers for Jellyfin, Emby, and Plex. Scans your library, downloads official 1080p trailers, and saves them alongside your media." />
   <meta property="og:title" content="Reeleel" />
-  <meta property="og:description" content="Lightweight, automatic local trailers for Jellyfin and Emby." />
+  <meta property="og:description" content="Lightweight, automatic local trailers for Jellyfin, Emby, and Plex." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -231,11 +231,31 @@
       <!-- Hero -->
       <section aria-labelledby="hero-title">
         <h1 id="hero-title" class="text-[22px] font-medium leading-[1.35] tracking-[-0.02em] text-ink">
-          Tiny, minimal automatic trailers for Jellyfin and Emby.
+          Tiny, minimal automatic trailers for Jellyfin, Emby, and Plex.
         </h1>
         <p class="mt-4 text-ink-secondary">
           Reeleel scans your media library, downloads official 1080p trailers for newly added titles, and saves them right alongside your files. A single Go binary with embedded SQLite, built for Raspberry Pis, mini PCs, and NAS boxes.
         </p>
+        <div class="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px] text-ink-tertiary" aria-label="Supported media servers">
+          <span class="inline-flex items-center gap-1.5">
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C9.5 2 2.4 15.1 3.7 17.6S19 20.1 20.3 17.6 14.5 2 12 2Zm0 13.7c-1.8 0-4.9-.3-5.2-.9-.3-.6 3.5-8.1 5.2-8.1s5.5 7.5 5.2 8.1c-.3.6-3.4.9-5.2.9Zm0-6.2c-.8 0-2.6 3.4-2.4 3.8.2.4 4.6.4 4.8 0 .2-.4-1.6-3.8-2.4-3.8Z" />
+            </svg>
+            Jellyfin
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M11.1 2.2 2.2 11.1a1.3 1.3 0 0 0 0 1.8l8.9 8.9a1.3 1.3 0 0 0 1.8 0l8.9-8.9a1.3 1.3 0 0 0 0-1.8l-8.9-8.9a1.3 1.3 0 0 0-1.8 0ZM9.5 8l7 4-7 4V8Z" />
+            </svg>
+            Emby
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M6.8 3h4.9l5.5 9-5.5 9H6.8l5.5-9-5.5-9Z" />
+            </svg>
+            Plex
+          </span>
+        </div>
 
         <!-- Isometric 3D-like SVG hero visualization -->
         <figure class="mt-10 overflow-hidden rounded-xl border border-border bg-surface/65 p-4 sm:p-6">
@@ -243,7 +263,7 @@
             viewBox="0 0 640 302"
             class="block h-auto w-full select-none"
             role="img"
-            aria-label="Isometric diagram showing how Reeleel works: Jellyfin or Emby library is scanned by Reeleel, which stream-copies validated 1080p trailers into a local trailers folder and refreshes metadata."
+            aria-label="Isometric diagram showing how Reeleel works: your Media Server library is scanned by Reeleel, which stream-copies validated 1080p trailers into a local trailers folder and refreshes metadata."
           >
             <defs>
               <!-- Isometric perspective floor grid -->
@@ -319,7 +339,7 @@
             <rect x="0" y="0" width="640" height="302" fill="url(#iso-grid)" mask="url(#grid-mask)" />
 
             <!-- Node titles (Reeleel highlighted with a rounded pill bg) -->
-            <text x="112" y="54" text-anchor="middle" font-size="14" font-weight="500" fill="var(--ink)">Jellyfin / Emby</text>
+            <text x="112" y="54" text-anchor="middle" font-size="14" font-weight="500" fill="var(--ink)">Media Server</text>
             <g>
               <rect x="280" y="29" width="80" height="26" rx="8" fill="var(--iso-accent-pill)" stroke="var(--iso-accent-pill-border)" stroke-width="1" />
               <text x="320" y="47" text-anchor="middle" font-size="14" font-weight="500" fill="var(--iso-accent-stroke)">Reeleel</text>
@@ -455,7 +475,7 @@
             </g>
           </svg>
           <figcaption class="mt-3 border-t border-border pt-3 text-ink-tertiary">
-            Baselines your library first, downloads one 1080p trailer at a time without transcoding, validates streams with <code class="font-mono text-[13px] text-ink-secondary">ffprobe</code>, and atomically moves finished <code class="font-mono text-[13px] text-ink-secondary">.mp4</code> files into <code class="font-mono text-[13px] text-ink-secondary">trailers/</code>.
+            Baselines your library first, downloads one 1080p trailer at a time without transcoding, validates streams with <code class="font-mono text-[13px] text-ink-secondary">ffprobe</code>, and atomically moves finished <code class="font-mono text-[13px] text-ink-secondary">.mp4</code> files into <code class="font-mono text-[13px] text-ink-secondary">trailers/</code> (or <code class="font-mono text-[13px] text-ink-secondary">Trailers/</code> for Plex).
           </figcaption>
         </figure>
       </section>
@@ -506,7 +526,7 @@
         <div class="mt-8">
           <h3 class="font-medium text-ink">Docker Compose</h3>
           <p class="mt-1.5 text-ink-secondary">
-            For Emby, swap <code class="font-mono text-[13px] text-ink">JELLYFIN_URL</code> and <code class="font-mono text-[13px] text-ink">JELLYFIN_API_KEY</code> for <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>.
+            For Emby, swap in <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, swap in <code class="font-mono text-[13px] text-ink">PLEX_URL</code>, <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code>, and <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code>.
           </p>
           <div class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose"><span class="hl-key">services</span><span class="hl-punct">:</span>
@@ -531,7 +551,7 @@
             >Copy</button>
           </div>
           <p class="mt-2.5 text-ink-tertiary">
-            Then run <code class="font-mono text-[13px] text-ink-secondary">docker compose up -d</code>. Make sure the container path on the right side of your media volume (<code class="font-mono text-[13px] text-ink-secondary">/data</code>) matches what Jellyfin or Emby sees.
+            Then run <code class="font-mono text-[13px] text-ink-secondary">docker compose up -d</code>. Make sure the container path on the right side of your media volume (<code class="font-mono text-[13px] text-ink-secondary">/data</code>) matches what your media server sees.
           </p>
         </div>
       </section>
@@ -543,7 +563,7 @@
       <section id="usage" aria-labelledby="usage-title">
         <h2 id="usage-title" class="font-medium text-ink">Usage</h2>
         <p class="mt-2 text-ink-secondary">
-          Once running, Reeleel checks for new titles every 30 minutes (or immediately via a Jellyfin webhook) and places trailers inside a <code class="font-mono text-[13px] text-ink">trailers/</code> folder next to each item.
+          Once running, Reeleel checks for new titles every 30 minutes (or immediately via a Jellyfin or Plex webhook) and places trailers inside a <code class="font-mono text-[13px] text-ink">trailers/</code> folder (<code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex) next to each item.
         </p>
 
         <!-- Tabs (fully rounded pill on selected tab, no outer background) -->
@@ -633,7 +653,7 @@
         <!-- Tab panel 3: Folder layout -->
         <div id="panel-layout" role="tabpanel" aria-labelledby="tab-layout" data-panel="layout" class="mt-4 hidden">
           <p class="text-ink-secondary">
-            Every distinct remote trailer is saved cleanly beside your media without renaming or altering existing files.
+            Every distinct remote trailer is saved cleanly beside your media without renaming or altering existing files. The default folder name is <code class="font-mono text-[13px] text-ink">trailers/</code> (or <code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex on Linux).
           </p>
           <div class="mt-3 rounded-xl border border-border bg-surface p-4">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink-secondary"><code><span class="hl-key">Your Content Folder/</span>
@@ -671,11 +691,11 @@
 
           <details class="group py-4">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-4 font-medium text-ink">
-              <span>How do I get a Jellyfin or Emby API key?</span>
+              <span>How do I get a media server API key or token?</span>
               <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
             </summary>
             <p class="mt-2.5 text-ink-secondary">
-              In Jellyfin, open <strong class="font-medium text-ink">Dashboard → API Keys</strong>, click <strong class="font-medium text-ink">+</strong>, name it <code class="font-mono text-[13px] text-ink">Reeleel</code>, and paste the key into <code class="font-mono text-[13px] text-ink">JELLYFIN_API_KEY</code>. For Emby, create an API key in the server dashboard and set <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>.
+              In Jellyfin, open <strong class="font-medium text-ink">Dashboard → API Keys</strong>, click <strong class="font-medium text-ink">+</strong>, name it <code class="font-mono text-[13px] text-ink">Reeleel</code>, and paste the key into <code class="font-mono text-[13px] text-ink">JELLYFIN_API_KEY</code>. For Emby, create an API key in the server dashboard and set <code class="font-mono text-[13px] text-ink">EMBY_URL</code> and <code class="font-mono text-[13px] text-ink">EMBY_API_KEY</code>. For Plex, pass your <code class="font-mono text-[13px] text-ink">PLEX_TOKEN</code> along with <code class="font-mono text-[13px] text-ink">TMDB_API_KEY</code> (Plex does not expose remote trailer URLs) and enable <strong class="font-medium text-ink">Use local assets</strong> in each library's <strong class="font-medium text-ink">Advanced</strong> settings.
             </p>
           </details>
 
@@ -695,7 +715,7 @@
               <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
             </summary>
             <p class="mt-2.5 text-ink-secondary">
-              Yes. For native Windows Jellyfin or Emby with Reeleel in Docker, set <code class="font-mono text-[13px] text-ink">MEDIA_PATH_MAPPINGS</code> (e.g. <code class="font-mono text-[13px] text-ink">D:/Media=/data</code>). On Unraid, use the included <a href="https://github.com/sajadabedi/reeleel/blob/main/unraid/reeleel.xml" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">Docker template</a>.
+              Yes. For native Windows Jellyfin, Emby, or Plex with Reeleel in Docker, set <code class="font-mono text-[13px] text-ink">MEDIA_PATH_MAPPINGS</code> (e.g. <code class="font-mono text-[13px] text-ink">D:/Media=/data</code>). On Unraid, use the included <a href="https://github.com/sajadabedi/reeleel/blob/main/unraid/reeleel.xml" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">Docker template</a>.
             </p>
           </details>
 
