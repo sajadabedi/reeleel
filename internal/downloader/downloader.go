@@ -38,6 +38,8 @@ type DownloadRequest struct {
 	StrictAudioLanguage bool
 	Force               bool
 	CookiesFile         string
+	FileMode            os.FileMode
+	SkipChmod           bool
 	CommandTimeout      time.Duration
 	ProbeTimeout        time.Duration
 }
@@ -247,8 +249,14 @@ func (d *Downloader) ValidateAndCommit(ctx context.Context, req DownloadRequest,
 		}
 	}
 
-	if err := os.Chmod(staged.FilePath, 0o644); err != nil {
-		return nil, fmt.Errorf("chmod staged trailer: %w", err)
+	if !req.SkipChmod {
+		mode := req.FileMode
+		if mode == 0 {
+			mode = config.DefaultFileMode
+		}
+		if err := os.Chmod(staged.FilePath, mode); err != nil {
+			return nil, fmt.Errorf("chmod staged trailer (set FILE_MODE=none to skip): %w", err)
+		}
 	}
 	if err := os.Rename(staged.FilePath, finalPath); err != nil {
 		return nil, fmt.Errorf("move trailer to final path: %w", err)

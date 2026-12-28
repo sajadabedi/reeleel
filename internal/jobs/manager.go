@@ -660,6 +660,8 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 		StrictAudioLanguage: strictAudio,
 		Force:               job.Force,
 		CookiesFile:         m.cfg.CookiesFile,
+		FileMode:            m.cfg.FileMode,
+		SkipChmod:           m.cfg.FileModeDisabled,
 		CommandTimeout:      m.cfg.CommandTimeout,
 		ProbeTimeout:        m.cfg.ProbeTimeout,
 	}

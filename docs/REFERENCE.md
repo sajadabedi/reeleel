@@ -26,7 +26,7 @@ Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using e
 ### Interactive
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh | bash
 ```
 
 ### Noninteractive
@@ -40,7 +40,7 @@ MEDIA_PATH="/data" \
 AUTO_DOWNLOAD_MODE="new" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
-bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh)
 ```
 
 For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. For Plex installs, replace them with `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`. For Silo installs, replace them with `SILO_URL` and `SILO_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
@@ -118,6 +118,7 @@ Windows prefixes accept either slash style and match whole folders case-insensit
 | `TRAILER_LANGUAGE_STRICT` | `false` | When `true`, reject candidates that do not match `TRAILER_LANGUAGES` (including unknown-language videos) instead of falling back |
 | `SEASON_TRAILERS` | `false` | When `true`, also scan and download trailers per TV season (`Season XX/trailers/<Title> [<provider>-<id>].mp4` in `all` mode, or `TRAILER_FILENAME` in `best` mode); requires `TMDB_API_KEY` for automatic discovery |
 | `COOKIES_FILE` | `/config/cookies.txt` | Optional Netscape cookies file passed to `yt-dlp` when present |
+| `FILE_MODE` | `0644` | POSIX permission mode applied to downloaded trailers (octal `0001`–`0777`, e.g. `0644` or `0664`), or `none` to skip `chmod` (recommended for TrueNAS NFSv4 ACLs and non-POSIX shares) |
 | `YTDLP_JS_RUNTIMES` | `auto` *(Docker: `quickjs`)* | JavaScript runtime(s) for `yt-dlp` YouTube EJS challenges: `auto` (detect `quickjs`, `deno`, `node`), `none`, or comma-separated `quickjs\|deno\|node\|bun[:/path]` |
 | `COMMAND_TIMEOUT` | `15m` | Timeout per `yt-dlp` download invocation |
 | `PROBE_TIMEOUT` | `45s` | Timeout per `ffprobe` validation invocation |
@@ -378,5 +379,6 @@ Trailers saved inside your media library folders remain untouched.
 - **`/readyz` reports `jellyfin: error: ...`, `emby: error: ...`, `plex: error: ...`, or `silo: error: ...`**: Check `JELLYFIN_URL`/`JELLYFIN_API_KEY`, `EMBY_URL`/`EMBY_API_KEY`, `PLEX_URL`/`PLEX_TOKEN`, or `SILO_URL`/`SILO_API_KEY`, and attach `DOCKER_NETWORK` if using a Compose service hostname. For Silo, use an unscoped admin API key—`admin:catalog:paths` alone does not grant access to item files, metadata refresh, or viewer enrichment endpoints.
 - **Plex finds items but skips automatic downloads**: Plex does not expose remote trailer URLs; set `TMDB_API_KEY` and enable **Use local assets** in each Plex library's **Advanced** settings. On Linux, keep `TRAILER_DIR_NAME=Trailers` (the Plex default) and rename any existing lowercase `trailers/` folders from a prior Jellyfin/Emby setup to `Trailers/`.
 - **`destination media directory is read-only`**: Confirm your media mount uses `:rw` and is writable by UID/GID `1000:1000` (or your configured `PUID`/`PGID`).
+- **`chmod staged trailer (set FILE_MODE=none to skip): operation not permitted`**: On TrueNAS datasets with NFSv4 ACLs (`aclmode=restricted`) or non-POSIX shares, set `FILE_MODE=none` to skip `chmod` and let filesystem ACLs/umask control permissions.
 - **YouTube bot check / HTTP 429**: Check `GET /api/v1/status` (`youtube` and `dependencies.js_runtime`). Reeleel pauses YouTube jobs globally without marking them permanently failed, continues non-YouTube downloads, and recovers automatically on cooldown expiry, image JS runtime upgrades, `/config/cookies.txt` updates, or `POST /api/v1/youtube/resume`. Use `"limit": 5` on `POST /api/v1/scan` for gradual backfills.
 - **View logs**: `docker compose -f ~/docker/reeleel/docker-compose.yml logs -f`

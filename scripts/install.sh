@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Reeleel idempotent installer & upgrader
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.0/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh | bash
 #   NONINTERACTIVE=1 JELLYFIN_URL=http://jellyfin:8096 JELLYFIN_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 EMBY_URL=http://emby:8096 EMBY_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 PLEX_URL=http://plex:32400 PLEX_TOKEN=... TMDB_API_KEY=... bash install.sh
 #   NONINTERACTIVE=1 SILO_URL=http://silo:8080 SILO_API_KEY=... bash install.sh
 
 DEFAULT_IMAGE_REPO="ghcr.io/sajadabedi/reeleel"
-DEFAULT_IMAGE_TAG="v0.9.0"
+DEFAULT_IMAGE_TAG="v0.9.1"
 DEFAULT_INSTALL_DIR="${HOME}/docker/reeleel"
 
 log_info() { printf '[info] %s\n' "$*"; }
@@ -146,6 +146,7 @@ main() {
   local env_trailer_filename="${TRAILER_FILENAME:-}"
   local env_command_timeout="${COMMAND_TIMEOUT:-}"
   local env_probe_timeout="${PROBE_TIMEOUT:-}"
+  local env_file_mode="${FILE_MODE:-}"
   local env_service_token="${SERVICE_API_TOKEN:-}"
   local env_image_repo="${IMAGE_REPO:-$DEFAULT_IMAGE_REPO}"
   local env_image_tag="${IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
@@ -208,7 +209,7 @@ main() {
 
   local old_host_media="" old_media_path="" old_mappings=""
   local old_auto_mode="" old_auto_dl="" old_max_height="" old_trailer_mode="" old_trailer_langs="" old_trailer_strict="" old_season_trailers="" old_tmdb="" old_net="" old_port="" old_tz="" old_token=""
-  local old_puid="" old_pgid="" old_scan_interval="" old_startup_delay="" old_concurrency="" old_download_delay="" old_trailer_dir="" old_log_level="" old_webhook_secret="" old_trailer_filename="" old_command_timeout="" old_probe_timeout=""
+  local old_puid="" old_pgid="" old_scan_interval="" old_startup_delay="" old_concurrency="" old_download_delay="" old_trailer_dir="" old_log_level="" old_webhook_secret="" old_trailer_filename="" old_command_timeout="" old_probe_timeout="" old_file_mode=""
   if [[ -f "$existing_env" ]]; then
     log_info "Found existing configuration in ${existing_env}; preserving defaults for upgrade."
     old_host_media="$(read_existing_env_var "$existing_env" "HOST_MEDIA_PATH" || true)"
@@ -238,6 +239,7 @@ main() {
     old_trailer_filename="$(read_existing_env_var "$existing_env" "TRAILER_FILENAME" || true)"
     old_command_timeout="$(read_existing_env_var "$existing_env" "COMMAND_TIMEOUT" || true)"
     old_probe_timeout="$(read_existing_env_var "$existing_env" "PROBE_TIMEOUT" || true)"
+    old_file_mode="$(read_existing_env_var "$existing_env" "FILE_MODE" || true)"
   fi
 
   local server_url="${env_server_url:-$(read_existing_env_var "$existing_env" "$url_var" || true)}"
@@ -296,6 +298,7 @@ main() {
   local trailer_filename="${env_trailer_filename:-${old_trailer_filename:-}}"
   local command_timeout="${env_command_timeout:-${old_command_timeout:-}}"
   local probe_timeout="${env_probe_timeout:-${old_probe_timeout:-}}"
+  local file_mode="${env_file_mode:-${old_file_mode:-}}"
   local service_token="${env_service_token:-${old_token:-}}"
 
   if has_tty; then
@@ -403,6 +406,9 @@ EOF
     fi
     if [[ -n "$probe_timeout" ]]; then
       printf 'PROBE_TIMEOUT=%s\n' "$probe_timeout" >>"$env_tmp"
+    fi
+    if [[ -n "$file_mode" ]]; then
+      printf 'FILE_MODE=%s\n' "$file_mode" >>"$env_tmp"
     fi
   )
   chmod 600 "$env_tmp"

@@ -20,6 +20,8 @@ const (
 	TrailerDownloadModeAll = "all"
 	// TrailerDownloadModeBest downloads only the single highest-scoring trailer per item.
 	TrailerDownloadModeBest = "best"
+	// DefaultFileMode is the default POSIX file mode applied to committed trailer files.
+	DefaultFileMode os.FileMode = 0o644
 )
 
 // Config holds validated runtime configuration for Reeleel.
@@ -56,6 +58,8 @@ type Config struct {
 	TrailerLanguageStrict bool
 	SeasonTrailers        bool
 	CookiesFile           string
+	FileMode              os.FileMode
+	FileModeDisabled      bool
 	CommandTimeout        time.Duration
 	ProbeTimeout          time.Duration
 	LogLevel              slog.Level
@@ -99,6 +103,7 @@ type RedactedSummary struct {
 	SeasonTrailers        bool     `json:"season_trailers"`
 	CookiesFile           string   `json:"cookies_file"`
 	CookiesPresent        bool     `json:"cookies_present"`
+	FileMode              string   `json:"file_mode"`
 	CommandTimeout        string   `json:"command_timeout"`
 	ProbeTimeout          string   `json:"probe_timeout"`
 	YTDLPJSRuntimes       string   `json:"ytdlp_js_runtimes,omitempty"`
@@ -121,6 +126,14 @@ func (c Config) Summary() RedactedSummary {
 	jsRuntimes := c.YTDLPJSRuntimes
 	if strings.TrimSpace(jsRuntimes) == "" {
 		jsRuntimes = "auto"
+	}
+	fileMode := "none"
+	if !c.FileModeDisabled {
+		mode := c.FileMode
+		if mode == 0 {
+			mode = DefaultFileMode
+		}
+		fileMode = fmt.Sprintf("%04o", mode)
 	}
 	return RedactedSummary{
 		JellyfinURL:           c.JellyfinURL,
@@ -152,6 +165,7 @@ func (c Config) Summary() RedactedSummary {
 		SeasonTrailers:        c.SeasonTrailers,
 		CookiesFile:           c.CookiesFile,
 		CookiesPresent:        cookiesPresent,
+		FileMode:              fileMode,
 		CommandTimeout:        c.CommandTimeout.String(),
 		ProbeTimeout:          c.ProbeTimeout.String(),
 		YTDLPJSRuntimes:       jsRuntimes,
@@ -318,6 +332,12 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		}
 		cfg.SeasonTrailers = seasonTrailers
 	}
+	if mode, disabled, modeErr := parseFileMode(getenv("FILE_MODE")); modeErr != nil {
+		return Config{}, modeErr
+	} else {
+		cfg.FileMode = mode
+		cfg.FileModeDisabled = disabled
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -434,6 +454,13 @@ func (c *Config) Validate() error {
 	if c.CookiesFile != "" {
 		c.CookiesFile = filepath.Clean(c.CookiesFile)
 	}
+	if c.FileModeDisabled {
+		c.FileMode = 0
+	} else if c.FileMode == 0 {
+		c.FileMode = DefaultFileMode
+	} else if c.FileMode > 0o777 {
+		return fmt.Errorf("FILE_MODE must be an octal permission mode between 0001 and 0777 (e.g. 0644, 0664) or \"none\", got %04o", c.FileMode)
+	}
 	jsMode, jsSpecs, err := ParseJSRuntimes(c.YTDLPJSRuntimes)
 	if err != nil {
 		return err
@@ -476,6 +503,25 @@ func (s JSRuntimeSpec) DefaultBinary() string {
 		return "qjs"
 	}
 	return s.Name
+}
+
+func parseFileMode(raw string) (mode os.FileMode, disabled bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultFileMode, false, nil
+	}
+	if strings.EqualFold(trimmed, "none") {
+		return 0, true, nil
+	}
+	octal := trimmed
+	if strings.HasPrefix(octal, "0o") || strings.HasPrefix(octal, "0O") {
+		octal = octal[2:]
+	}
+	parsed, parseErr := strconv.ParseUint(octal, 8, 32)
+	if parseErr != nil || parsed == 0 || parsed > 0o777 {
+		return 0, false, fmt.Errorf("FILE_MODE must be an octal permission mode between 0001 and 0777 (e.g. 0644, 0664) or \"none\", got %q", raw)
+	}
+	return os.FileMode(parsed), false, nil
 }
 
 // ParseJSRuntimes validates and normalizes YTDLP_JS_RUNTIMES into mode ("auto", "none", or "explicit") and specs.

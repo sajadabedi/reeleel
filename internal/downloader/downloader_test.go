@@ -363,3 +363,59 @@ func TestDownloadReadOnlyDirectory(t *testing.T) {
 		t.Fatalf("expected ErrReadOnlyDestination, got %v", err)
 	}
 }
+
+func TestValidateAndCommitFileMode(t *testing.T) {
+	probeRunner := fakeRunner{
+		fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+			return []byte(`{"format":{"duration":"120.5","size":"2048"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+		},
+	}
+
+	cases := []struct {
+		name      string
+		fileMode  os.FileMode
+		skipChmod bool
+		wantMode  os.FileMode
+	}{
+		{name: "default applies 0644", fileMode: 0, skipChmod: false, wantMode: 0o644},
+		{name: "custom mode 0664", fileMode: 0o664, skipChmod: false, wantMode: 0o664},
+		{name: "skip chmod preserves staged mode", fileMode: 0, skipChmod: true, wantMode: 0o600},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			mediaRoot := filepath.Join(tmp, "data")
+			movieDir := filepath.Join(mediaRoot, "Movies", "Dune (2021)")
+			trailerDir := filepath.Join(movieDir, "trailers")
+			if err := os.MkdirAll(trailerDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stagedPath := filepath.Join(trailerDir, tempPrefix("job-mode")+".mp4")
+			if err := os.WriteFile(stagedPath, []byte("fake-mp4-bytes"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			dl := NewDownloader(probeRunner, "yt-dlp", "ffprobe", config.NewRedactor())
+			res, err := dl.ValidateAndCommit(context.Background(), DownloadRequest{
+				JobID:           "job-mode",
+				MediaRoot:       mediaRoot,
+				MediaDir:        movieDir,
+				TrailerDirName:  "trailers",
+				TrailerFilename: "Official Trailer.mp4",
+				FileMode:        tc.fileMode,
+				SkipChmod:       tc.skipChmod,
+			}, &StagedDownload{TrailerDir: trailerDir, FilePath: stagedPath})
+			if err != nil {
+				t.Fatalf("ValidateAndCommit failed: %v", err)
+			}
+			info, err := os.Stat(res.FinalPath)
+			if err != nil {
+				t.Fatalf("stat final trailer: %v", err)
+			}
+			if got := info.Mode().Perm(); got != tc.wantMode {
+				t.Fatalf("final file mode = %04o, want %04o", got, tc.wantMode)
+			}
+		})
+	}
+}

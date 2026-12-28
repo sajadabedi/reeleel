@@ -383,6 +383,10 @@ func TestLoadFromEnvValidationErrors(t *testing.T) {
 		{"empty js runtime segment", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs,,node"}},
 		{"empty js runtime path", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs:"}},
 		{"js runtime path starts with dash", map[string]string{"YTDLP_JS_RUNTIMES": "quickjs:-bad"}},
+		{"file mode zero", map[string]string{"FILE_MODE": "0"}},
+		{"file mode non-octal digit", map[string]string{"FILE_MODE": "0688"}},
+		{"file mode special bits", map[string]string{"FILE_MODE": "4755"}},
+		{"file mode prefix only", map[string]string{"FILE_MODE": "0o"}},
 	}
 
 	for _, tc := range cases {
@@ -457,6 +461,37 @@ func TestYTDLPJSRuntimesConfig(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
 				t.Fatalf("args = %v, want %v", gotArgs, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestFileModeConfig(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		wantMode     os.FileMode
+		wantDisabled bool
+		wantSummary  string
+	}{
+		{name: "default empty", raw: "", wantMode: 0o644, wantDisabled: false, wantSummary: "0644"},
+		{name: "explicit 0644", raw: "0644", wantMode: 0o644, wantDisabled: false, wantSummary: "0644"},
+		{name: "3-digit octal 664", raw: "664", wantMode: 0o664, wantDisabled: false, wantSummary: "0664"},
+		{name: "0o prefix", raw: "0o660", wantMode: 0o660, wantDisabled: false, wantSummary: "0660"},
+		{name: "NONE uppercase with spaces", raw: "  NONE  ", wantMode: 0, wantDisabled: true, wantSummary: "none"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFromEnv(baseEnv(map[string]string{"FILE_MODE": tc.raw}), "test")
+			if err != nil {
+				t.Fatalf("LoadFromEnv failed: %v", err)
+			}
+			if cfg.FileMode != tc.wantMode || cfg.FileModeDisabled != tc.wantDisabled {
+				t.Fatalf("got (mode=%04o, disabled=%v), want (mode=%04o, disabled=%v)", cfg.FileMode, cfg.FileModeDisabled, tc.wantMode, tc.wantDisabled)
+			}
+			if cfg.Summary().FileMode != tc.wantSummary {
+				t.Fatalf("Summary().FileMode = %q, want %q", cfg.Summary().FileMode, tc.wantSummary)
 			}
 		})
 	}

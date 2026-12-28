@@ -1,6 +1,6 @@
 services:
   reeleel:
-    image: ${REELEEL_IMAGE:-ghcr.io/sajadabedi/reeleel:v0.9.0}
+    image: ${REELEEL_IMAGE:-ghcr.io/sajadabedi/reeleel:v0.9.1}
     container_name: reeleel
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
@@ -32,6 +32,7 @@ services:
       TRAILER_LANGUAGE_STRICT: ${TRAILER_LANGUAGE_STRICT:-false}
       SEASON_TRAILERS: ${SEASON_TRAILERS:-false}
       COOKIES_FILE: /config/cookies.txt
+      FILE_MODE: ${FILE_MODE:-0644}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       TZ: ${TZ:-UTC}
     volumes:
