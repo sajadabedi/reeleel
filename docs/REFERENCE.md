@@ -319,7 +319,7 @@ Use Homepage's built-in `customapi` widget against `GET /api/v1/status`:
 
 ```yaml
 - Reeleel:
-    icon: mdi-movie-play-outline
+    icon: https://raw.githubusercontent.com/sajadabedi/reeleel/main/docs/assets/reeleel-icon.svg
     description: Automatic local trailers
     widget:
       type: customapi
@@ -339,6 +339,8 @@ Use Homepage's built-in `customapi` widget against `GET /api/v1/status`:
         - field: config.auto_download_mode
           label: Mode
 ```
+
+Bundled icon assets are available in [docs/assets/](assets/) (`reeleel-icon.svg`, `reeleel-icon.png`, `reeleel-icon-black.svg`, and `reeleel-icon-white.svg`), and the running HTTP server also serves unauthenticated `/favicon.svg` and `/favicon.ico` for dashboards that auto-fetch favicons.
 
 Other useful `GET /api/v1/status` fields for **Homepage**, **Glance**, **Dashy**, or **Homarr**:
 - `inventory.with_trailer` / `inventory.total` / `inventory.downloaded_bytes`

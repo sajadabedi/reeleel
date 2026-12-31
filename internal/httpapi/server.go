@@ -116,9 +116,11 @@ func NewServer(opts ServerOptions) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Unauthenticated health endpoints.
+	// Unauthenticated health and favicon endpoints.
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.HandleFunc("GET /favicon.svg", s.handleFaviconSVG)
+	mux.HandleFunc("GET /favicon.ico", s.handleFaviconICO)
 
 	// Read-only status & Prometheus metrics endpoints (accept SERVICE_API_TOKEN or STATUS_API_TOKEN).
 	mux.Handle("GET /metrics", s.requireReadAuth(http.HandlerFunc(s.handleMetrics)))

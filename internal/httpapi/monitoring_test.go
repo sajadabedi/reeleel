@@ -326,3 +326,43 @@ func TestEscapePromLabel(t *testing.T) {
 		t.Fatalf("escapePromLabel = %q, want %q", got, want)
 	}
 }
+
+func TestFaviconEndpoints(t *testing.T) {
+	srv := NewServer(ServerOptions{
+		Config: config.Config{
+			ServiceAPIToken: "admin-secret",
+		},
+	})
+	h := srv.Handler()
+
+	t.Run("favicon.svg", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /favicon.svg expected 200, got %d", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "image/svg+xml" {
+			t.Fatalf("GET /favicon.svg Content-Type = %q, want image/svg+xml", ct)
+		}
+		if !strings.Contains(rec.Body.String(), "<svg") {
+			t.Fatalf("GET /favicon.svg did not return SVG content")
+		}
+	})
+
+	t.Run("favicon.ico", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /favicon.ico expected 200, got %d", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+			t.Fatalf("GET /favicon.ico Content-Type = %q, want image/png", ct)
+		}
+		body := rec.Body.Bytes()
+		if len(body) < 8 || string(body[:8]) != "\x89PNG\r\n\x1a\n" {
+			t.Fatalf("GET /favicon.ico did not return PNG content")
+		}
+	})
+}

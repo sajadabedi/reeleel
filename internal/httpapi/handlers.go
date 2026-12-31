@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sajadabedi/reeleel/api"
+	"github.com/sajadabedi/reeleel/docs"
 	"github.com/sajadabedi/reeleel/internal/candidates"
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
@@ -1045,6 +1046,20 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(api.OpenAPISpec)
+}
+
+func (s *Server) handleFaviconSVG(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(docs.IconSVG)
+}
+
+func (s *Server) handleFaviconICO(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(docs.IconPNG)
 }
 
 func (s *Server) loadJellyfinItem(ctx context.Context, itemID string) (*jellyfin.MediaItem, error) {

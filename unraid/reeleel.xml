@@ -13,7 +13,7 @@
   <Category>MediaApp:Video Tools:</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/sajadabedi/reeleel/main/unraid/reeleel.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/sajadabedi/reeleel/main/docs/assets/cover.jpeg</Icon>
+  <Icon>https://raw.githubusercontent.com/sajadabedi/reeleel/main/docs/assets/reeleel-icon.png</Icon>
   <ExtraParams>--user 99:100 --memory=384m</ExtraParams>
   <PostArgs/>
   <CPUset/>
