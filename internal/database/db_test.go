@@ -649,3 +649,78 @@ func TestClaimNextReadyNonYouTubeJobAndDeferredRequeue(t *testing.T) {
 		t.Fatalf("expected cancelled job to remain cancelled, got %s", cancelled.State)
 	}
 }
+
+func TestListActivePermanentFailures(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "perm-failures.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	insertJob := func(id, itemID, trailerKey, state, errMsg, errClass, completedAt string) {
+		t.Helper()
+		const q = `
+INSERT INTO jobs (
+	id, jellyfin_item_id, item_name, item_type, trailer_key, download_mode,
+	state, next_attempt_at, last_error, last_error_class, source,
+	created_at, completed_at, updated_at
+) VALUES (?, ?, 'Movie', 'Movie', ?, 'all', ?, ?, ?, ?, 'test', ?, ?, ?);`
+		if _, err := db.sql.ExecContext(ctx, q,
+			id, itemID, trailerKey, state, completedAt, errMsg, errClass, completedAt, completedAt, completedAt,
+		); err != nil {
+			t.Fatalf("insertJob(%s) failed: %v", id, err)
+		}
+	}
+
+	// 1. Active permanent failure (with a later cancelled job that must NOT clear it).
+	insertJob("j-active-perm", "item-1", "youtube:AAA", "failed", "Private video", "permanent", "2026-12-31T10:00:00Z")
+	insertJob("j-active-cancel", "item-1", "youtube:AAA", "cancelled", "", "", "2026-12-31T11:00:00Z")
+
+	// 2. Sibling trailer key on the same item cleared by a newer completed job.
+	insertJob("j-cleared-old", "item-1", "youtube:BBB", "failed", "Video unavailable", "permanent", "2026-12-31T10:00:00Z")
+	insertJob("j-cleared-done", "item-1", "youtube:BBB", "completed", "", "", "2026-12-31T10:05:00Z")
+
+	// 3. Discovery trailer key ("") on the same item cleared by a newer transient failure
+	//    using a fractional-second timestamp after a whole-second RFC3339 timestamp.
+	insertJob("j-ts-perm", "item-1", "", "failed", "no suitable trailer candidate found", "permanent", "2026-12-31T12:00:00Z")
+	insertJob("j-ts-trans", "item-1", "", "failed", "timeout", "transient", "2026-12-31T12:00:00.5Z")
+
+	// 4. Separate item where fractional-second permanent failure is newer than whole-second completed job.
+	insertJob("j-ts-done-3", "item-3", "youtube:DDD", "completed", "", "", "2026-12-31T12:00:00Z")
+	insertJob("j-ts-perm-3", "item-3", "youtube:DDD", "failed", "Sign in to confirm your age", "permanent", "2026-12-31T12:00:00.5Z")
+
+	// 5. Independent discovery permanent failure.
+	insertJob("j-disc-perm", "item-4", "", "failed", "no suitable trailer candidate found", "permanent", "2026-12-31T09:00:00Z")
+
+	rows, err := db.ListActivePermanentFailures(ctx)
+	if err != nil {
+		t.Fatalf("ListActivePermanentFailures failed: %v", err)
+	}
+	type key struct{ itemID, trailerKey string }
+	got := make(map[key]PermanentFailureRecord, len(rows))
+	for _, r := range rows {
+		got[key{itemID: r.JellyfinItemID, trailerKey: r.TrailerKey}] = r
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 active permanent failures, got %+v", rows)
+	}
+
+	want1 := got[key{"item-1", "youtube:AAA"}]
+	wantTS1, _ := parseTime("2026-12-31T10:00:00Z")
+	if want1.LastError != "Private video" || !want1.FailedAt.Equal(wantTS1) {
+		t.Fatalf("unexpected item-1 youtube:AAA record: %+v", want1)
+	}
+
+	want3 := got[key{"item-3", "youtube:DDD"}]
+	wantTS3, _ := parseTime("2026-12-31T12:00:00.5Z")
+	if want3.LastError != "Sign in to confirm your age" || !want3.FailedAt.Equal(wantTS3) {
+		t.Fatalf("unexpected item-3 youtube:DDD record: %+v", want3)
+	}
+
+	want4 := got[key{"item-4", ""}]
+	wantTS4, _ := parseTime("2026-12-31T09:00:00Z")
+	if want4.LastError != "no suitable trailer candidate found" || !want4.FailedAt.Equal(wantTS4) {
+		t.Fatalf("unexpected item-4 discovery record: %+v", want4)
+	}
+}

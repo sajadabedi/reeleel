@@ -180,6 +180,18 @@ ALTER TABLE downloaded_trailers_v5 RENAME TO downloaded_trailers;
 CREATE INDEX IF NOT EXISTS idx_downloaded_trailers_item ON downloaded_trailers(jellyfin_item_id, downloaded_at DESC);
 `,
 	},
+	{
+		version: 6,
+		name:    "permanent_failure_indexes",
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_jobs_permanent_failures
+	ON jobs(jellyfin_item_id, trailer_key)
+	WHERE state = 'failed' AND last_error_class = 'permanent';
+CREATE INDEX IF NOT EXISTS idx_jobs_item_trailer_terminal
+	ON jobs(jellyfin_item_id, trailer_key)
+	WHERE state IN ('completed', 'failed');
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

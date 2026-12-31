@@ -13,10 +13,18 @@ import (
 	"github.com/sajadabedi/reeleel/internal/candidates"
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
 	"github.com/sajadabedi/reeleel/internal/library"
 )
+
+const discoveryPermanentFailureCooldown = 7 * 24 * time.Hour
+
+type permanentFailureKey struct {
+	itemID     string
+	trailerKey string
+}
 
 // JellyfinInventory defines the Jellyfin endpoints needed by the scanner.
 type JellyfinInventory interface {
@@ -42,26 +50,27 @@ type ScanOptions struct {
 
 // ScanSummary describes the outcome of a completed scan.
 type ScanSummary struct {
-	Source               string    `json:"source"`
-	DryRun               bool      `json:"dry_run"`
-	QueueMissing         bool      `json:"queue_missing"`
-	OnlyNew              bool      `json:"only_new"`
-	TrailerDownloadMode  string    `json:"trailer_download_mode"`
-	StartedAt            time.Time `json:"started_at"`
-	CompletedAt          time.Time `json:"completed_at"`
-	DurationMS           int64     `json:"duration_ms"`
-	TotalItems           int       `json:"total_items"`
-	AlreadyPresentCount  int       `json:"already_present_count"`
-	MissingCount         int       `json:"missing_count"`
-	MissingTrailersCount int       `json:"missing_trailers_count"`
-	QueuedCount          int       `json:"queued_count"`
-	SkippedExistingJob   int       `json:"skipped_existing_job"`
-	SkippedDuplicateDir  int       `json:"skipped_duplicate_dir"`
-	SkippedInvalidPath   int       `json:"skipped_invalid_path"`
-	SkippedNoCandidates  int       `json:"skipped_no_candidates"`
-	SkippedNotNew        int       `json:"skipped_not_new"`
-	EstablishedBaseline  bool      `json:"established_baseline"`
-	PrunedRemovedItems   int64     `json:"pruned_removed_items"`
+	Source                  string    `json:"source"`
+	DryRun                  bool      `json:"dry_run"`
+	QueueMissing            bool      `json:"queue_missing"`
+	OnlyNew                 bool      `json:"only_new"`
+	TrailerDownloadMode     string    `json:"trailer_download_mode"`
+	StartedAt               time.Time `json:"started_at"`
+	CompletedAt             time.Time `json:"completed_at"`
+	DurationMS              int64     `json:"duration_ms"`
+	TotalItems              int       `json:"total_items"`
+	AlreadyPresentCount     int       `json:"already_present_count"`
+	MissingCount            int       `json:"missing_count"`
+	MissingTrailersCount    int       `json:"missing_trailers_count"`
+	QueuedCount             int       `json:"queued_count"`
+	SkippedExistingJob      int       `json:"skipped_existing_job"`
+	SkippedDuplicateDir     int       `json:"skipped_duplicate_dir"`
+	SkippedInvalidPath      int       `json:"skipped_invalid_path"`
+	SkippedNoCandidates     int       `json:"skipped_no_candidates"`
+	SkippedPermanentFailure int       `json:"skipped_permanent_failure"`
+	SkippedNotNew           int       `json:"skipped_not_new"`
+	EstablishedBaseline     bool      `json:"established_baseline"`
+	PrunedRemovedItems      int64     `json:"pruned_removed_items"`
 }
 
 // StatusSnapshot reports the scanner's latest state for /api/v1/status.
@@ -80,6 +89,7 @@ type Scanner struct {
 	queuer   JobQueuer
 	redactor *config.Redactor
 	logger   *slog.Logger
+	nowFn    func() time.Time
 
 	scanMu    sync.Mutex
 	stateMu   sync.Mutex
@@ -106,6 +116,7 @@ func New(cfg config.Config, db *database.DB, jf JellyfinInventory, queuer JobQue
 		queuer:   queuer,
 		redactor: redactor,
 		logger:   logger,
+		nowFn:    func() time.Time { return time.Now().UTC() },
 	}
 	s.loadPersistedStatus(context.Background())
 	return s
@@ -201,7 +212,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
 
-	started := time.Now().UTC()
+	started := s.nowFn().UTC()
 	source := opts.Source
 	if source == "" {
 		source = "manual"
@@ -287,6 +298,21 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 
 	presentIDs := make(map[string]struct{}, len(jfItems))
 	queuedDirs := make(map[string]struct{})
+
+	var permFailures map[permanentFailureKey]database.PermanentFailureRecord
+	if summary.QueueMissing && s.queuer != nil {
+		if rows, pfErr := s.db.ListActivePermanentFailures(ctx); pfErr != nil {
+			s.logger.Warn("failed loading permanent failure history", "err", s.redactor.Error(pfErr))
+		} else if len(rows) > 0 {
+			permFailures = make(map[permanentFailureKey]database.PermanentFailureRecord, len(rows))
+			for _, r := range rows {
+				if downloader.IsLocalDestinationError(r.LastError) {
+					continue
+				}
+				permFailures[permanentFailureKey{itemID: r.JellyfinItemID, trailerKey: r.TrailerKey}] = r
+			}
+		}
+	}
 
 	for _, item := range jfItems {
 		if ctx.Err() != nil {
@@ -418,6 +444,18 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 				dirTouched := false
 				queuedForItem := 0
 				deferredKeys := make(map[string]struct{})
+				if len(permFailures) > 0 {
+					filtered := toQueue[:0]
+					for _, rc := range toQueue {
+						if pf, skip := permFailures[permanentFailureKey{itemID: item.Id, trailerKey: rc.Identity.CanonicalKey}]; skip {
+							summary.SkippedPermanentFailure++
+							s.logger.Debug("skipping permanently unavailable trailer", "item_id", item.Id, "trailer_key", rc.Identity.CanonicalKey, "last_error", pf.LastError)
+							continue
+						}
+						filtered = append(filtered, rc)
+					}
+					toQueue = filtered
+				}
 				for idx, rc := range toQueue {
 					if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
 						if opts.OnlyNew {
@@ -480,6 +518,20 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 			continue
 		}
 
+		var discoveryPermFail *database.PermanentFailureRecord
+		if !hasLocal {
+			if pf, ok := permFailures[permanentFailureKey{itemID: item.Id, trailerKey: ""}]; ok && started.Sub(pf.FailedAt) < discoveryPermanentFailureCooldown {
+				if len(item.RemoteTrailers) > 0 && prevItem == nil {
+					if loaded, loadErr := s.db.GetItem(ctx, item.Id); loadErr == nil {
+						prevItem = loaded
+					}
+				}
+				if !hasNewRemoteTrailer(prevItem, item) {
+					discoveryPermFail = &pf
+				}
+			}
+		}
+
 		if upsertErr := s.db.UpsertItem(ctx, rec); upsertErr != nil {
 			s.logger.Warn("failed upserting item", "item_id", item.Id, "err", s.redactor.Error(upsertErr))
 			continue
@@ -497,6 +549,11 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 		if opts.OnlyNew && (itemBaselineOnly || wasKnown) {
 			summary.SkippedNotNew++
+			continue
+		}
+		if discoveryPermFail != nil {
+			summary.SkippedPermanentFailure++
+			s.logger.Debug("skipping item with recent permanent discovery failure", "item_id", item.Id, "last_error", discoveryPermFail.LastError)
 			continue
 		}
 		if opts.Limit > 0 && summary.QueuedCount >= opts.Limit {
@@ -546,7 +603,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		} else {
 			summary.PrunedRemovedItems = pruned
 		}
-		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		nowStr := s.nowFn().UTC().Format(time.RFC3339Nano)
 		if metaErr := s.db.SetScanMetadata(ctx, "baseline_completed", nowStr); metaErr != nil {
 			s.logger.Warn("failed recording scan baseline", "err", s.redactor.Error(metaErr))
 		}
@@ -557,7 +614,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		}
 	}
 
-	completed := time.Now().UTC()
+	completed := s.nowFn().UTC()
 	summary.CompletedAt = completed
 	summary.DurationMS = completed.Sub(started).Milliseconds()
 	s.recordSuccess(ctx, summary)
@@ -569,6 +626,7 @@ func (s *Scanner) RunScan(ctx context.Context, opts ScanOptions) (*ScanSummary, 
 		"present", summary.AlreadyPresentCount,
 		"missing", summary.MissingCount,
 		"queued", summary.QueuedCount,
+		"skipped_permanent_failure", summary.SkippedPermanentFailure,
 		"dry_run", summary.DryRun,
 	)
 	return summary, nil
@@ -721,4 +779,24 @@ func filterOutRemoteKeys(trailers []database.RemoteTrailerRecord, skipKeys map[s
 		kept = append(kept, rt)
 	}
 	return kept
+}
+
+func hasNewRemoteTrailer(prev *database.ItemRecord, cur jellyfin.MediaItem) bool {
+	if prev == nil {
+		return false
+	}
+	prevKeys := make(map[string]struct{}, len(prev.RemoteTrailers))
+	for _, rt := range prev.RemoteTrailers {
+		if id, err := candidates.IdentifyTrailer(rt.Url); err == nil {
+			prevKeys[id.CanonicalKey] = struct{}{}
+		}
+	}
+	for _, rt := range cur.RemoteTrailers {
+		if id, err := candidates.IdentifyTrailer(rt.Url); err == nil {
+			if _, seen := prevKeys[id.CanonicalKey]; !seen {
+				return true
+			}
+		}
+	}
+	return false
 }

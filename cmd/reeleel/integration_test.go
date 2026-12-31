@@ -718,7 +718,7 @@ func TestMultiTrailerAllModeIntegration(t *testing.T) {
 		t.Fatalf("expected 4 Jellyfin refresh calls (one per placed trailer), got %v", refreshed)
 	}
 
-	// 3. Delete one downloaded trailer from disk, rescan: only the deleted trailer (plus the still-missing broken one) queues.
+	// 3. Delete one downloaded trailer from disk, rescan: only the deleted trailer re-queues; the permanently unavailable movie trailer is skipped.
 	deletedPath := filepath.Join(resolvedSeriesDir, "trailers", "Featurette Clip [youtube-SECOND00002].mp4")
 	if err := os.Remove(deletedPath); err != nil {
 		t.Fatal(err)
@@ -727,20 +727,20 @@ func TestMultiTrailerAllModeIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rescanSum.MissingCount != 2 || rescanSum.QueuedCount != 2 {
-		t.Fatalf("expected deleted series trailer + broken movie trailer queued on rescan, got %+v", rescanSum)
+	if rescanSum.MissingCount != 2 || rescanSum.QueuedCount != 1 || rescanSum.SkippedPermanentFailure != 1 {
+		t.Fatalf("expected deleted series trailer queued and broken movie trailer skipped on rescan, got %+v", rescanSum)
 	}
 
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		counts, _ = db.GetJobCounts(ctx)
-		if counts[database.JobStateCompleted] == 5 && counts[database.JobStateFailed] == 2 {
+		if counts[database.JobStateCompleted] == 5 && counts[database.JobStateFailed] == 1 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if counts[database.JobStateCompleted] != 5 || counts[database.JobStateFailed] != 2 {
-		t.Fatalf("expected 5 completed and 2 failed jobs after rescan, got %+v", counts)
+	if counts[database.JobStateCompleted] != 5 || counts[database.JobStateFailed] != 1 {
+		t.Fatalf("expected 5 completed and 1 failed job after rescan, got %+v", counts)
 	}
 	if _, statErr := os.Stat(deletedPath); statErr != nil {
 		t.Fatalf("expected deleted trailer %q restored after rescan: %v", deletedPath, statErr)

@@ -625,6 +625,9 @@ func (m *Manager) executeJob(parentCtx context.Context, workerID int, job databa
 	if videoID == "" {
 		videoID = trailerID.YouTubeID
 	}
+	job.CandidateURL = candidateURL
+	job.YouTubeVideoID = videoID
+	job.TrailerKey = trailerID.CanonicalKey
 	targetFilename := library.BuildTrailerFilename(m.cfg.TrailerFilename, selectedTitle, trailerID.FileToken, allowMultiple)
 
 	isYT := candidates.IsYouTubeURL(candidateURL)
@@ -920,7 +923,7 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 		class = downloader.ErrorClassPermanent
 	}
 
-	if class == downloader.ErrorClassBotBlocked {
+	if class == downloader.ErrorClassBotBlocked && isJobYouTubeCandidate(job) {
 		m.persistMu.Lock()
 		m.mu.Lock()
 		m.rateLimitStreak++
@@ -957,7 +960,7 @@ func (m *Manager) handleJobFailure(parentCtx context.Context, job database.JobRe
 	}
 
 	var minNextAt time.Time
-	if class == downloader.ErrorClassRateLimited {
+	if class == downloader.ErrorClassRateLimited && isJobYouTubeCandidate(job) {
 		m.persistMu.Lock()
 		m.mu.Lock()
 		m.rateLimitStreak++
@@ -1037,6 +1040,14 @@ func (m *Manager) loadPersistedBackoff(ctx context.Context) {
 		m.logger.Info("cleared persisted youtube backoff after runtime or cookies change",
 			"prev_runtime", st.JSRuntimeFingerprint,
 			"cur_runtime", m.jsRuntimeFingerprint,
+		)
+		return
+	}
+	if st.Blocked && st.Reason == string(downloader.ErrorClassBotBlocked) && strings.TrimSpace(st.LastError) != "" &&
+		downloader.ClassifyError(errors.New(st.LastError), "") != downloader.ErrorClassBotBlocked {
+		m.clearBackoff(ctx, curCookiesFP)
+		m.logger.Info("cleared persisted youtube backoff because last error is no longer classified as a bot block",
+			"last_error", st.LastError,
 		)
 		return
 	}

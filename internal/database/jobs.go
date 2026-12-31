@@ -66,6 +66,14 @@ type JobFilter struct {
 	Offset int
 }
 
+// PermanentFailureRecord summarizes an active permanently failed (item, trailer_key) pair.
+type PermanentFailureRecord struct {
+	JellyfinItemID string
+	TrailerKey     string
+	LastError      string
+	FailedAt       time.Time
+}
+
 // IsTerminal reports whether s is a finished job state.
 func (s JobState) IsTerminal() bool {
 	return s == JobStateCompleted || s == JobStateFailed || s == JobStateCancelled
@@ -562,6 +570,77 @@ func (d *DB) GetJobCounts(ctx context.Context) (map[JobState]int, error) {
 		counts[JobState(state)] = cnt
 	}
 	return counts, rows.Err()
+}
+
+// ListActivePermanentFailures returns every (jellyfin_item_id, trailer_key) pair whose most
+// recent terminal non-cancelled job ended in state='failed' with last_error_class='permanent'.
+func (d *DB) ListActivePermanentFailures(ctx context.Context) ([]PermanentFailureRecord, error) {
+	const q = `
+WITH perm AS (
+	SELECT DISTINCT jellyfin_item_id, trailer_key
+	FROM jobs
+	WHERE state = 'failed' AND last_error_class = 'permanent'
+)
+SELECT j.jellyfin_item_id, j.trailer_key, j.state, j.last_error, j.last_error_class,
+       COALESCE(NULLIF(j.completed_at, ''), j.updated_at), j.rowid
+FROM perm
+JOIN jobs j
+  ON j.jellyfin_item_id = perm.jellyfin_item_id
+ AND j.trailer_key = perm.trailer_key
+WHERE j.state IN ('completed', 'failed');`
+
+	rows, err := d.sql.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type pairKey struct {
+		itemID     string
+		trailerKey string
+	}
+	type latestTerminal struct {
+		isPermanent bool
+		lastError   string
+		ts          time.Time
+		rowid       int64
+	}
+
+	latest := make(map[pairKey]latestTerminal)
+	for rows.Next() {
+		var itemID, trailerKey, state, lastError, lastErrorClass, tsRaw string
+		var rowid int64
+		if err := rows.Scan(&itemID, &trailerKey, &state, &lastError, &lastErrorClass, &tsRaw, &rowid); err != nil {
+			return nil, err
+		}
+		ts, _ := parseTime(tsRaw)
+		key := pairKey{itemID: itemID, trailerKey: trailerKey}
+		cur, exists := latest[key]
+		if !exists || ts.After(cur.ts) || (ts.Equal(cur.ts) && rowid > cur.rowid) {
+			latest[key] = latestTerminal{
+				isPermanent: state == string(JobStateFailed) && lastErrorClass == "permanent",
+				lastError:   lastError,
+				ts:          ts,
+				rowid:       rowid,
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var out []PermanentFailureRecord
+	for key, cur := range latest {
+		if cur.isPermanent {
+			out = append(out, PermanentFailureRecord{
+				JellyfinItemID: key.itemID,
+				TrailerKey:     key.trailerKey,
+				LastError:      cur.lastError,
+				FailedAt:       cur.ts,
+			})
+		}
+	}
+	return out, nil
 }
 
 func scanJobRow(row scannable) (JobRecord, error) {

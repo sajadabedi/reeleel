@@ -641,6 +641,12 @@ func TestDiscoverShortCircuitsYouTubeBotBlockAndAllowsNonYouTube(t *testing.T) {
 	runner := funcRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 		target := args[len(args)-1]
 		probed = append(probed, target)
+		if strings.Contains(target, "PRIV0000001") {
+			return nil, []byte("ERROR: [youtube] PRIV0000001: Private video. If the owner of this video has granted you access, please sign in. Use --cookies-from-browser or --cookies for the authentication."), errors.New("exit status 1")
+		}
+		if strings.Contains(target, "PUBL0000002") {
+			return []byte(`{"id":"PUBL0000002","title":"Dune Official Trailer","channel":"Warner Bros. Pictures","duration":165,"language":"en","height":1080}`), nil, nil
+		}
 		if strings.Contains(target, "youtube.com") {
 			return nil, []byte("ERROR: [youtube] " + target + ": Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."), errors.New("exit status 1")
 		}
@@ -711,6 +717,33 @@ func TestDiscoverShortCircuitsYouTubeBotBlockAndAllowsNonYouTube(t *testing.T) {
 		}
 		if _, selErr := SelectBest(res.Candidates); !errors.Is(selErr, ErrNoSuitableCandidate) {
 			t.Fatalf("expected ErrNoSuitableCandidate, got %v", selErr)
+		}
+	})
+
+	t.Run("skips private YouTube video with cookies advice and selects public trailer", func(t *testing.T) {
+		probed = nil
+		item := jellyfin.MediaItem{
+			Id:   "mv-priv",
+			Name: "Dune",
+			Type: "Movie",
+			RemoteTrailers: []jellyfin.RemoteTrailer{
+				{Name: "Private Trailer", Url: "https://www.youtube.com/watch?v=PRIV0000001"},
+				{Name: "Public Trailer", Url: "https://www.youtube.com/watch?v=PUBL0000002"},
+			},
+		}
+		res, err := disc.DiscoverWithOptions(context.Background(), item, DiscoverOptions{})
+		if err != nil {
+			t.Fatalf("DiscoverWithOptions failed: %v", err)
+		}
+		if res.YouTubeError != nil || len(probed) != 2 {
+			t.Fatalf("expected nil YouTubeError and 2 probes, got err=%v probed=%v", res.YouTubeError, probed)
+		}
+		best, selErr := SelectBest(res.Candidates)
+		if selErr != nil || best.VideoID != "PUBL0000002" {
+			t.Fatalf("expected public trailer PUBL0000002 selected, got best=%+v err=%v", best, selErr)
+		}
+		if len(res.Candidates) < 2 || !res.Candidates[1].Rejected || !strings.Contains(res.Candidates[1].ProbeError, "Private video") {
+			t.Fatalf("expected private candidate rejected with ProbeError, got %+v", res.Candidates)
 		}
 	})
 }

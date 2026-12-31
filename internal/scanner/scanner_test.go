@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
+	"github.com/sajadabedi/reeleel/internal/downloader"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
 )
@@ -1023,4 +1025,221 @@ func TestScanWindowsLibrary(t *testing.T) {
 	if err != nil || rec == nil || rec.Path != item.Path || rec.MediaDir != dir {
 		t.Fatalf("stored item: %+v, %v", rec, err)
 	}
+}
+
+func TestScannerSkipsPermanentFailuresAndRecoversAppropriately(t *testing.T) {
+	ctx := context.Background()
+	newCfg := func(mediaRoot, configDir, mode string) config.Config {
+		return config.Config{
+			JellyfinURL:         "http://localhost:8096",
+			JellyfinAPIKey:      "jf-key",
+			MediaPath:           mediaRoot,
+			ConfigPath:          configDir,
+			TrailerDirName:      "trailers",
+			TrailerFilename:     "Official Trailer.mp4",
+			TrailerDownloadMode: mode,
+			MaxHeight:           1080,
+			TZ:                  "UTC",
+		}
+	}
+	seedPermFail := func(t *testing.T, db *database.DB, id, itemID, key, mode, errMsg string) {
+		t.Helper()
+		if _, err := db.CreateJob(ctx, database.JobRecord{
+			ID: id, JellyfinItemID: itemID, ItemName: itemID, ItemType: "Movie",
+			TrailerKey: key, DownloadMode: mode,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.FailJob(ctx, id, errMsg, string(downloader.ErrorClassPermanent)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("all mode skips permanent remote failures indefinitely without consuming limit", func(t *testing.T) {
+		tmp := t.TempDir()
+		mediaRoot := filepath.Join(tmp, "data")
+		configDir := filepath.Join(tmp, "config")
+		mvRemote := filepath.Join(mediaRoot, "Movies", "RemoteMovie (2024)")
+		mvLocal := filepath.Join(mediaRoot, "Movies", "LocalMovie (2024)")
+		for _, d := range []string{mvRemote, mvLocal, configDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := newCfg(mediaRoot, configDir, config.TrailerDownloadModeAll)
+		db, err := database.Open(ctx, cfg.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		seedPermFail(t, db, "j-priv", "mv-remote", "youtube:PRIV0000001", config.TrailerDownloadModeAll, "ERROR: [youtube] PRIV0000001: Private video. If the owner of this video has granted you access, please sign in.")
+		seedPermFail(t, db, "j-ro", "mv-local", "youtube:RO000000001", config.TrailerDownloadModeAll, downloader.ErrReadOnlyDestination.Error())
+
+		inv := &stubInventory{
+			items: []jellyfin.MediaItem{
+				{
+					Id: "mv-remote", Name: "RemoteMovie", Type: "Movie",
+					Path: filepath.Join(mvRemote, "RemoteMovie (2024).mkv"),
+					RemoteTrailers: []jellyfin.RemoteTrailer{
+						{Name: "Private", Url: "https://www.youtube.com/watch?v=PRIV0000001"},
+						{Name: "Public", Url: "https://www.youtube.com/watch?v=PUBL0000002"},
+						{Name: "New", Url: "https://www.youtube.com/watch?v=NEW00000003"},
+					},
+				},
+				{
+					Id: "mv-local", Name: "LocalMovie", Type: "Movie",
+					Path:           filepath.Join(mvLocal, "LocalMovie (2024).mkv"),
+					RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "ReadOnly", Url: "https://www.youtube.com/watch?v=RO000000001"}},
+				},
+			},
+		}
+		q := &stubQueuer{}
+		sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+		base := time.Now().UTC()
+		sc.nowFn = func() time.Time { return base.Add(30 * 24 * time.Hour) }
+
+		// Limit=1: PRIV0000001 must be skipped without consuming limit, queuing PUBL0000002.
+		s1, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Limit: 1, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s1.SkippedPermanentFailure != 1 || s1.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].TrailerKey != "youtube:PUBL0000002" {
+			t.Fatalf("expected private trailer skipped without consuming limit and PUBL0000002 queued, got sum=%+v queued=%+v", s1, q.queued)
+		}
+
+		// Full scan (no limit): PRIV0000001 still skipped 30 days later; PUBL, NEW, and read-only RO are queued.
+		q.queued = nil
+		s2, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s2.SkippedPermanentFailure != 1 || s2.QueuedCount != 3 {
+			t.Fatalf("expected 1 skipped permanent failure and 3 queued (PUBL, NEW, RO), got sum=%+v queued=%+v", s2, q.queued)
+		}
+		gotKeys := make(map[string]bool)
+		for _, req := range q.queued {
+			gotKeys[req.TrailerKey] = true
+		}
+		for _, want := range []string{"youtube:PUBL0000002", "youtube:NEW00000003", "youtube:RO000000001"} {
+			if !gotKeys[want] {
+				t.Fatalf("expected %s queued, got %+v", want, q.queued)
+			}
+		}
+
+		// Manual download succeeds later (completed job); next scan with trailer absent from disk queues it again.
+		if _, err := db.CreateJob(ctx, database.JobRecord{
+			ID: "j-priv-manual", JellyfinItemID: "mv-remote", ItemName: "RemoteMovie", ItemType: "Movie",
+			TrailerKey: "youtube:PRIV0000001", DownloadMode: config.TrailerDownloadModeAll,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateJobState(ctx, "j-priv-manual", database.JobStateCompleted, "https://www.youtube.com/watch?v=PRIV0000001", "PRIV0000001", ""); err != nil {
+			t.Fatal(err)
+		}
+		q.queued = nil
+		s3, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s3.SkippedPermanentFailure != 0 || s3.QueuedCount != 4 {
+			t.Fatalf("expected completed manual job to clear permanent failure skip, got sum=%+v queued=%+v", s3, q.queued)
+		}
+	})
+
+	t.Run("best mode skips permanent discovery failures for 7 days unless remote trailers change or error is local", func(t *testing.T) {
+		tmp := t.TempDir()
+		mediaRoot := filepath.Join(tmp, "data")
+		configDir := filepath.Join(tmp, "config")
+		mvDisc := filepath.Join(mediaRoot, "Movies", "DiscoveryMovie (2024)")
+		mvLocal := filepath.Join(mediaRoot, "Movies", "LocalDiscovery (2024)")
+		for _, d := range []string{mvDisc, mvLocal, configDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := newCfg(mediaRoot, configDir, config.TrailerDownloadModeBest)
+		db, err := database.Open(ctx, cfg.DBPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		inv := &stubInventory{
+			items: []jellyfin.MediaItem{
+				{
+					Id: "mv-disc", Name: "DiscoveryMovie", Type: "Movie",
+					Path:           filepath.Join(mvDisc, "DiscoveryMovie (2024).mkv"),
+					RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Trailer 1", Url: "https://www.youtube.com/watch?v=DISC0000001"}},
+				},
+			},
+		}
+		q := &stubQueuer{}
+		sc := New(cfg, db, inv, q, cfg.NewRedactor(), nil)
+		base := time.Now().UTC()
+		sc.nowFn = func() time.Time { return base }
+
+		if _, err := sc.RunScan(ctx, ScanOptions{DryRun: true, Source: "initial"}); err != nil {
+			t.Fatal(err)
+		}
+		seedPermFail(t, db, "j-disc-fail", "mv-disc", "", config.TrailerDownloadModeBest, "no suitable trailer candidate found")
+
+		// Day 6: still within 7-day cooldown -> skipped.
+		q.queued = nil
+		sc.nowFn = func() time.Time { return base.Add(6 * 24 * time.Hour) }
+		sDay6, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sDay6.SkippedPermanentFailure != 1 || sDay6.QueuedCount != 0 || len(q.queued) != 0 {
+			t.Fatalf("expected discovery failure skipped on day 6, got sum=%+v queued=%+v", sDay6, q.queued)
+		}
+
+		// Day 2 with a new URL added to RemoteTrailers -> re-queued immediately.
+		inv.items[0].RemoteTrailers = append(inv.items[0].RemoteTrailers, jellyfin.RemoteTrailer{
+			Name: "Trailer 2",
+			Url:  "https://www.youtube.com/watch?v=DISC0000002",
+		})
+		q.queued = nil
+		sc.nowFn = func() time.Time { return base.Add(2 * 24 * time.Hour) }
+		sNewURL, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sNewURL.SkippedPermanentFailure != 0 || sNewURL.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "mv-disc" {
+			t.Fatalf("expected new RemoteTrailer to bypass discovery cooldown immediately, got sum=%+v queued=%+v", sNewURL, q.queued)
+		}
+
+		// Day 7 + 1m with unchanged RemoteTrailers -> retried automatically.
+		q.queued = nil
+		sc.nowFn = func() time.Time { return base.Add(7*24*time.Hour + time.Minute) }
+		sAfterCooldown, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sAfterCooldown.SkippedPermanentFailure != 0 || sAfterCooldown.QueuedCount != 1 || len(q.queued) != 1 {
+			t.Fatalf("expected discovery failure retried after 7-day cooldown, got sum=%+v queued=%+v", sAfterCooldown, q.queued)
+		}
+
+		// Local destination permanent failure ("permission denied") is NOT skipped even within 7 days.
+		inv.items = []jellyfin.MediaItem{
+			{
+				Id: "mv-local", Name: "LocalDiscovery", Type: "Movie",
+				Path:           filepath.Join(mvLocal, "LocalDiscovery (2024).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Trailer 1", Url: "https://www.youtube.com/watch?v=LOCL0000001"}},
+			},
+		}
+		seedPermFail(t, db, "j-local-fail", "mv-local", "", config.TrailerDownloadModeBest, "permission denied")
+		q.queued = nil
+		sc.nowFn = func() time.Time { return base.Add(time.Hour) }
+		sLocal, err := sc.RunScan(ctx, ScanOptions{QueueMissing: true, Source: "scheduled"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sLocal.SkippedPermanentFailure != 0 || sLocal.QueuedCount != 1 || len(q.queued) != 1 || q.queued[0].ItemID != "mv-local" {
+			t.Fatalf("expected local destination failure to remain retryable on scan, got sum=%+v queued=%+v", sLocal, q.queued)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1214,4 +1215,178 @@ func TestManagerPersistsAutoClearsAndResumesBackoff(t *testing.T) {
 		t.Fatalf("expected ResumeYouTube to clear backoff immediately, got %+v", resumed)
 	}
 	waitForJobState(t, db, job3.ID, database.JobStateCompleted)
+}
+
+func TestManagerPrivateVideoWithCookiesAdviceDoesNotPauseQueue(t *testing.T) {
+	const privateErrMsg = "ERROR: [youtube] hQHpD5MHuM0: Private video. If the owner of this video has granted you access, please sign in. Use --cookies-from-browser or --cookies for the authentication."
+
+	tmp := t.TempDir()
+	mediaRoot := filepath.Join(tmp, "data")
+	configDir := filepath.Join(tmp, "config")
+	dirs := []string{
+		filepath.Join(mediaRoot, "Movies", "PrivateAll (2024)"),
+		filepath.Join(mediaRoot, "Movies", "PublicAll (2024)"),
+		filepath.Join(mediaRoot, "Movies", "PrivateOnly (2024)"),
+		filepath.Join(mediaRoot, "Movies", "RecoveredPriv (2024)"),
+		filepath.Join(mediaRoot, "Movies", "RecoveredPub (2024)"),
+		configDir,
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := newBotTestConfig(mediaRoot, configDir, config.TrailerDownloadModeAll, filepath.Join(configDir, "cookies.txt"), 1)
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	jf := &stubJF{
+		items: map[string]jellyfin.MediaItem{
+			"priv-all": {Id: "priv-all", Name: "PrivateAll", Type: "Movie", Path: filepath.Join(dirs[0], "PrivateAll (2024).mkv")},
+			"pub-all":  {Id: "pub-all", Name: "PublicAll", Type: "Movie", Path: filepath.Join(dirs[1], "PublicAll (2024).mkv")},
+			"priv-only": {
+				Id:             "priv-only",
+				Name:           "PrivateOnly",
+				Type:           "Movie",
+				Path:           filepath.Join(dirs[2], "PrivateOnly (2024).mkv"),
+				RemoteTrailers: []jellyfin.RemoteTrailer{{Name: "Private", Url: "https://www.youtube.com/watch?v=hQHpD5MHuM0"}},
+			},
+			"rec-priv": {Id: "rec-priv", Name: "RecoveredPriv", Type: "Movie", Path: filepath.Join(dirs[3], "RecoveredPriv (2024).mkv")},
+			"rec-pub":  {Id: "rec-pub", Name: "RecoveredPub", Type: "Movie", Path: filepath.Join(dirs[4], "RecoveredPub (2024).mkv")},
+		},
+	}
+
+	runner := stubRunner{
+		fn: func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			if name == "yt-dlp" {
+				if strings.Contains(args[len(args)-1], "hQHpD5MHuM0") {
+					return nil, []byte(privateErrMsg), errors.New("exit status 1")
+				}
+				for i, a := range args {
+					if a == "--output" && i+1 < len(args) {
+						staged := strings.ReplaceAll(args[i+1], "%(ext)s", "mp4")
+						_ = os.WriteFile(staged, []byte("mp4-bytes"), 0o644)
+						return []byte(staged + "\n"), nil, nil
+					}
+				}
+			}
+			return []byte(`{"format":{"duration":"120.0","size":"9"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}]}`), nil, nil
+		},
+	}
+
+	red := config.NewRedactor()
+	disc := candidates.NewDiscoverer(candidates.NewProber(runner, "yt-dlp", "", red), nil)
+	dl := downloader.NewDownloader(runner, "yt-dlp", "ffprobe", red)
+	newMgr := func() *Manager {
+		m := NewManager(ManagerOptions{
+			Config:               cfg,
+			DB:                   db,
+			Jellyfin:             jf,
+			Discoverer:           disc,
+			Downloader:           dl,
+			Redactor:             red,
+			PollEvery:            10 * time.Millisecond,
+			JSRuntimeFingerprint: "auto|quickjs-ng|0.18.0",
+			RetryPolicy:          &RetryPolicy{BotBlockCooldownFn: func(_ int) time.Duration { return 10 * time.Minute }},
+		})
+		if err := m.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	mgr := newMgr()
+
+	// 1. Direct download (all mode): private video fails permanently without pausing YouTube.
+	jPrivAll, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID: "priv-all", ItemName: "PrivateAll", ItemType: "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=hQHpD5MHuM0",
+		DownloadMode: config.TrailerDownloadModeAll, Priority: PriorityHigh,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jPubAll, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID: "pub-all", ItemName: "PublicAll", ItemType: "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=PUBL0000002",
+		DownloadMode: config.TrailerDownloadModeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := waitForJobState(t, db, jPrivAll.ID, database.JobStateFailed); rec.LastErrorClass != string(downloader.ErrorClassPermanent) {
+		t.Fatalf("expected permanent error class for private video, got %+v", rec)
+	}
+	waitForJobState(t, db, jPubAll.ID, database.JobStateCompleted)
+
+	// 2. Discovery (best mode): private-only item fails permanently without pausing YouTube.
+	jPrivOnly, err := mgr.Enqueue(ctx, EnqueueRequest{
+		ItemID: "priv-only", ItemName: "PrivateOnly", ItemType: "Movie",
+		DownloadMode: config.TrailerDownloadModeBest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := waitForJobState(t, db, jPrivOnly.ID, database.JobStateFailed); rec.LastErrorClass != string(downloader.ErrorClassPermanent) {
+		t.Fatalf("expected permanent error class for private-only discovery job, got %+v", rec)
+	}
+	if st := mgr.Status(); st.YouTubeBlocked || st.CooldownUntil != nil || st.RateLimitStreak != 0 {
+		t.Fatalf("expected YouTube queue unpaused after private videos, got %+v", st)
+	}
+	_ = mgr.Shutdown(context.Background())
+
+	// 3. Stale persisted false-positive bot_blocked state clears automatically on startup with identical fingerprints.
+	now := time.Now().UTC()
+	future := now.Add(10 * time.Minute)
+	staleJSON, err := json.Marshal(persistedYouTubeBackoff{
+		Blocked:              true,
+		Reason:               string(downloader.ErrorClassBotBlocked),
+		BlockedAt:            &now,
+		CooldownUntil:        &future,
+		Streak:               3,
+		LastError:            "yt-dlp download failed: " + privateErrMsg,
+		JSRuntimeFingerprint: "auto|quickjs-ng|0.18.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetScanMetadata(ctx, youtubeBackoffMetadataKey, string(staleJSON)); err != nil {
+		t.Fatal(err)
+	}
+	jRecPriv, err := db.CreateJob(ctx, database.JobRecord{
+		ID: newJobID(), JellyfinItemID: "rec-priv", ItemName: "RecoveredPriv", ItemType: "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=hQHpD5MHuM0", YouTubeVideoID: "hQHpD5MHuM0",
+		TrailerKey: "youtube:hQHpD5MHuM0", DownloadMode: config.TrailerDownloadModeAll,
+		Priority: PriorityHigh, NextAttemptAt: future,
+		LastError: "yt-dlp download failed: " + privateErrMsg, LastErrorClass: string(downloader.ErrorClassBotBlocked),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jRecPub, err := db.CreateJob(ctx, database.JobRecord{
+		ID: newJobID(), JellyfinItemID: "rec-pub", ItemName: "RecoveredPub", ItemType: "Movie",
+		CandidateURL: "https://www.youtube.com/watch?v=PUBL0000002", YouTubeVideoID: "PUBL0000002",
+		TrailerKey: "youtube:PUBL0000002", DownloadMode: config.TrailerDownloadModeAll,
+		NextAttemptAt: future, LastError: "deferred while youtube cooldown is active",
+		LastErrorClass: string(downloader.ErrorClassBotBlocked),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr2 := newMgr()
+	defer func() { _ = mgr2.Shutdown(context.Background()) }()
+
+	if st2 := mgr2.Status(); st2.YouTubeBlocked || st2.CooldownUntil != nil || st2.RateLimitStreak != 0 {
+		t.Fatalf("expected stale false-positive backoff auto-cleared on restart, got %+v", st2)
+	}
+	if rec := waitForJobState(t, db, jRecPriv.ID, database.JobStateFailed); rec.LastErrorClass != string(downloader.ErrorClassPermanent) {
+		t.Fatalf("expected deferred private job to fail permanently after recovery, got %+v", rec)
+	}
+	waitForJobState(t, db, jRecPub.ID, database.JobStateCompleted)
 }

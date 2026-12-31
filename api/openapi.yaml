@@ -635,6 +635,8 @@ components:
           type: integer
         skipped_no_candidates:
           type: integer
+        skipped_permanent_failure:
+          type: integer
         skipped_not_new:
           type: integer
         established_baseline:
