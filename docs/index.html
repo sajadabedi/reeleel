@@ -173,10 +173,33 @@
       animation: iso-flow 2.8s linear infinite;
     }
 
+    @keyframes iso-logo-cycle {
+      0%      { opacity: 0; transform: scale(0.78); }
+      4%      { opacity: 1; transform: scale(1); }
+      21%     { opacity: 1; transform: scale(1); }
+      26%     { opacity: 0; transform: scale(0.82); }
+      100%    { opacity: 0; transform: scale(0.78); }
+    }
+
+    .iso-ms-logo {
+      opacity: 0;
+      transform-origin: 0px 0px;
+      animation: iso-logo-cycle 10s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    }
+    .iso-ms-logo-1 { animation-delay: 0s; }
+    .iso-ms-logo-2 { animation-delay: 2.5s; }
+    .iso-ms-logo-3 { animation-delay: 5s; }
+    .iso-ms-logo-4 { animation-delay: 7.5s; }
+
     @media (prefers-reduced-motion: reduce) {
       .iso-pulse,
-      .iso-pulse-slow {
+      .iso-pulse-slow,
+      .iso-ms-logo {
         animation: none;
+      }
+      .iso-ms-logo-1 {
+        opacity: 1;
+        transform: scale(1);
       }
     }
 
@@ -415,20 +438,44 @@
               <path d="M 63.8,124.0 C 63.8,125.2 65.0,126.5 67.3,127.6 L 104.7,146.4 C 109.4,148.7 114.6,148.7 119.3,146.4 L 156.7,127.6 C 159.0,126.5 160.2,125.2 160.2,124.0" fill="none" stroke="var(--iso-ridge-light)" stroke-width="1" />
               <path d="M 63.8,124.0 C 63.8,122.8 65.0,121.5 67.3,120.4 L 104.7,101.6 C 109.4,99.3 114.6,99.3 119.3,101.6 L 156.7,120.4 C 159.0,121.5 160.2,122.8 160.2,124.0 L 160.2,140.0 C 160.2,141.2 159.0,142.5 156.7,143.6 L 119.3,162.4 C 114.6,164.7 109.4,164.7 104.7,162.4 L 67.3,143.6 C 65.0,142.5 63.8,141.2 63.8,140.0 Z" fill="none" stroke="var(--iso-stroke)" stroke-width="1.15" />
 
-              <!-- Jellyfin logo in true 2:1 isometric projection on top face -->
+              <!-- Cycling media server logos in true 2:1 isometric projection on top face -->
               <g transform="translate(112, 124) matrix(0.84, 0.42, -0.84, 0.42, 0, 0)">
-                <path
-                  d="M 0,-15 C 5.5,-15 16.5,5.5 14,10.5 C 11.5,15.5 -11.5,15.5 -14,10.5 C -16.5,5.5 -5.5,-15 0,-15 Z"
-                  fill="url(#jf-grad)"
-                />
-                <path
-                  d="M 0,-6.5 C 3.2,-6.5 9.5,5 8.1,8 C 6.7,11 -6.7,11 -8.1,8 C -9.5,5 -3.2,-6.5 0,-6.5 Z"
-                  fill="var(--iso-top-a)"
-                />
-                <path
-                  d="M 0,-1.5 C 1.8,-1.5 5.2,4.8 4.4,6.4 C 3.6,8 -3.6,8 -4.4,6.4 C -5.2,4.8 -1.8,-1.5 0,-1.5 Z"
-                  fill="url(#jf-grad)"
-                />
+                <!-- 1. Jellyfin -->
+                <g class="iso-ms-logo iso-ms-logo-1">
+                  <path
+                    d="M 0,-15 C 5.5,-15 16.5,5.5 14,10.5 C 11.5,15.5 -11.5,15.5 -14,10.5 C -16.5,5.5 -5.5,-15 0,-15 Z"
+                    fill="url(#jf-grad)"
+                  />
+                  <path
+                    d="M 0,-6.5 C 3.2,-6.5 9.5,5 8.1,8 C 6.7,11 -6.7,11 -8.1,8 C -9.5,5 -3.2,-6.5 0,-6.5 Z"
+                    fill="var(--iso-top-a)"
+                  />
+                  <path
+                    d="M 0,-1.5 C 1.8,-1.5 5.2,4.8 4.4,6.4 C 3.6,8 -3.6,8 -4.4,6.4 C -5.2,4.8 -1.8,-1.5 0,-1.5 Z"
+                    fill="url(#jf-grad)"
+                  />
+                </g>
+                <!-- 2. Emby -->
+                <g class="iso-ms-logo iso-ms-logo-2">
+                  <g transform="scale(1.38) translate(-12, -12)">
+                    <path d="M11.1 2.2 2.2 11.1a1.3 1.3 0 0 0 0 1.8l8.9 8.9a1.3 1.3 0 0 0 1.8 0l8.9-8.9a1.3 1.3 0 0 0 0-1.8l-8.9-8.9a1.3 1.3 0 0 0-1.8 0ZM9.5 8l7 4-7 4V8Z" fill="#52B54B" />
+                  </g>
+                </g>
+                <!-- 3. Plex -->
+                <g class="iso-ms-logo iso-ms-logo-3">
+                  <g transform="scale(1.42) translate(-12, -12)">
+                    <path d="M6.8 3h4.9l5.5 9-5.5 9H6.8l5.5-9-5.5-9Z" fill="#E5A00D" />
+                  </g>
+                </g>
+                <!-- 4. Silo -->
+                <g class="iso-ms-logo iso-ms-logo-4">
+                  <g transform="scale(0.047) translate(-112, -360)">
+                    <path d="M2.67235e-09 20.2025C-5.76699e-05 16.6563 0.933368 13.1725 2.70646 10.1013C4.47955 7.03014 7.02982 4.47981 10.101 2.70666C13.1721 0.933511 16.6559 1.44179e-05 20.2021 1.67013e-10C23.7484 -1.44176e-05 27.2321 0.933454 30.3033 2.70658L201.732 101.681C204.803 103.454 207.353 106.005 209.126 109.076C210.899 112.147 211.832 115.631 211.832 119.177C211.832 122.723 210.899 126.207 209.126 129.278C207.353 132.349 204.803 134.899 201.732 136.672L30.3033 235.647C27.2321 237.42 23.7484 238.354 20.2021 238.354C16.6559 238.354 13.1721 237.42 10.101 235.647C7.02982 233.874 4.47955 231.324 2.70646 228.252C0.933368 225.181 -5.76699e-05 221.697 2.67235e-09 218.151V20.2025Z" fill-rule="evenodd" clip-rule="evenodd" fill="#0034FB" style="fill:#0034FB;fill:color(display-p3 0.0000 0.2039 0.9843);fill-opacity:1;"/>
+                    <path d="M1.53834e-09 299.851C-4.64097e-05 295.861 1.05008 291.942 3.04484 288.487C5.03959 285.032 7.90868 282.163 11.3637 280.168L189.816 177.139C193.271 175.144 197.191 174.094 201.18 174.094C205.17 174.094 209.089 175.144 212.544 177.139C215.999 179.133 218.868 182.003 220.863 185.458C222.858 188.913 223.908 192.832 223.908 196.821V271.861C223.908 275.85 222.858 279.77 220.863 283.225C218.868 286.68 215.999 289.549 212.544 291.544L34.0912 394.573C30.6362 396.568 26.7169 397.618 22.7274 397.618C18.7379 397.618 14.8186 396.568 11.3636 394.573C7.9086 392.578 5.03954 389.709 3.0448 386.254C1.05007 382.799 -4.64098e-05 378.88 1.53834e-09 374.89V299.851ZM68.1824 293.746C68.1824 292.12 68.6103 290.524 69.423 289.116C70.2356 287.709 71.4045 286.54 72.8121 285.727L141.836 245.876C143.244 245.063 144.84 244.635 146.466 244.635C148.091 244.635 149.688 245.063 151.095 245.876C152.503 246.688 153.672 247.857 154.485 249.265C155.297 250.672 155.725 252.269 155.725 253.894V277.966C155.725 279.591 155.297 281.188 154.485 282.596C153.672 284.003 152.503 285.172 151.096 285.985L82.0714 325.836C80.6638 326.649 79.0671 327.077 77.4418 327.077C75.8165 327.077 74.2198 326.649 72.8122 325.836C71.4046 325.023 70.2357 323.855 69.423 322.447C68.6103 321.039 68.1824 319.443 68.1824 317.817V293.746Z" fill-rule="evenodd" clip-rule="evenodd" fill="#0034FB" style="fill:#0034FB;fill:color(display-p3 0.0000 0.2039 0.9843);fill-opacity:1;"/>
+                    <path d="M1.53834e-09 460.962C-4.64097e-05 456.973 1.05008 453.053 3.04484 449.598C5.03959 446.143 7.90868 443.274 11.3637 441.279L189.816 338.25C193.271 336.255 197.191 335.205 201.18 335.205C205.17 335.205 209.089 336.255 212.544 338.25C215.999 340.245 218.868 343.114 220.863 346.569C222.858 350.024 223.908 353.943 223.908 357.933V432.972C223.908 436.962 222.858 440.881 220.863 444.336C218.868 447.791 215.999 450.66 212.544 452.655L34.0912 555.684C30.6362 557.679 26.7169 558.729 22.7274 558.729C18.7379 558.729 14.8186 557.679 11.3636 555.684C7.9086 553.69 5.03954 550.821 3.0448 547.365C1.05007 543.91 -4.64098e-05 539.991 1.53834e-09 536.002V460.962ZM68.1824 454.857C68.1824 453.232 68.6103 451.635 69.423 450.227C70.2356 448.82 71.4045 447.651 72.8121 446.838L141.836 406.987C143.244 406.174 144.84 405.747 146.466 405.747C148.091 405.747 149.688 406.174 151.095 406.987C152.503 407.8 153.672 408.969 154.485 410.376C155.297 411.784 155.725 413.38 155.725 415.006V439.077C155.725 440.703 155.297 442.299 154.485 443.707C153.672 445.115 152.503 446.283 151.096 447.096L82.0714 486.947C80.6638 487.76 79.0671 488.188 77.4418 488.188C75.8165 488.188 74.2198 487.76 72.8122 486.947C71.4046 486.135 70.2357 484.966 69.423 483.558C68.6103 482.151 68.1824 480.554 68.1824 478.929V454.857Z" fill-rule="evenodd" clip-rule="evenodd" fill="#F50B4F" style="fill:#F50B4F;fill:color(display-p3 0.9608 0.0431 0.3098);fill-opacity:1;"/>
+                    <path d="M1.53834e-09 622.076C-4.64097e-05 618.086 1.05008 614.167 3.04484 610.712C5.03959 607.257 7.90868 604.388 11.3637 602.393L189.816 499.363C193.271 497.368 197.191 496.318 201.18 496.318C205.17 496.318 209.089 497.369 212.544 499.363C215.999 501.358 218.868 504.227 220.863 507.682C222.858 511.137 223.908 515.057 223.908 519.046V594.085C223.908 598.075 222.858 601.994 220.863 605.449C218.868 608.904 215.999 611.773 212.544 613.768L34.0912 716.798C30.6362 718.793 26.7169 719.843 22.7274 719.843C18.7379 719.843 14.8186 718.792 11.3636 716.798C7.9086 714.803 5.03954 711.934 3.0448 708.479C1.05007 705.024 -4.64098e-05 701.104 1.53834e-09 697.115V622.076ZM68.1824 615.97C68.1824 614.345 68.6103 612.748 69.423 611.341C70.2356 609.933 71.4045 608.764 72.8121 607.952L141.836 568.1C143.244 567.288 144.84 566.86 146.466 566.86C148.091 566.86 149.688 567.288 151.095 568.1C152.503 568.913 153.672 570.082 154.485 571.489C155.297 572.897 155.725 574.494 155.725 576.119V600.191C155.725 601.816 155.297 603.413 154.485 604.82C153.672 606.228 152.503 607.397 151.096 608.209L82.0714 648.061C80.6638 648.873 79.0671 649.301 77.4418 649.301C75.8165 649.301 74.2198 648.873 72.8122 648.061C71.4046 647.248 70.2357 646.079 69.423 644.672C68.6103 643.264 68.1824 641.667 68.1824 640.042V615.97Z" fill-rule="evenodd" clip-rule="evenodd" fill="#FA7604" style="fill:#FA7604;fill:color(display-p3 0.9804 0.4627 0.0157);fill-opacity:1;"/>
+                  </g>
+                </g>
               </g>
             </g>
 
@@ -709,7 +756,7 @@
       <section id="usage" aria-labelledby="usage-title">
         <h2 id="usage-title" class="font-medium text-ink">Usage</h2>
         <p class="mt-2 text-ink-secondary">
-          Once running, Reeleel checks for new titles every 30 minutes (or immediately via a Jellyfin or Plex webhook) and places trailers inside a <code class="font-mono text-[13px] text-ink">trailers/</code> folder (<code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex) next to each item.
+          Once running, Reeleel checks for new titles every 30 minutes (or immediately via a Jellyfin or Plex webhook) and places trailers inside a <code class="font-mono text-[13px] text-ink">trailers/</code> folder (<code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex) next to each item. For on-demand scans, migration, and folder layout details, see the <a href="https://github.com/sajadabedi/reeleel" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">GitHub repository</a>.
         </p>
 
         <!-- Tabs (fully rounded pill on selected tab, no outer background) -->
@@ -722,107 +769,26 @@
           <button
             type="button"
             role="tab"
-            id="tab-modes"
-            aria-selected="true"
-            aria-controls="panel-modes"
-            data-tab="modes"
-            class="usage-tab cursor-pointer rounded-full border border-border bg-surface px-3.5 py-1.5 font-medium text-ink transition-colors"
-          >Auto modes</button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-scans"
-            aria-selected="false"
-            aria-controls="panel-scans"
-            data-tab="scans"
-            tabindex="-1"
-            class="usage-tab cursor-pointer rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
-          >Scans &amp; migration</button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-layout"
-            aria-selected="false"
-            aria-controls="panel-layout"
-            data-tab="layout"
-            tabindex="-1"
-            class="usage-tab cursor-pointer rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
-          >Folder layout</button>
-          <button
-            type="button"
-            role="tab"
             id="tab-monitoring"
-            aria-selected="false"
+            aria-selected="true"
             aria-controls="panel-monitoring"
             data-tab="monitoring"
+            class="usage-tab cursor-pointer rounded-full border border-border bg-surface px-3.5 py-1.5 font-medium text-ink transition-colors"
+          >Monitoring</button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-modes"
+            aria-selected="false"
+            aria-controls="panel-modes"
+            data-tab="modes"
             tabindex="-1"
             class="usage-tab cursor-pointer rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
-          >Monitoring</button>
+          >Auto modes</button>
         </div>
 
-        <!-- Tab panel 1: Automatic modes -->
-        <div id="panel-modes" role="tabpanel" aria-labelledby="tab-modes" data-panel-group="usage" data-panel="modes" class="mt-4">
-          <div class="overflow-hidden rounded-xl border border-border">
-            <table class="w-full border-collapse text-left">
-              <thead>
-                <tr class="border-b border-border bg-surface text-ink-secondary">
-                  <th class="px-4 py-3 font-medium">AUTO_DOWNLOAD_MODE</th>
-                  <th class="px-4 py-3 font-medium">Behavior</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-border">
-                <tr>
-                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">new</td>
-                  <td class="px-4 py-3 text-ink-secondary">Baseline existing library first, then download only for newly added titles. <span class="text-ink-tertiary">(default)</span></td>
-                </tr>
-                <tr>
-                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">all</td>
-                  <td class="px-4 py-3 text-ink-secondary">Automatically backfill every title missing a trailer, newest additions first.</td>
-                </tr>
-                <tr>
-                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">off</td>
-                  <td class="px-4 py-3 text-ink-secondary">Keep inventory synced without queuing automatic downloads.</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- Tab panel 2: On-demand scans & migration -->
-        <div id="panel-scans" role="tabpanel" aria-labelledby="tab-scans" data-panel-group="usage" data-panel="scans" class="mt-4 hidden">
-          <p class="text-ink-secondary">
-            Backfill your library, cap a batch with <code class="font-mono text-[13px] text-ink">--limit</code>, or move legacy inline <code class="font-mono text-[13px] text-ink">*-trailer</code> files into <code class="font-mono text-[13px] text-ink">trailers/</code>.
-          </p>
-          <div class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
-            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-usage"><span class="hl-cmd">docker</span> exec reeleel reeleel scan <span class="hl-flag">--all</span>
-<span class="hl-cmd">docker</span> exec reeleel reeleel scan <span class="hl-flag">--all</span> <span class="hl-flag">--limit</span> <span class="hl-num">10</span>
-<span class="hl-cmd">docker</span> exec reeleel reeleel scan <span class="hl-flag">--new</span>
-<span class="hl-cmd">docker</span> exec reeleel reeleel migrate <span class="hl-flag">--dry-run</span>
-<span class="hl-cmd">docker</span> exec reeleel reeleel migrate <span class="hl-flag">--apply</span></code></pre>
-            <button
-              type="button"
-              data-copy="code-usage"
-              class="absolute top-3 right-3 rounded-md border border-border bg-canvas px-2.5 py-1 text-[13px] text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink"
-            >Copy</button>
-          </div>
-        </div>
-
-        <!-- Tab panel 3: Folder layout -->
-        <div id="panel-layout" role="tabpanel" aria-labelledby="tab-layout" data-panel-group="usage" data-panel="layout" class="mt-4 hidden">
-          <p class="text-ink-secondary">
-            Every distinct remote trailer is saved cleanly beside your media without renaming or altering existing files. The default folder name is <code class="font-mono text-[13px] text-ink">trailers/</code> (or <code class="font-mono text-[13px] text-ink">Trailers/</code> for Plex on Linux).
-          </p>
-          <div class="mt-3 rounded-xl border border-border bg-surface p-4">
-            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink-secondary"><code><span class="hl-key">Your Content Folder/</span>
-  <span class="hl-muted">...your media files</span>
-  <span class="hl-key">trailers/</span>
-    <span class="hl-str">Official Trailer [youtube-8g18jFHCLXk].mp4</span>
-    <span class="hl-str">Teaser Trailer [vimeo-1084537].mp4</span></code></pre>
-          </div>
-        </div>
-
-        <!-- Tab panel 4: Monitoring & dashboards -->
-        <div id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" data-panel-group="usage" data-panel="monitoring" class="mt-4 hidden">
+        <!-- Tab panel 1: Monitoring & dashboards -->
+        <div id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" data-panel-group="usage" data-panel="monitoring" class="mt-4">
           <p class="text-ink-secondary">
             Connect Homepage, Glance, Dashy, Uptime Kuma, Healthchecks.io, or Prometheus via <code class="font-mono text-[13px] text-ink">/readyz</code>, <code class="font-mono text-[13px] text-ink">/metrics</code>, <code class="font-mono text-[13px] text-ink">/api/v1/status</code>, or outbound push heartbeats.
           </p>
@@ -917,6 +883,34 @@
           <p class="mt-3 text-ink-tertiary">
             See the <a href="https://github.com/sajadabedi/reeleel/blob/main/docs/REFERENCE.md#monitoring--homepage-dashboards" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">full monitoring &amp; dashboard guide</a> for Homepage, Glance, Dashy, Uptime Kuma, Healthchecks.io, and Prometheus setup.
           </p>
+        </div>
+
+        <!-- Tab panel 2: Automatic modes -->
+        <div id="panel-modes" role="tabpanel" aria-labelledby="tab-modes" data-panel-group="usage" data-panel="modes" class="mt-4 hidden">
+          <div class="overflow-hidden rounded-xl border border-border">
+            <table class="w-full border-collapse text-left">
+              <thead>
+                <tr class="border-b border-border bg-surface text-ink-secondary">
+                  <th class="px-4 py-3 font-medium">AUTO_DOWNLOAD_MODE</th>
+                  <th class="px-4 py-3 font-medium">Behavior</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-border">
+                <tr>
+                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">new</td>
+                  <td class="px-4 py-3 text-ink-secondary">Baseline existing library first, then download only for newly added titles. <span class="text-ink-tertiary">(default)</span></td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">all</td>
+                  <td class="px-4 py-3 text-ink-secondary">Automatically backfill every title missing a trailer, newest additions first.</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-3 align-top font-mono text-[13px] text-ink">off</td>
+                  <td class="px-4 py-3 text-ink-secondary">Keep inventory synced without queuing automatic downloads.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
