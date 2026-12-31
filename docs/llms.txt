@@ -1,0 +1,191 @@
+# Reeleel
+
+> Lightweight, self-hosted automatic trailer downloader for Jellyfin, Emby, Plex, and Silo. Single static Go binary with embedded SQLite, zero transcoding, and near-zero idle RAM.
+
+- Website: https://sajadabedi.github.io/reeleel/
+- Repository: https://github.com/sajadabedi/reeleel
+- Docker image: `ghcr.io/sajadabedi/reeleel:latest` (`linux/amd64`, `linux/arm64`)
+- Full Technical Reference: https://github.com/sajadabedi/reeleel/blob/main/docs/REFERENCE.md
+- OpenAPI 3.1 Spec: https://github.com/sajadabedi/reeleel/blob/main/api/openapi.yaml
+
+## How Reeleel Works
+
+1. Connects to exactly one media server: **Jellyfin**, **Emby**, **Plex**, or **Silo**.
+2. Scans your library on startup (after `STARTUP_SCAN_DELAY`, default `30s`), periodically (`SCAN_INTERVAL`, default `30m`), or immediately via Jellyfin/Plex webhooks.
+3. On `AUTO_DOWNLOAD_MODE=new` (default), the first scan baselines existing titles without downloading; subsequent scans queue only newly added titles.
+4. Downloads 1080p trailers via `yt-dlp` (with bundled `quickjs-ng` for YouTube EJS challenges), stream-copies to `.mp4` without transcoding, validates streams with `ffprobe`, atomically moves files into `<MediaDir>/trailers/` (`Trailers/` for Plex), and refreshes the item in your media server.
+5. Never modifies your media files or overwrites pre-existing local trailers unless `force=true` is explicitly requested.
+
+---
+
+## Setup by Media Server
+
+Configure **exactly one** server pair. Always mount your media library read-write (`:rw`) so the container path (`MEDIA_PATH`, default `/data`) matches the path your media server sees inside its own container (or use `MEDIA_PATH_MAPPINGS` for native Windows/differing paths).
+
+### 1. Jellyfin (Docker Compose)
+
+```yaml
+services:
+  reeleel:
+    image: ghcr.io/sajadabedi/reeleel:latest
+    container_name: reeleel
+    restart: unless-stopped
+    user: "1000:1000"
+    mem_limit: 384m
+    environment:
+      JELLYFIN_URL: http://jellyfin:8096
+      JELLYFIN_API_KEY: your-jellyfin-api-key
+    volumes:
+      - /path/to/media:/data:rw
+      - ./config:/config
+    ports:
+      - "127.0.0.1:7890:7890"
+```
+
+- API key: Jellyfin **Dashboard → API Keys → +**.
+- Optional webhook: Jellyfin Webhook plugin → `POST http://reeleel:7890/api/v1/webhooks/jellyfin` on `ItemAdded` with `X-Webhook-Secret: <WEBHOOK_SECRET>`.
+
+### 2. Emby
+
+Replace Jellyfin env vars with:
+- `EMBY_URL=http://emby:8096` (include any reverse-proxy path; trailing `/emby` optional)
+- `EMBY_API_KEY=your-emby-api-key`
+- Stores state in `/config/trailers-emby.db`.
+
+### 3. Plex
+
+Plex does not expose remote trailer URLs, so `TMDB_API_KEY` is required for automatic discovery:
+- `PLEX_URL=http://plex:32400`
+- `PLEX_TOKEN=your-x-plex-token`
+- `TMDB_API_KEY=your-tmdb-v3-key-or-v4-bearer-token`
+- Enable **Use local assets** in each Plex library's **Advanced** settings.
+- `TRAILER_DIR_NAME` automatically defaults to `Trailers` (capitalized for Linux Plex extras).
+- Optional webhook: Plex Webhooks → `POST http://reeleel:7890/api/v1/webhooks/plex?secret=<WEBHOOK_SECRET>` (requires a dedicated `WEBHOOK_SECRET`; `SERVICE_API_TOKEN` is never accepted in query strings).
+- Stores state in `/config/trailers-plex.db`.
+
+### 4. Silo
+
+- `SILO_URL=http://silo:8080` (trailing `/api/v2` optional)
+- `SILO_API_KEY=your-unscoped-silo-admin-api-key` (must be an unscoped admin key; `admin:catalog:paths` alone is insufficient)
+- Stores state in `/config/trailers-silo.db`.
+
+---
+
+## Platform-Specific Setups
+
+### Native Windows Media Server + Docker Desktop (Linux container)
+Mount your Windows media drive into `/data` and map Windows prefixes with `MEDIA_PATH_MAPPINGS`:
+```dotenv
+JELLYFIN_URL=http://host.docker.internal:8096
+HOST_MEDIA_PATH=D:/Media
+MEDIA_PATH=/data
+MEDIA_PATH_MAPPINGS=D:/Media=/data
+# Multiple roots separated by semicolons:
+# MEDIA_PATH_MAPPINGS=D:/Movies=/data/movies;E:/TV=/data/tv
+```
+
+### Unraid
+- Use `unraid/reeleel.xml` (`/boot/config/plugins/dockerMan/templates-user/my-reeleel.xml`).
+- Runs with `--user 99:100` (`nobody:users`).
+- Set `SERVICE_API_TOKEN` when exposing port `7890` on a bridge/LAN network.
+
+### TrueNAS / NFSv4 ACLs
+- Set `FILE_MODE=none` to skip `chmod` on staged trailer files when using non-POSIX ACLs.
+
+### Existing Docker Network
+If using a container hostname (`http://jellyfin:8096`), attach Reeleel to the same Docker network as your media server (`DOCKER_NETWORK=<network>` in `scripts/install.sh` or an external `networks:` entry in Compose).
+
+---
+
+## Key Configuration Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MEDIA_PATH` | `/data` | Media root inside container |
+| `MEDIA_PATH_MAPPINGS` | *(empty)* | Translate server paths to container paths (`D:/Media=/data`) |
+| `CONFIG_PATH` | `/config` | SQLite DB + optional `cookies.txt` |
+| `LISTEN_ADDR` | `:7890` | HTTP bind address inside container |
+| `SERVICE_API_TOKEN` | *(optional)* | Full Bearer token for `/api/v1/*` and `/metrics` |
+| `STATUS_API_TOKEN` | *(optional)* | Read-only Bearer token for `GET /api/v1/status` and `GET /metrics` (requires `SERVICE_API_TOKEN`) |
+| `WEBHOOK_SECRET` | *(optional)* | Secret for `/api/v1/webhooks/jellyfin` and `/api/v1/webhooks/plex` |
+| `TMDB_API_KEY` | *(optional; required for Plex & seasons)* | TMDb v3 key or v4 bearer token |
+| `AUTO_DOWNLOAD_MODE` | `new` | `new` (baseline then new titles), `all` (backfill all missing), `off` (inventory only) |
+| `TRAILER_DOWNLOAD_MODE` | `all` | `all` (all distinct remote trailers) or `best` (single top-scoring trailer) |
+| `TRAILER_LANGUAGES` | `en` | Ordered BCP-47 list and/or `original` (e.g. `de,en`, `original,en`) |
+| `TRAILER_LANGUAGE_STRICT` | `false` | Reject non-matching languages instead of falling back |
+| `SEASON_TRAILERS` | `false` | Also download per-season TV trailers (requires `TMDB_API_KEY`) |
+| `SCAN_INTERVAL` | `30m` | Periodic library scan interval (`0s` disables) |
+| `CONCURRENCY` | `1` | Worker count (`1`–`4`; keep `1` on low-power hardware) |
+| `MAX_HEIGHT` | `1080` | Maximum video height (`720` or `1080`) |
+| `DOWNLOAD_DELAY` | `2m` | Pause between consecutive YouTube downloads |
+| `FILE_MODE` | `0644` | Octal POSIX mode (`0001`–`0777`) or `none` |
+| `HEALTHCHECK_PING_URL` | *(optional)* | Push heartbeat URL (Healthchecks.io, Uptime Kuma Push, Cronitor, Better Stack) |
+| `HEALTHCHECK_PING_INTERVAL` | `5m` | Interval between push heartbeats (minimum `10s`) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+
+---
+
+## CLI Commands
+
+```bash
+docker exec reeleel reeleel scan --all              # Backfill all missing trailers
+docker exec reeleel reeleel scan --all --limit 10   # Cap batch to 10 jobs
+docker exec reeleel reeleel scan --new              # Queue only newly added items
+docker exec reeleel reeleel migrate --dry-run       # Preview moving legacy *-trailer files into trailers/
+docker exec reeleel reeleel migrate --apply         # Move legacy inline trailers + sidecars
+docker exec reeleel reeleel healthcheck             # Local /healthz check (exit 0/1)
+```
+
+---
+
+## Monitoring & Dashboard Integrations
+
+Reeleel exposes standard endpoints with ~0 MB extra RAM overhead:
+
+- `GET /healthz` (no auth) — Liveness probe (`status`, `version`, `uptime_seconds`)
+- `GET /readyz` (no auth) — Readiness probe (`200` when DB, `MEDIA_PATH`, `yt-dlp`/`ffprobe`/`ffmpeg`/JS runtime, and media server are healthy; `503` otherwise)
+- `GET /api/v1/status` (`STATUS_API_TOKEN` or `SERVICE_API_TOKEN`) — JSON snapshot with `inventory.downloaded_trailers`, `inventory.downloaded_bytes`, `inventory.missing`, `inventory.total`, `jobs.active`, `jobs.failed`, `jobs.completed`, `config.auto_download_mode`, `youtube.status`, and `scanner`
+- `GET /metrics` (`STATUS_API_TOKEN` or `SERVICE_API_TOKEN`) — Prometheus text exposition format (0.0.4)
+- `HEALTHCHECK_PING_URL` — Periodic outbound heartbeat; sends `status=down&msg=...` on Uptime Kuma `?status=` URLs when unhealthy and skips pings on generic URLs (Healthchecks.io) so grace periods trigger alerts
+
+### Homepage (`gethomepage.dev`) Widget
+
+```yaml
+- Reeleel:
+    icon: mdi-movie-play-outline
+    description: Automatic local trailers
+    widget:
+      type: customapi
+      url: http://reeleel:7890/api/v1/status
+      headers:
+        Authorization: Bearer your-status-api-token
+      mappings:
+        - field: inventory.downloaded_trailers
+          label: Downloaded
+          format: number
+        - field: jobs.failed
+          label: Failed
+          format: number
+        - field: inventory.missing
+          label: Missing
+          format: number
+        - field: config.auto_download_mode
+          label: Mode
+```
+
+### Prometheus Scrape Config
+
+```yaml
+scrape_configs:
+  - job_name: reeleel
+    static_configs:
+      - targets: ["reeleel:7890"]
+    authorization:
+      type: Bearer
+      credentials: your-status-api-token
+```
+
+### Uptime Kuma
+- Pull health: HTTP(s) monitor on `http://reeleel:7890/readyz` (200 OK)
+- YouTube status: HTTP(s) – Json Query on `http://reeleel:7890/api/v1/status` with header `{"Authorization":"Bearer <STATUS_API_TOKEN>"}`, query `$.youtube.status`, expected `ok`
+- Push heartbeat: set `HEALTHCHECK_PING_URL` to your Uptime Kuma Push URL

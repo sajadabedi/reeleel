@@ -520,7 +520,7 @@
             Interactive setup that generates your <code class="font-mono text-[13px] text-ink">.env</code> and <code class="font-mono text-[13px] text-ink">docker-compose.yml</code>, then starts the container.
           </p>
           <div class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
-            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-curl"><span class="hl-cmd">curl</span> <span class="hl-flag">-fsSL</span> <span class="hl-url">https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh</span> <span class="hl-punct">|</span> <span class="hl-cmd">bash</span></code></pre>
+            <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-curl"><span class="hl-cmd">curl</span> <span class="hl-flag">-fsSL</span> <span class="hl-url">https://raw.githubusercontent.com/sajadabedi/reeleel/v0.10.0/scripts/install.sh</span> <span class="hl-punct">|</span> <span class="hl-cmd">bash</span></code></pre>
             <button
               type="button"
               data-copy="code-curl"
@@ -607,7 +607,7 @@
           <div id="panel-compose-jellyfin" role="tabpanel" aria-labelledby="tab-compose-jellyfin" data-panel-group="compose" data-panel="jellyfin" class="group relative mt-3 rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-jellyfin"><span class="hl-key">services</span><span class="hl-punct">:</span>
   <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
-    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.1</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.10.0</span>
     <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
     <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
     <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
@@ -630,7 +630,7 @@
           <div id="panel-compose-emby" role="tabpanel" aria-labelledby="tab-compose-emby" data-panel-group="compose" data-panel="emby" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-emby"><span class="hl-key">services</span><span class="hl-punct">:</span>
   <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
-    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.1</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.10.0</span>
     <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
     <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
     <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
@@ -653,7 +653,7 @@
           <div id="panel-compose-plex" role="tabpanel" aria-labelledby="tab-compose-plex" data-panel-group="compose" data-panel="plex" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-plex"><span class="hl-key">services</span><span class="hl-punct">:</span>
   <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
-    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.1</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.10.0</span>
     <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
     <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
     <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
@@ -677,7 +677,7 @@
           <div id="panel-compose-silo" role="tabpanel" aria-labelledby="tab-compose-silo" data-panel-group="compose" data-panel="silo" class="group relative mt-3 hidden rounded-xl border border-border bg-surface p-4 pr-20">
             <pre class="overflow-x-auto font-mono text-[13px] leading-[1.6] text-ink"><code id="code-compose-silo"><span class="hl-key">services</span><span class="hl-punct">:</span>
   <span class="hl-key">reeleel</span><span class="hl-punct">:</span>
-    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.9.1</span>
+    <span class="hl-key">image</span><span class="hl-punct">:</span> <span class="hl-str">ghcr.io/sajadabedi/reeleel:v0.10.0</span>
     <span class="hl-key">container_name</span><span class="hl-punct">:</span> <span class="hl-str">reeleel</span>
     <span class="hl-key">restart</span><span class="hl-punct">:</span> <span class="hl-str">unless-stopped</span>
     <span class="hl-key">user</span><span class="hl-punct">:</span> <span class="hl-str">"1000:1000"</span>
@@ -748,6 +748,16 @@
             tabindex="-1"
             class="usage-tab cursor-pointer rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
           >Folder layout</button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-monitoring"
+            aria-selected="false"
+            aria-controls="panel-monitoring"
+            data-tab="monitoring"
+            tabindex="-1"
+            class="usage-tab cursor-pointer rounded-full border border-transparent bg-transparent px-3.5 py-1.5 text-ink-secondary transition-colors hover:text-ink"
+          >Monitoring</button>
         </div>
 
         <!-- Tab panel 1: Automatic modes -->
@@ -810,6 +820,104 @@
     <span class="hl-str">Teaser Trailer [vimeo-1084537].mp4</span></code></pre>
           </div>
         </div>
+
+        <!-- Tab panel 4: Monitoring & dashboards -->
+        <div id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" data-panel-group="usage" data-panel="monitoring" class="mt-4 hidden">
+          <p class="text-ink-secondary">
+            Connect Homepage, Glance, Dashy, Uptime Kuma, Healthchecks.io, or Prometheus via <code class="font-mono text-[13px] text-ink">/readyz</code>, <code class="font-mono text-[13px] text-ink">/metrics</code>, <code class="font-mono text-[13px] text-ink">/api/v1/status</code>, or outbound push heartbeats.
+          </p>
+
+          <!-- Two equal-size, side-by-side white cards with very soft shadow -->
+          <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <!-- Widget 1: Dashboard stats -->
+            <div class="flex flex-col justify-between rounded-2xl border border-border/80 bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_10px_28px_-14px_rgba(0,0,0,0.08)] dark:bg-[#17171a] dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)]">
+              <div class="flex items-center gap-2.5">
+                <span class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-ink">
+                  <svg class="h-4 w-4" viewBox="0 0 219 219" fill="none" aria-hidden="true">
+                    <path d="M218.374 96.4862C218.427 113.65 203.108 126.785 186.153 124.113L185.942 124.079L194.248 159.02C196.739 169.497 192.973 180.472 184.575 187.213C171.189 197.956 151.366 194.168 142.885 179.246L142.78 179.06L120.641 207.34C114.002 215.82 103.074 219.718 92.5672 217.354C75.8219 213.586 66.4248 195.728 72.8031 179.793L72.8835 179.593L36.9693 179.918C26.2007 180.015 16.339 173.901 11.6363 164.213C4.14105 148.772 12.2445 130.29 28.6798 125.342L28.8856 125.28L6.24039 97.4034C-0.549525 89.0448 -1.91843 77.5228 2.72369 67.8058C10.1229 52.3184 29.6256 47.1301 43.7418 56.8942L43.9189 57.0158L51.5942 21.9322C53.8959 11.4119 62.0505 3.15736 72.5422 0.728406C89.264 -3.1428 105.479 8.87034 106.646 25.9947L106.661 26.2086L138.877 10.335C148.537 5.57524 160.075 6.8038 168.516 13.4921C181.968 24.152 182.686 44.32 170.025 55.9095L169.868 56.0535L202.365 71.3453C212.109 75.9303 218.341 85.7172 218.374 96.4862ZM143.05 115.545C146.066 112.291 147.509 106.162 146.116 101.832C144.394 96.4798 138.076 93.0529 133.631 90.1232C126.061 85.7606 117.486 82.5581 109.54 78.9245C103.18 76.0937 96.7385 71.8779 89.8657 70.6427C88.7035 70.4339 86.6506 70.3066 85.4491 70.4445C78.2365 71.1758 73.7664 74.6582 72.5333 81.8685C71.2928 89.1212 71.866 95.8405 72.3666 103.056C72.6581 107.76 73.0263 112.46 73.4729 117.153C73.8778 121.86 74.0592 126.608 74.4837 131.313C74.9652 136.651 77.0138 141.226 81.2399 144.65C83.8614 146.774 86.6226 148.048 90.0595 147.547C98.0936 146.375 105.894 141.305 112.566 136.921C114.468 135.671 117.082 134.02 118.809 132.686C122.014 130.466 125.186 128.254 128.449 126.067C133.255 122.846 139.081 119.828 143.05 115.545Z" fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" />
+                  </svg>
+                </span>
+                <div>
+                  <div class="text-[14px] font-medium leading-tight text-ink">Dashboard</div>
+                  <div class="mt-0.5 text-[12px] text-ink-tertiary">reeleel:7890/api/v1/status</div>
+                </div>
+              </div>
+
+              <div class="mt-5 grid grid-cols-2 gap-2.5">
+                <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2.5">
+                  <div class="text-[16px] font-medium leading-tight tabular-nums text-ink">142</div>
+                  <div class="mt-0.5 text-[11px] text-ink-tertiary">Downloaded</div>
+                </div>
+                <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2.5">
+                  <div class="text-[16px] font-medium leading-tight tabular-nums text-ink">0</div>
+                  <div class="mt-0.5 text-[11px] text-ink-tertiary">Failed</div>
+                </div>
+                <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2.5">
+                  <div class="text-[16px] font-medium leading-tight tabular-nums text-ink">3</div>
+                  <div class="mt-0.5 text-[11px] text-ink-tertiary">Missing</div>
+                </div>
+                <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2.5">
+                  <div class="text-[16px] font-medium leading-tight text-ink">new</div>
+                  <div class="mt-0.5 text-[11px] text-ink-tertiary">Auto mode</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Widget 2: Uptime -->
+            <div class="flex flex-col justify-between rounded-2xl border border-border/80 bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03),0_10px_28px_-14px_rgba(0,0,0,0.08)] dark:bg-[#17171a] dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)]">
+              <div class="flex items-center gap-2.5">
+                <span class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-ink">
+                  <svg class="h-4 w-4" viewBox="0 0 219 219" fill="none" aria-hidden="true">
+                    <path d="M218.374 96.4862C218.427 113.65 203.108 126.785 186.153 124.113L185.942 124.079L194.248 159.02C196.739 169.497 192.973 180.472 184.575 187.213C171.189 197.956 151.366 194.168 142.885 179.246L142.78 179.06L120.641 207.34C114.002 215.82 103.074 219.718 92.5672 217.354C75.8219 213.586 66.4248 195.728 72.8031 179.793L72.8835 179.593L36.9693 179.918C26.2007 180.015 16.339 173.901 11.6363 164.213C4.14105 148.772 12.2445 130.29 28.6798 125.342L28.8856 125.28L6.24039 97.4034C-0.549525 89.0448 -1.91843 77.5228 2.72369 67.8058C10.1229 52.3184 29.6256 47.1301 43.7418 56.8942L43.9189 57.0158L51.5942 21.9322C53.8959 11.4119 62.0505 3.15736 72.5422 0.728406C89.264 -3.1428 105.479 8.87034 106.646 25.9947L106.661 26.2086L138.877 10.335C148.537 5.57524 160.075 6.8038 168.516 13.4921C181.968 24.152 182.686 44.32 170.025 55.9095L169.868 56.0535L202.365 71.3453C212.109 75.9303 218.341 85.7172 218.374 96.4862ZM143.05 115.545C146.066 112.291 147.509 106.162 146.116 101.832C144.394 96.4798 138.076 93.0529 133.631 90.1232C126.061 85.7606 117.486 82.5581 109.54 78.9245C103.18 76.0937 96.7385 71.8779 89.8657 70.6427C88.7035 70.4339 86.6506 70.3066 85.4491 70.4445C78.2365 71.1758 73.7664 74.6582 72.5333 81.8685C71.2928 89.1212 71.866 95.8405 72.3666 103.056C72.6581 107.76 73.0263 112.46 73.4729 117.153C73.8778 121.86 74.0592 126.608 74.4837 131.313C74.9652 136.651 77.0138 141.226 81.2399 144.65C83.8614 146.774 86.6226 148.048 90.0595 147.547C98.0936 146.375 105.894 141.305 112.566 136.921C114.468 135.671 117.082 134.02 118.809 132.686C122.014 130.466 125.186 128.254 128.449 126.067C133.255 122.846 139.081 119.828 143.05 115.545Z" fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" />
+                  </svg>
+                </span>
+                <div>
+                  <div class="text-[14px] font-medium leading-tight text-ink">Uptime</div>
+                  <div class="mt-0.5 text-[12px] text-ink-tertiary">reeleel:7890/readyz</div>
+                </div>
+              </div>
+
+              <div class="mt-5">
+                <div class="grid grid-cols-20 gap-1" aria-label="20 healthy readiness checks">
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                  <span class="h-6 rounded-[3px] bg-emerald-500/80"></span>
+                </div>
+                <div class="mt-3 grid grid-cols-2 gap-2.5">
+                  <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2">
+                    <div class="text-[14px] font-medium leading-tight tabular-nums text-ink">200 OK</div>
+                    <div class="mt-0.5 text-[11px] text-ink-tertiary">Readiness</div>
+                  </div>
+                  <div class="rounded-xl border border-border/80 bg-surface/65 px-3 py-2">
+                    <div class="text-[14px] font-medium leading-tight tabular-nums text-ink">5m</div>
+                    <div class="mt-0.5 text-[11px] text-ink-tertiary">Push ping</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p class="mt-3 text-ink-tertiary">
+            See the <a href="https://github.com/sajadabedi/reeleel/blob/main/docs/REFERENCE.md#monitoring--homepage-dashboards" target="_blank" rel="noopener noreferrer" class="underline decoration-border underline-offset-4 transition-colors hover:text-ink hover:decoration-ink">full monitoring &amp; dashboard guide</a> for Homepage, Glance, Dashy, Uptime Kuma, Healthchecks.io, and Prometheus setup.
+          </p>
+        </div>
       </section>
 
       <!-- FAQ -->
@@ -868,6 +976,16 @@
 
           <details class="group py-4">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-4 font-medium text-ink">
+              <span>Can I monitor Reeleel or show stats on Homepage and Grafana?</span>
+              <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
+            </summary>
+            <p class="mt-2.5 text-ink-secondary">
+              Yes. Point Uptime Kuma at <code class="font-mono text-[13px] text-ink">/readyz</code> (or set <code class="font-mono text-[13px] text-ink">HEALTHCHECK_PING_URL</code> for push heartbeats), scrape Prometheus <code class="font-mono text-[13px] text-ink">/metrics</code>, or point Homepage, Glance, and Dashy at <code class="font-mono text-[13px] text-ink">GET /api/v1/status</code> with a read-only <code class="font-mono text-[13px] text-ink">STATUS_API_TOKEN</code>.
+            </p>
+          </details>
+
+          <details class="group py-4">
+            <summary class="flex cursor-pointer list-none items-center justify-between gap-4 font-medium text-ink">
               <span>Should I pass my personal YouTube cookies?</span>
               <span class="faq-plus shrink-0 text-ink-tertiary transition-transform duration-200" aria-hidden="true">+</span>
             </summary>
@@ -881,8 +999,12 @@
 
     <!-- Footer -->
     <footer class="mt-20 flex flex-wrap items-center justify-between gap-4 border-t border-border pt-8 text-ink-tertiary">
-      <span>MIT License · Reeleel v0.9.1</span>
+      <span>MIT License · Reeleel v0.10.0</span>
       <div class="flex items-center gap-5">
+        <a
+          href="./llms.txt"
+          class="transition-colors hover:text-ink"
+        >llms.txt</a>
         <a
           href="https://github.com/sajadabedi/reeleel/blob/main/docs/REFERENCE.md"
           target="_blank"

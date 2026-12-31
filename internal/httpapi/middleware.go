@@ -54,7 +54,7 @@ func (s *Server) withRequestContext(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 
 		dur := time.Since(start)
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 			s.logger.Debug("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", dur.Milliseconds())
 		} else {
 			s.logger.Info("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", dur.Milliseconds())
@@ -75,6 +75,21 @@ func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireReadAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.ServiceAPIToken == "" && s.cfg.StatusAPIToken == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if got, ok := extractBearerToken(r.Header.Get("Authorization")); ok &&
+			(constantTimeEquals(got, s.cfg.ServiceAPIToken) || constantTimeEquals(got, s.cfg.StatusAPIToken)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 	})
 }
 

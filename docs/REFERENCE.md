@@ -26,7 +26,7 @@ Reeleel runs as a single statically compiled Go binary (`CGO_ENABLED=0`) using e
 ### Interactive
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.10.0/scripts/install.sh | bash
 ```
 
 ### Noninteractive
@@ -40,7 +40,7 @@ MEDIA_PATH="/data" \
 AUTO_DOWNLOAD_MODE="new" \
 MAX_HEIGHT="1080" \
 DOCKER_NETWORK="jellyfin_default" \
-bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.10.0/scripts/install.sh)
 ```
 
 For Emby installs, replace `JELLYFIN_URL` and `JELLYFIN_API_KEY` with `EMBY_URL` and `EMBY_API_KEY`. For Plex installs, replace them with `PLEX_URL`, `PLEX_TOKEN`, and `TMDB_API_KEY`. For Silo installs, replace them with `SILO_URL` and `SILO_API_KEY`. Rerunning the installer against an existing `INSTALL_DIR` preserves `SERVICE_API_TOKEN` and existing `.env` values unless explicitly overridden.
@@ -101,9 +101,12 @@ Windows prefixes accept either slash style and match whole folders case-insensit
 | `MEDIA_PATH_MAPPINGS` | *(optional)* | [Windows path mapping](#windows-path-mapping) for native Jellyfin, Emby, Plex, or Silo |
 | `CONFIG_PATH` | `/config` | Persistent directory storing `trailers.db` (Jellyfin), `trailers-emby.db` (Emby), `trailers-plex.db` (Plex), or `trailers-silo.db` (Silo), and optional `cookies.txt` |
 | `LISTEN_ADDR` | `:7890` | HTTP listen address inside the container |
-| `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` |
+| `SERVICE_API_TOKEN` | *(optional)* | Bearer token protecting `/api/v1/*` and `/metrics` |
+| `STATUS_API_TOKEN` | *(optional)* | Read-only Bearer token granting access only to `GET /api/v1/status` and `GET /metrics` (requires `SERVICE_API_TOKEN` to be set; ideal for Homepage, Glance, Dashy, Uptime Kuma, and Prometheus without sharing admin credentials) |
 | `TMDB_API_KEY` | *(required for Plex / optional otherwise)* | TMDb v3 API key or v4 bearer token used for Plex trailer discovery, localized discovery, `original` language resolution, and fallback when `RemoteTrailers` is empty |
 | `WEBHOOK_SECRET` | *(optional)* | Dedicated secret for `/api/v1/webhooks/jellyfin` and `/api/v1/webhooks/plex` (header or Bearer; falls back to `SERVICE_API_TOKEN` for headers only). Set a dedicated `WEBHOOK_SECRET` for Plex `?secret=` webhook URLs—`SERVICE_API_TOKEN` is never accepted in query strings. |
+| `HEALTHCHECK_PING_URL` | *(optional)* | Outbound push heartbeat URL (e.g. Healthchecks.io `https://hc-ping.com/<uuid>` or Uptime Kuma Push URL). Redacted from logs and status output. |
+| `HEALTHCHECK_PING_INTERVAL` | `5m` | Interval between outbound `HEALTHCHECK_PING_URL` heartbeats (minimum `10s`) |
 | `AUTO_DOWNLOAD_MODE` | `new` | Automatic behavior: `new` downloads only titles discovered after the baseline scan, `all` backfills every missing title, and `off` inventories without automatic jobs |
 | `AUTO_DOWNLOAD` | *(legacy)* | Backward compatibility only: explicit `true` maps to `all`, explicit `false` maps to `off`; ignored when `AUTO_DOWNLOAD_MODE` is set |
 | `SCAN_INTERVAL` | `30m` | Interval between automatic library scans (`0s` disables periodic scans) |
@@ -215,9 +218,10 @@ curl -fsS "${BASE}/healthz"
 curl -fsS "${BASE}/readyz"
 ```
 
-Service status:
+Service status & Prometheus metrics (accept `STATUS_API_TOKEN` or `SERVICE_API_TOKEN`):
 ```bash
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/status"
+curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE}/metrics"
 ```
 
 Dry-run scan:
@@ -282,6 +286,82 @@ curl -fsS -X POST -H "Authorization: Bearer ${TOKEN}" "${BASE}/api/v1/youtube/re
 ```
 
 OpenAPI 3.1 specification: [api/openapi.yaml](../api/openapi.yaml) (`GET /api/v1/openapi.yaml`).
+
+---
+
+## Monitoring & Homepage Dashboards
+
+Reeleel exposes standard endpoints that work with every common self-hosted monitor and dashboard without extra plugins:
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `GET /healthz` | None | Process liveness probe (also used by Docker `HEALTHCHECK`) |
+| `GET /readyz` | None | Readiness probe (`200` when DB, `MEDIA_PATH`, binaries/JS runtime, and media server are healthy; `503` otherwise) |
+| `GET /api/v1/status` | `STATUS_API_TOKEN` or `SERVICE_API_TOKEN` | JSON snapshot for dashboards (Homepage, Glance, Dashy, Homarr) and JSON-query monitors |
+| `GET /metrics` | `STATUS_API_TOKEN` or `SERVICE_API_TOKEN` | Prometheus text exposition format (0.0.4) |
+
+> [!TIP]
+> Set a dedicated `STATUS_API_TOKEN` (e.g., `openssl rand -hex 32`) when connecting dashboards or scrapers so they only have read-only access to `/api/v1/status` and `/metrics` and cannot trigger scans, downloads, or migrations.
+
+### Uptime Kuma
+
+- **Service health (pull):** Create an **HTTP(s)** monitor pointing to `http://<reeleel-host>:7890/readyz` (expects `200`).
+- **YouTube block detection (pull):** Create an **HTTP(s) – Json Query** monitor pointing to `http://<reeleel-host>:7890/api/v1/status`, add header `{"Authorization": "Bearer <STATUS_API_TOKEN>"}`, set JSON Query to `$.youtube.status`, and Expected Value to `ok`.
+- **Push heartbeat (no open port required):** Create a **Push** monitor in Uptime Kuma and set `HEALTHCHECK_PING_URL` to the Push URL (e.g. `https://kuma.example/api/push/<token>?status=up&msg=OK&ping=`). Reeleel pings on `HEALTHCHECK_PING_INTERVAL` (default `5m`) and sends `status=down` immediately if the database, media mount, or media server check fails.
+
+### Healthchecks.io / Cronitor / Better Stack
+
+Set `HEALTHCHECK_PING_URL` to your monitor's ping URL (for example `https://hc-ping.com/<uuid>`) and match `HEALTHCHECK_PING_INTERVAL` (default `5m`) to your check's period. When Reeleel's internal health check fails, it skips the heartbeat ping so your monitor's grace period alerts cleanly.
+
+### Homepage (`gethomepage.dev`)
+
+Use Homepage's built-in `customapi` widget against `GET /api/v1/status`:
+
+```yaml
+- Reeleel:
+    icon: mdi-movie-play-outline
+    description: Automatic local trailers
+    widget:
+      type: customapi
+      url: http://reeleel:7890/api/v1/status
+      headers:
+        Authorization: Bearer your-status-api-token
+      mappings:
+        - field: inventory.downloaded_trailers
+          label: Downloaded
+          format: number
+        - field: jobs.failed
+          label: Failed
+          format: number
+        - field: inventory.missing
+          label: Missing
+          format: number
+        - field: config.auto_download_mode
+          label: Mode
+```
+
+Other useful `GET /api/v1/status` fields for **Homepage**, **Glance**, **Dashy**, or **Homarr**:
+- `inventory.with_trailer` / `inventory.total` / `inventory.downloaded_bytes`
+- `jobs.active` / `jobs.queued` / `jobs.completed` / `jobs.failed`
+- `config.auto_download_mode` (`new`, `all`, `off`) / `config.trailer_download_mode` (`all`, `best`)
+- `youtube.status` (`ok`, `rate_limited`, `blocked`)
+- `scanner.last_scan_at` / `scanner.scanning`
+
+### Prometheus / Grafana
+
+Scrape `GET /metrics` with `STATUS_API_TOKEN`:
+
+```yaml
+scrape_configs:
+  - job_name: reeleel
+    static_configs:
+      - targets: ["reeleel:7890"]
+    authorization:
+      type: Bearer
+      credentials: your-status-api-token
+```
+
+Exported gauges include `reeleel_media_server_up`, `reeleel_inventory_items_total`, `reeleel_inventory_items{type}`, `reeleel_inventory_items_with_trailer`, `reeleel_inventory_items_missing_trailer`, `reeleel_downloaded_trailers_total`, `reeleel_downloaded_trailers_bytes`, `reeleel_jobs{state}`, `reeleel_jobs_active`, `reeleel_youtube_status{state}`, `reeleel_youtube_consecutive_failures`, `reeleel_scanner_scanning`, `reeleel_scanner_last_scan_timestamp_seconds`, and `reeleel_scanner_last_scan_error`.
 
 ---
 
@@ -366,10 +446,10 @@ Trailers saved inside your media library folders remain untouched.
 ## Security & Resource Profile
 
 - Host port binds strictly to `127.0.0.1:7890` by default.
-- Constant-time Bearer authentication (`SERVICE_API_TOKEN`) protects `/api/v1/*`; `/healthz` and `/readyz` stay unauthenticated for container probes.
+- Constant-time Bearer authentication (`SERVICE_API_TOKEN`) protects `/api/v1/*` and `/metrics`; an optional read-only `STATUS_API_TOKEN` grants access only to `GET /api/v1/status` and `GET /metrics`, while `/healthz` and `/readyz` stay unauthenticated for container probes.
 - Runs as non-root `1000:1000`.
 - Canonical path validation (`EvalSymlinks`) prevents writes or symlink traversal outside `MEDIA_PATH`.
-- Configured secrets (`JELLYFIN_API_KEY`, `EMBY_API_KEY`, `PLEX_TOKEN`, `SILO_API_KEY`, `SERVICE_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`) are redacted from logs, job errors, and status output.
+- Configured secrets (`JELLYFIN_API_KEY`, `EMBY_API_KEY`, `PLEX_TOKEN`, `SILO_API_KEY`, `SERVICE_API_TOKEN`, `STATUS_API_TOKEN`, `TMDB_API_KEY`, `WEBHOOK_SECRET`, `HEALTHCHECK_PING_URL`) are redacted from logs, job errors, and status output.
 - Multi-architecture container image supports `linux/amd64` and `linux/arm64` with `mem_limit: 384m` and stream copy / MP4 remuxing rather than routine video transcoding.
 
 ---

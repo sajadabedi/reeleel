@@ -101,9 +101,13 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := s.jf.GetSystemInfo(ctx); err != nil {
+		if r.Context().Err() == nil {
+			s.recordMediaServerUp(false)
+		}
 		ready = false
 		checks[s.cfg.ServerType()] = "error: " + s.redactor.Error(err)
 	} else {
+		s.recordMediaServerUp(true)
 		checks[s.cfg.ServerType()] = "ok"
 	}
 
@@ -135,12 +139,22 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	jfStatus := map[string]any{"reachable": false}
 	if info, jfErr := s.jf.GetSystemInfo(jfCtx); jfErr != nil {
+		if ctx.Err() == nil {
+			s.recordMediaServerUp(false)
+		}
 		jfStatus["error"] = s.redactor.Error(jfErr)
 	} else {
+		s.recordMediaServerUp(true)
 		jfStatus["reachable"] = true
 		jfStatus["server_name"] = info.ServerName
 		jfStatus["version"] = info.Version
 	}
+
+	jobsPayload := make(map[string]int, len(jobCounts)+1)
+	for st, cnt := range jobCounts {
+		jobsPayload[string(st)] = cnt
+	}
+	jobsPayload["active"] = activeJobCount(jobCounts)
 
 	cfgSummary := s.cfg.Summary()
 	workerStatus := s.jobs.Status()
@@ -153,12 +167,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		s.cfg.ServerType(): jfStatus,
 		"config":           cfgSummary,
 		"inventory":        invStats,
-		"jobs":             jobCounts,
+		"jobs":             jobsPayload,
 		"worker":           workerStatus,
 		"youtube":          youtubeStatusPayload(workerStatus, cfgSummary.CookiesPresent),
 		"dependencies":     deps,
 		"scanner":          s.scanner.Status(),
 	})
+}
+
+func activeJobCount(counts map[database.JobState]int) int {
+	return counts[database.JobStateQueued] +
+		counts[database.JobStateProbing] +
+		counts[database.JobStateDownloading] +
+		counts[database.JobStateValidating] +
+		counts[database.JobStateRefreshing]
 }
 
 func youtubeStatusPayload(workerStatus jobs.RuntimeStatus, cookiesPresent bool) map[string]any {

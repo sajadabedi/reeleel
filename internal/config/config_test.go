@@ -496,3 +496,71 @@ func TestFileModeConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitoringConfigAndRedaction(t *testing.T) {
+	const adminTok = "admin-service-secret-888"
+	const statusTok = "readonly-status-secret-999"
+	const pingURL = "https://kuma.example/api/push/secret-push-token?status=up&msg=OK"
+
+	cfg, err := LoadFromEnv(baseEnv(map[string]string{
+		"SERVICE_API_TOKEN":         adminTok,
+		"STATUS_API_TOKEN":          statusTok,
+		"HEALTHCHECK_PING_URL":      pingURL,
+		"HEALTHCHECK_PING_INTERVAL": "2m",
+	}), "v0.9.1")
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	if cfg.StatusAPIToken != statusTok {
+		t.Fatalf("StatusAPIToken = %q, want %q", cfg.StatusAPIToken, statusTok)
+	}
+	if cfg.HealthcheckPingURL != pingURL {
+		t.Fatalf("HealthcheckPingURL = %q, want %q", cfg.HealthcheckPingURL, pingURL)
+	}
+	if cfg.HealthcheckPingInterval != 2*time.Minute {
+		t.Fatalf("HealthcheckPingInterval = %s, want 2m", cfg.HealthcheckPingInterval)
+	}
+
+	sum := cfg.Summary()
+	if !sum.StatusAPITokenSet {
+		t.Fatalf("expected StatusAPITokenSet=true")
+	}
+	if !sum.HealthcheckPingEnabled {
+		t.Fatalf("expected HealthcheckPingEnabled=true")
+	}
+	if sum.HealthcheckPingInterval != "2m0s" {
+		t.Fatalf("Summary().HealthcheckPingInterval = %q, want 2m0s", sum.HealthcheckPingInterval)
+	}
+
+	red := cfg.NewRedactor()
+	mutatedURL := "https://kuma.example/api/push/secret-push-token?msg=down&status=down"
+	if got := red.String("failed calling " + mutatedURL + " with " + statusTok); strings.Contains(got, "secret-push-token") || strings.Contains(got, statusTok) {
+		t.Fatalf("expected redactor to scrub mutated ping URL and status token, got %q", got)
+	}
+
+	// STATUS_API_TOKEN without SERVICE_API_TOKEN must fail.
+	if _, err := LoadFromEnv(baseEnv(map[string]string{
+		"STATUS_API_TOKEN": statusTok,
+	}), "v0.9.1"); err == nil {
+		t.Fatalf("expected error when STATUS_API_TOKEN is set without SERVICE_API_TOKEN")
+	}
+
+	// Invalid ping URL scheme or missing host must fail.
+	for _, badURL := range []string{"ftp://example.com/ping", "https:///ping"} {
+		if _, err := LoadFromEnv(baseEnv(map[string]string{
+			"HEALTHCHECK_PING_URL": badURL,
+		}), "v0.9.1"); err == nil {
+			t.Fatalf("expected error for invalid HEALTHCHECK_PING_URL %q", badURL)
+		}
+	}
+
+	// Zero or too-short interval must fail.
+	for _, badInterval := range []string{"0s", "5s"} {
+		if _, err := LoadFromEnv(baseEnv(map[string]string{
+			"HEALTHCHECK_PING_URL":      pingURL,
+			"HEALTHCHECK_PING_INTERVAL": badInterval,
+		}), "v0.9.1"); err == nil {
+			t.Fatalf("expected error for HEALTHCHECK_PING_INTERVAL=%q", badInterval)
+		}
+	}
+}

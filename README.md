@@ -40,6 +40,7 @@ Reeleel scans your Jellyfin, Emby, Plex, or Silo library, downloads official tra
 - **No transcoding:** Stream-copies 1080p trailers to `.mp4` on a schedule or via Jellyfin/Plex webhook.
 - **Safe by default:** Baselines your existing library first, preserves local trailers, and never modifies your media.
 - **Flexible & language-aware:** Downloads all remote trailers or only the top pick, preferring `TRAILER_LANGUAGES` ([reference](docs/REFERENCE.md#language-specific-trailers)).
+- **Monitoring & dashboards:** Built-in `/healthz`, `/readyz`, Prometheus `/metrics`, push heartbeats (`HEALTHCHECK_PING_URL`), and read-only `/api/v1/status` (`STATUS_API_TOKEN`) for Homepage, Glance, Dashy, Uptime Kuma, and Grafana ([reference](docs/REFERENCE.md#monitoring--homepage-dashboards)).
 - **Native layout:** Saves trailers inside `trailers/` beside your media and refreshes titles automatically.
 
 ## Quick start
@@ -55,7 +56,7 @@ Install Reeleel from https://github.com/sajadabedi/reeleel for my media server a
 ### Option 2: One-line installer
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.10.0/scripts/install.sh | bash
 ```
 
 ### Option 3: Docker Compose
@@ -63,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/sajadabedi/reeleel/v0.9.1/scripts/i
 ```yaml
 services:
   reeleel:
-    image: ghcr.io/sajadabedi/reeleel:v0.9.1
+    image: ghcr.io/sajadabedi/reeleel:v0.10.0
     container_name: reeleel
     restart: unless-stopped
     user: "1000:1000"

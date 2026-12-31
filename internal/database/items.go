@@ -51,12 +51,14 @@ type ItemFilter struct {
 
 // ItemStats summarizes inventory counts for /api/v1/status.
 type ItemStats struct {
-	Total       int `json:"total"`
-	Movies      int `json:"movies"`
-	Series      int `json:"series"`
-	Seasons     int `json:"seasons"`
-	WithTrailer int `json:"with_trailer"`
-	Missing     int `json:"missing"`
+	Total              int   `json:"total"`
+	Movies             int   `json:"movies"`
+	Series             int   `json:"series"`
+	Seasons            int   `json:"seasons"`
+	WithTrailer        int   `json:"with_trailer"`
+	Missing            int   `json:"missing"`
+	DownloadedTrailers int   `json:"downloaded_trailers"`
+	DownloadedBytes    int64 `json:"downloaded_bytes"`
 }
 
 // DownloadedTrailerRecord captures validated download provenance for an item.
@@ -328,6 +330,13 @@ FROM items;`
 		&stats.Seasons,
 		&stats.WithTrailer,
 		&stats.Missing,
+	)
+	if err != nil {
+		return stats, err
+	}
+	err = d.sql.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM downloaded_trailers;`).Scan(
+		&stats.DownloadedTrailers,
+		&stats.DownloadedBytes,
 	)
 	return stats, err
 }

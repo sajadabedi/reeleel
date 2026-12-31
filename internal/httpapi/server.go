@@ -55,6 +55,10 @@ type Server struct {
 	cachedDeps    *downloader.DependencyReport
 	depsCheckedAt time.Time
 
+	msMu        sync.Mutex
+	cachedMSUp  bool
+	msCheckedAt time.Time
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -116,8 +120,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 
+	// Read-only status & Prometheus metrics endpoints (accept SERVICE_API_TOKEN or STATUS_API_TOKEN).
+	mux.Handle("GET /metrics", s.requireReadAuth(http.HandlerFunc(s.handleMetrics)))
+	mux.Handle("GET /api/v1/status", s.requireReadAuth(http.HandlerFunc(s.handleStatus)))
+
 	// Authenticated REST API v1 endpoints.
-	mux.Handle("GET /api/v1/status", s.requireAPIAuth(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("POST /api/v1/scan", s.requireAPIAuth(http.HandlerFunc(s.handleScan)))
 	mux.Handle("POST /api/v1/trailers/migrate", s.requireAPIAuth(http.HandlerFunc(s.handleMigrateTrailers)))
 	mux.Handle("GET /api/v1/items", s.requireAPIAuth(http.HandlerFunc(s.handleListItems)))
@@ -184,4 +191,30 @@ func (s *Server) getDependencies(ctx context.Context) downloader.DependencyRepor
 	s.depsCheckedAt = time.Now().UTC()
 	s.depMu.Unlock()
 	return rep
+}
+
+func (s *Server) recordMediaServerUp(up bool) {
+	s.msMu.Lock()
+	s.cachedMSUp = up
+	s.msCheckedAt = time.Now().UTC()
+	s.msMu.Unlock()
+}
+
+func (s *Server) isMediaServerUp(ctx context.Context) bool {
+	s.msMu.Lock()
+	if !s.msCheckedAt.IsZero() && time.Since(s.msCheckedAt) < 15*time.Second {
+		up := s.cachedMSUp
+		s.msMu.Unlock()
+		return up
+	}
+	s.msMu.Unlock()
+
+	jfCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, err := s.jf.GetSystemInfo(jfCtx)
+	up := err == nil
+	if up || ctx.Err() == nil {
+		s.recordMediaServerUp(up)
+	}
+	return up
 }

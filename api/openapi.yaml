@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Reeleel API
-  version: 0.9.1
+  version: 0.10.0
   description: Lightweight self-hosted trailer service API for Jellyfin, Emby, Plex, and Silo.
   license:
     name: MIT
@@ -39,9 +39,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReadyResponse"
+  /metrics:
+    get:
+      summary: Prometheus text format (0.0.4) metrics (accepts SERVICE_API_TOKEN or STATUS_API_TOKEN)
+      responses:
+        "200":
+          description: Prometheus exposition format metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   /api/v1/status:
     get:
-      summary: Get service, inventory, queue, and scan status
+      summary: Get service, inventory, queue, and scan status (accepts SERVICE_API_TOKEN or STATUS_API_TOKEN)
       responses:
         "200":
           description: Current status snapshot
@@ -1120,8 +1138,44 @@ components:
           type: object
         inventory:
           type: object
+          properties:
+            total:
+              type: integer
+            movies:
+              type: integer
+            series:
+              type: integer
+            seasons:
+              type: integer
+            with_trailer:
+              type: integer
+            missing:
+              type: integer
+            downloaded_trailers:
+              type: integer
+            downloaded_bytes:
+              type: integer
         jobs:
           type: object
+          properties:
+            active:
+              type: integer
+            queued:
+              type: integer
+            probing:
+              type: integer
+            downloading:
+              type: integer
+            validating:
+              type: integer
+            refreshing:
+              type: integer
+            completed:
+              type: integer
+            failed:
+              type: integer
+            cancelled:
+              type: integer
         worker:
           type: object
         youtube:

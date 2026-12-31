@@ -41,11 +41,14 @@ type Config struct {
 	MediaPath             string
 	MediaPathMappings     library.PathMappings
 	ConfigPath            string
-	ListenAddr            string
-	ServiceAPIToken       string
-	TMDBAPIKey            string
-	WebhookSecret         string
-	AutoDownloadMode      string
+	ListenAddr              string
+	ServiceAPIToken         string
+	StatusAPIToken          string
+	TMDBAPIKey              string
+	WebhookSecret           string
+	HealthcheckPingURL      string
+	HealthcheckPingInterval time.Duration
+	AutoDownloadMode        string
 	ScanInterval          time.Duration
 	StartupScanDelay      time.Duration
 	Concurrency           int
@@ -84,11 +87,14 @@ type RedactedSummary struct {
 	SiloAPIKeySet         bool     `json:"silo_api_key_set,omitempty"`
 	MediaPath             string   `json:"media_path"`
 	ConfigPath            string   `json:"config_path"`
-	ListenAddr            string   `json:"listen_addr"`
-	ServiceAuthEnabled    bool     `json:"service_auth_enabled"`
-	TMDBConfigured        bool     `json:"tmdb_configured"`
-	WebhookSecretSet      bool     `json:"webhook_secret_set"`
-	AutoDownload          bool     `json:"auto_download"`
+	ListenAddr              string   `json:"listen_addr"`
+	ServiceAuthEnabled      bool     `json:"service_auth_enabled"`
+	StatusAPITokenSet       bool     `json:"status_api_token_set,omitempty"`
+	TMDBConfigured          bool     `json:"tmdb_configured"`
+	WebhookSecretSet        bool     `json:"webhook_secret_set"`
+	HealthcheckPingEnabled  bool     `json:"healthcheck_ping_enabled"`
+	HealthcheckPingInterval string   `json:"healthcheck_ping_interval,omitempty"`
+	AutoDownload            bool     `json:"auto_download"`
 	AutoDownloadMode      string   `json:"auto_download_mode"`
 	ScanInterval          string   `json:"scan_interval"`
 	StartupScanDelay      string   `json:"startup_scan_delay"`
@@ -135,22 +141,29 @@ func (c Config) Summary() RedactedSummary {
 		}
 		fileMode = fmt.Sprintf("%04o", mode)
 	}
+	healthPingInterval := ""
+	if c.HealthcheckPingURL != "" && c.HealthcheckPingInterval > 0 {
+		healthPingInterval = c.HealthcheckPingInterval.String()
+	}
 	return RedactedSummary{
-		JellyfinURL:           c.JellyfinURL,
-		JellyfinAPIKeySet:     c.JellyfinAPIKey != "",
-		EmbyURL:               c.EmbyURL,
-		EmbyAPIKeySet:         c.EmbyAPIKey != "",
-		PlexURL:               c.PlexURL,
-		PlexTokenSet:          c.PlexToken != "",
-		SiloURL:               c.SiloURL,
-		SiloAPIKeySet:         c.SiloAPIKey != "",
-		MediaPath:             c.MediaPath,
-		ConfigPath:            c.ConfigPath,
-		ListenAddr:            c.ListenAddr,
-		ServiceAuthEnabled:    c.ServiceAPIToken != "",
-		TMDBConfigured:        c.TMDBAPIKey != "",
-		WebhookSecretSet:      c.WebhookSecret != "",
-		AutoDownload:          c.AutoDownloadMode == "new" || c.AutoDownloadMode == "all",
+		JellyfinURL:             c.JellyfinURL,
+		JellyfinAPIKeySet:       c.JellyfinAPIKey != "",
+		EmbyURL:                 c.EmbyURL,
+		EmbyAPIKeySet:           c.EmbyAPIKey != "",
+		PlexURL:                 c.PlexURL,
+		PlexTokenSet:            c.PlexToken != "",
+		SiloURL:                 c.SiloURL,
+		SiloAPIKeySet:           c.SiloAPIKey != "",
+		MediaPath:               c.MediaPath,
+		ConfigPath:              c.ConfigPath,
+		ListenAddr:              c.ListenAddr,
+		ServiceAuthEnabled:      c.ServiceAPIToken != "",
+		StatusAPITokenSet:       c.StatusAPIToken != "",
+		TMDBConfigured:          c.TMDBAPIKey != "",
+		WebhookSecretSet:        c.WebhookSecret != "",
+		HealthcheckPingEnabled:  c.HealthcheckPingURL != "",
+		HealthcheckPingInterval: healthPingInterval,
+		AutoDownload:            c.AutoDownloadMode == "new" || c.AutoDownloadMode == "all",
 		AutoDownloadMode:      c.AutoDownloadMode,
 		ScanInterval:          c.ScanInterval.String(),
 		StartupScanDelay:      c.StartupScanDelay.String(),
@@ -247,8 +260,10 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		ConfigPath:          get("CONFIG_PATH", "/config"),
 		ListenAddr:          get("LISTEN_ADDR", ":7890"),
 		ServiceAPIToken:     strings.TrimSpace(getenv("SERVICE_API_TOKEN")),
+		StatusAPIToken:      strings.TrimSpace(getenv("STATUS_API_TOKEN")),
 		TMDBAPIKey:          strings.TrimSpace(getenv("TMDB_API_KEY")),
 		WebhookSecret:       strings.TrimSpace(getenv("WEBHOOK_SECRET")),
+		HealthcheckPingURL:  strings.TrimSpace(getenv("HEALTHCHECK_PING_URL")),
 		TrailerDirName:      get("TRAILER_DIR_NAME", defaultTrailerDir),
 		TrailerFilename:     get("TRAILER_FILENAME", "Official Trailer.mp4"),
 		TrailerDownloadMode: strings.ToLower(get("TRAILER_DOWNLOAD_MODE", TrailerDownloadModeAll)),
@@ -310,6 +325,9 @@ func LoadFromEnv(getenv func(string) string, version string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ProbeTimeout, err = parseDuration(get("PROBE_TIMEOUT", "45s"), "PROBE_TIMEOUT", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.HealthcheckPingInterval, err = parseDuration(get("HEALTHCHECK_PING_INTERVAL", "5m"), "HEALTHCHECK_PING_INTERVAL", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.LogLevel, err = parseLogLevel(cfg.LogLevelRaw); err != nil {
@@ -423,6 +441,21 @@ func (c *Config) Validate() error {
 	}
 	if c.ProbeTimeout <= 0 {
 		return fmt.Errorf("PROBE_TIMEOUT must be > 0")
+	}
+	if c.StatusAPIToken != "" && c.ServiceAPIToken == "" {
+		return fmt.Errorf("STATUS_API_TOKEN requires SERVICE_API_TOKEN to be set so admin endpoints are not left unauthenticated")
+	}
+	if c.HealthcheckPingURL != "" {
+		hu, err := url.Parse(c.HealthcheckPingURL)
+		if err != nil {
+			return fmt.Errorf("HEALTHCHECK_PING_URL is invalid: %w", err)
+		}
+		if (hu.Scheme != "http" && hu.Scheme != "https") || hu.Host == "" {
+			return fmt.Errorf("HEALTHCHECK_PING_URL must be an http or https URL with a host")
+		}
+		if c.HealthcheckPingInterval > 0 && c.HealthcheckPingInterval < 10*time.Second {
+			return fmt.Errorf("HEALTHCHECK_PING_INTERVAL must be >= 10s when HEALTHCHECK_PING_URL is set, got %s", c.HealthcheckPingInterval)
+		}
 	}
 
 	if err := validateSafeName(c.TrailerDirName, "TRAILER_DIR_NAME"); err != nil {
@@ -591,7 +624,15 @@ func (c Config) ValidatePaths() error {
 
 // NewRedactor constructs a Redactor configured with all active secrets.
 func (c Config) NewRedactor() *Redactor {
-	return NewRedactor(c.JellyfinAPIKey, c.EmbyAPIKey, c.PlexToken, c.SiloAPIKey, c.ServiceAPIToken, c.TMDBAPIKey, c.WebhookSecret)
+	secrets := []string{c.JellyfinAPIKey, c.EmbyAPIKey, c.PlexToken, c.SiloAPIKey, c.ServiceAPIToken, c.StatusAPIToken, c.TMDBAPIKey, c.WebhookSecret, c.HealthcheckPingURL}
+	if c.HealthcheckPingURL != "" {
+		if u, err := url.Parse(c.HealthcheckPingURL); err == nil && u.Host != "" {
+			u.RawQuery = ""
+			u.Fragment = ""
+			secrets = append(secrets, u.String())
+		}
+	}
+	return NewRedactor(secrets...)
 }
 
 func validateSafeName(val, envName string) error {

@@ -21,6 +21,7 @@ import (
 	"github.com/sajadabedi/reeleel/internal/config"
 	"github.com/sajadabedi/reeleel/internal/database"
 	"github.com/sajadabedi/reeleel/internal/downloader"
+	"github.com/sajadabedi/reeleel/internal/healthping"
 	"github.com/sajadabedi/reeleel/internal/httpapi"
 	"github.com/sajadabedi/reeleel/internal/jellyfin"
 	"github.com/sajadabedi/reeleel/internal/jobs"
@@ -380,6 +381,30 @@ func runServer() error {
 	libScanner := scanner.New(cfg, db, msClient, jobManager, redactor, logger)
 	libScanner.StartScheduler(rootCtx)
 
+	healthPinger := healthping.New(healthping.Options{
+		PingURL:  cfg.HealthcheckPingURL,
+		Interval: cfg.HealthcheckPingInterval,
+		Version:  cfg.Version,
+		Redactor: redactor,
+		Logger:   logger,
+		Check: func(ctx context.Context) (bool, string) {
+			if err := db.Ping(ctx); err != nil {
+				return false, "database: " + redactor.Error(err)
+			}
+			if info, err := os.Stat(cfg.MediaPath); err != nil || !info.IsDir() {
+				if err != nil {
+					return false, "media_path: " + redactor.Error(err)
+				}
+				return false, "media_path: not a directory"
+			}
+			if _, err := msClient.GetSystemInfo(ctx); err != nil {
+				return false, cfg.ServerType() + ": " + redactor.Error(err)
+			}
+			return true, ""
+		},
+	})
+	healthPinger.Start(rootCtx)
+
 	httpServer := httpapi.NewServer(httpapi.ServerOptions{
 		Config:       cfg,
 		DB:           db,
@@ -425,6 +450,7 @@ func runServer() error {
 		stopSignals()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		_ = healthPinger.Stop(shutdownCtx)
 		_ = libScanner.StopScheduler(shutdownCtx)
 		_ = jobManager.Shutdown(shutdownCtx)
 		return serveErr
@@ -433,6 +459,9 @@ func runServer() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
+		if err := healthPinger.Stop(shutdownCtx); err != nil {
+			logger.Warn("healthcheck pinger shutdown error", "err", redactor.Error(err))
+		}
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("http server shutdown error", "err", redactor.Error(err))
 		}
